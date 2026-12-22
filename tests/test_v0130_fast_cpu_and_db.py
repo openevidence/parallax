@@ -709,7 +709,7 @@ def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
     from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == 3
+    assert lib.parallax_seqcpu_abi_version() == 4
 
     # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
     ha = fc._load_host_arrays_lib()
@@ -808,3 +808,77 @@ def test_v0140_avx2_vs_scalar_banded_dp_and_traceback_parity():
             assert np.array_equal(tb_avx, tb_sc), f"TB AVX2 vs scalar mismatch (q_stride={q_stride})"
     finally:
         lib.fast_cpu_set_force_scalar(0)
+
+
+def test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance(tmp_path):
+    """v0.15.0: Verify ABI v4 6-shape Altschul 2-hit + diagonal dedup is query-order and revcomp invariant."""
+    import random
+    from parallax import fast_cpu as fc
+
+    lib = fc._load_seqcpu_lib()
+    assert lib.parallax_seqcpu_abi_version() == 4
+    assert fc.FAST_N_SHAPES == 6
+    assert fc.FAST_DIAG_WIN == 48
+
+    rng = random.Random(2026015)
+    aa = "ACDEFGHIKLMNPQRSTVWY"
+    targets = [(f"t{i}", "".join(rng.choices(aa, k=160))) for i in range(40)]
+    t_faa = tmp_path / "targets.faa"
+    t_faa.write_text("".join(f">{n}\n{s}\n" for n, s in targets))
+    idx_d = tmp_path / "idx"
+    fc.makedb_aa_only(t_faa, idx_d, quiet=True)
+
+    # Plant diverged homologs with multiple mutated segments so 2-hit diagonal pairing is exercised.
+    codons = {
+        "A": "GCT", "C": "TGC", "D": "GAT", "E": "GAA", "F": "TTC", "G": "GGT", "H": "CAT",
+        "I": "ATT", "K": "AAA", "L": "CTG", "M": "ATG", "N": "AAT", "P": "CCG", "Q": "CAG",
+        "R": "CGT", "S": "TCT", "T": "ACT", "V": "GTT", "W": "TGG", "Y": "TAT",
+    }
+    queries = []
+    for i in range(12):
+        prot = list(targets[i][1][10:110])
+        for k in range(0, len(prot), 4):
+            prot[k] = rng.choice(aa)
+        dna = "".join(codons[c] for c in prot)
+        queries.append((f"q{i}", dna))
+    q1 = tmp_path / "q1.fna"
+    q1.write_text("".join(f">{n}\n{s}\n" for n, s in queries))
+    qsh = list(queries)
+    rng.shuffle(qsh)
+    q2 = tmp_path / "q2.fna"
+    q2.write_text("".join(f">{n}\n{s}\n" for n, s in qsh))
+    rc_tr = str.maketrans("ACGTacgt", "TGCAtgca")
+    q3 = tmp_path / "q3_rc.fna"
+    q3.write_text("".join(f">{n}\n{s.translate(rc_tr)[::-1]}\n" for n, s in queries))
+
+    o1, o2, o3 = tmp_path / "o1.tsv", tmp_path / "o2.tsv", tmp_path / "o3.tsv"
+    fc.fast_search(q1, idx_d, out_tsv=o1, mode="blastx", evalue=1e-2, quiet=True)
+    fc.fast_search(q2, idx_d, out_tsv=o2, mode="blastx", evalue=1e-2, quiet=True)
+    fc.fast_search(q3, idx_d, out_tsv=o3, mode="blastx", evalue=1e-2, quiet=True)
+
+    r1 = sorted(o1.read_text().splitlines())
+    r2 = sorted(o2.read_text().splitlines())
+    assert len(r1) >= 8, f"Expected homolog hits, got {len(r1)}"
+    assert r1 == r2, "Query-shuffle order changed v0.15.0 output!"
+    def _norm(p):
+        return sorted((c[0], c[1], c[2], c[3], c[4], c[5], c[8], c[9], c[10], c[11])
+                      for ln in p.read_text().splitlines() if ln.strip() for c in [ln.split("\t")])
+    assert _norm(o1) == _norm(o3), "Reverse-complement changed v0.15.0 output!"
+
+
+def test_v0150_prefilter_nonpositive_top_k_and_empty_guards(tmp_path):
+    """v0.15.0 R2: Verify top_k <= 0 and empty query/target inputs return cleanly without UB or abort."""
+    from parallax import fast_cpu as fc
+
+    t_faa = tmp_path / "t.faa"
+    t_faa.write_text(">t0\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE\n")
+    idx_d = tmp_path / "idx"
+    fc.makedb_aa_only(t_faa, idx_d, quiet=True)
+    q_faa = tmp_path / "q.faa"
+    q_faa.write_text(">q0\nMKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAAALE\n")
+
+    for bad_k in (0, -1):
+        out_tsv = tmp_path / f"out_{bad_k}.tsv"
+        st = fc.fast_search(q_faa, idx_d, out_tsv=out_tsv, mode="blastp", top_k=bad_k, max_target_seqs=0, quiet=True)
+        assert st["n_hits"] == 0
+        assert out_tsv.read_text() == ""

@@ -56,7 +56,7 @@ jobs:
       CIBW_ENVIRONMENT_LINUX: "PARALLAX_REQUIRE_NATIVE=1 ${{ matrix.extra_env }} PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu"
       CIBW_TEST_REQUIRES: "pytest"
       CIBW_TEST_COMMAND: >-
-        python -c "import sys; from parallax import fast_cpu; assert fast_cpu._load_seqcpu_lib().parallax_seqcpu_abi_version() == 3; assert 'torch' not in sys.modules and 'transformers' not in sys.modules and 'numba' not in sys.modules; print('Loaded bundled libparallax_seqcpu (zero heavy imports)')"
+        python -c "import sys; from parallax import fast_cpu; assert fast_cpu._load_seqcpu_lib().parallax_seqcpu_abi_version() == 4; assert 'torch' not in sys.modules and 'transformers' not in sys.modules and 'numba' not in sys.modules; print('Loaded bundled libparallax_seqcpu (zero heavy imports)')"
         && python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Loaded bundled native C++:', loaded_cpu_lib_path())"
         && pytest -v {project}/tests/
     steps:

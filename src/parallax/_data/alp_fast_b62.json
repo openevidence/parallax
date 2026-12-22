@@ -1,18 +1,18 @@
 {
-  "calibration_method": "conditional_gumbel_mle_per_target_bonferroni_v13_renewal",
-  "source_corpus": "dev_sprot50k.faa (n_targets=2000, n_queries=500, seed=4242)",
   "blastp": {
-    "lam0": 0.703,
-    "K0": 1.447678e-06,
+    "lam0": 0.707,
+    "K0": 1.105325e-06,
     "h_entropy": 0.38,
-    "lam_rev": 0.703,
-    "K_rev": 1.447678e-06
+    "lam_rev": 0.707,
+    "K_rev": 1.105325e-06
   },
   "blastx": {
-    "lam0": 0.762,
-    "K0": 1.867836e-06,
+    "lam0": 0.788,
+    "K0": 2.367439e-06,
     "h_entropy": 0.38,
-    "lam_rev": 0.762,
-    "K_rev": 9.33918e-07
-  }
+    "lam_rev": 0.788,
+    "K_rev": 1.18372e-06
+  },
+  "method": "fast_cpu_b62_r11_w7_6sh_2hit_cond_gumbel_mle",
+  "source_corpus": "dev_sprot50k.faa (n_targets=2000, n_queries=500, seed=4242)"
 }

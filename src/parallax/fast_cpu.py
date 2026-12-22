@@ -29,7 +29,7 @@ import numpy as np
 
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 3
+SEQCPU_ABI_VERSION = 4
 FAST_GO = 11
 FAST_GE = 1
 FAST_FS = 15
@@ -37,7 +37,8 @@ FAST_STOP_PEN = -4
 HALFBIT_TO_NAT = math.log(2.0) / 2.0
 
 # Balanced R11 weight-7 spaced-seed parameters (single `--fast` operating point)
-FAST_N_SHAPES = 4
+FAST_N_SHAPES = 6
+FAST_DIAG_WIN = 48
 FAST_MIN_UNGAP = 28
 FAST_XDROP = 16
 FAST_TOP_K = 128
@@ -442,8 +443,8 @@ def load_bundled_fast_cal() -> dict:
     if p.is_file():
         return json.loads(p.read_text())
     return {
-        "blastp": {"lam0": 0.703, "K0": 1.447678e-06, "h_entropy": 0.38, "lam_rev": 0.703, "K_rev": 1.447678e-06},
-        "blastx": {"lam0": 0.762, "K0": 1.867836e-06, "h_entropy": 0.38, "lam_rev": 0.762, "K_rev": 9.33918e-07},
+        "blastp": {"lam0": 0.707, "K0": 1.105325e-06, "h_entropy": 0.38, "lam_rev": 0.707, "K_rev": 1.105325e-06},
+        "blastx": {"lam0": 0.788, "K0": 2.367439e-06, "h_entropy": 0.38, "lam_rev": 0.788, "K_rev": 1.18372e-06},
     }
 
 
@@ -571,6 +572,7 @@ def _search_chunk(
     xdrop: int,
     top_k: int,
     cal_d: dict,
+    diag_win: int = FAST_DIAG_WIN,
     allow_multi_target_per_window: bool = False,
 ) -> tuple[list[list[tuple]], dict]:
     is_prot = (mode == "blastp")
@@ -656,7 +658,7 @@ def _search_chunk(
         lib.fast_cpu_prefilter_r11_w7(
             Ns, _ptr(q_offsets), _ptr(q_aa_flat), q_stride,
             Nt, _ptr(t_offsets), _ptr(t_aa),
-            int(n_shapes), int(min_ungap), int(xdrop), int(pref_k), 0,
+            int(n_shapes), int(min_ungap), int(xdrop), int(pref_k), int(diag_win),
             _ptr(out_t), _ptr(out_s), _ptr(out_qp), _ptr(out_tp), _ptr(out_c),
         )
         t_pref += time.perf_counter() - tp0
@@ -896,6 +898,7 @@ def fast_search(
     min_ungap: int = FAST_MIN_UNGAP,
     xdrop: int = FAST_XDROP,
     top_k: int = FAST_TOP_K,
+    diag_win: int = FAST_DIAG_WIN,
     cal: dict | None = None,
     quiet: bool = False,
     _allow_multi_target_per_window: bool = False,
@@ -918,6 +921,7 @@ def fast_search(
             per_q_hits, st = _search_chunk(
                 recs, idx, lib, mode, genetic_code, evalue, max_target_seqs, cols,
                 n_shapes, min_ungap, xdrop, top_k, cal_d,
+                diag_win=diag_win,
                 allow_multi_target_per_window=_allow_multi_target_per_window,
             )
             t_pref += st["t_pref"]; t_dp += st["t_dp"]; t_ev += st["t_ev"]; t_tb += st["t_tb"]
@@ -1314,7 +1318,7 @@ def calibrate_fast_b62(
             out_c = np.empty(Ns, dtype=np.int32)
             lib.fast_cpu_prefilter_r11_w7(
                 Ns, _ptr(q_off), _ptr(q_aa), q_st, Nt, _ptr(t_off), _ptr(t_aa),
-                FAST_N_SHAPES, FAST_MIN_UNGAP, FAST_XDROP, FAST_TOP_K, 0,
+                FAST_N_SHAPES, FAST_MIN_UNGAP, FAST_XDROP, FAST_TOP_K, FAST_DIAG_WIN,
                 _ptr(out_t), _ptr(out_s), _ptr(out_qp), _ptr(out_tp), _ptr(out_c),
             )
             spq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)

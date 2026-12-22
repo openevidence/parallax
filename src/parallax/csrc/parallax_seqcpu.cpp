@@ -1,4 +1,4 @@
-// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v3)
+// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v4)
 // - Portable across Linux x86_64 (runtime CPUID AVX2 dispatch, zero global -mavx2!),
 //   Linux aarch64, and macOS Apple Silicon (exact bit-identical scalar fallback).
 // - Zero heuristics, exact NCBI BLOSUM62 half-bit arithmetic, deterministic tie-breaking.
@@ -73,11 +73,6 @@ static const int SHAPE7_OFF[MAX_SHAPES_W7][7] = {
 };
 static const int SHAPE7_SPAN[MAX_SHAPES_W7] = {11, 12, 13, 14, 14, 15, 13, 15};
 
-static constexpr u32 HASH_BITS = 21;              // 2M buckets -> 8 MB offsets
-static constexpr u32 HASH_SIZE  = (1u << HASH_BITS);
-static constexpr u32 HASH_MASK  = HASH_SIZE - 1u;
-static constexpr u32 BLOOM_BITS = 25;              // 33.5M bits -> 4 MB L3 Bloom filter
-static constexpr u32 BLOOM_MASK = (1u << BLOOM_BITS) - 1u;
 
 static inline u32 mix_u32(u32 key) {
     u32 x = key * 0x9E3779B1u;
@@ -94,49 +89,6 @@ static inline bool extract_key_r11_w7(const u8* rbuf, int pos, int sh, u32& out_
     if ((r0 | r1 | r2 | r3 | r4 | r5 | r6) & 0xF0u) return false;
     out_key = (r0 << 24) | (r1 << 20) | (r2 << 16) | (r3 << 12) | (r4 << 8) | (r5 << 4) | r6;
     return true;
-}
-
-// Inline exact ungapped BLOSUM62 X-drop extension from (q_seq[qp], t_seq[tp]) in half-bits.
-static inline int ungapped_xdrop(
-    const u8* q_seq, int q_len, int qp, int q_stride,
-    const u8* t_seq, int t_len, int tp, int span, int xdrop
-) {
-    int step = q_stride;
-    if (qp + span * step > q_len || tp + span > t_len) return 0;
-    int best_span = 0, cur = 0, core_sum = 0;
-    for (int d = 0; d < span; ++d) {
-        u8 qa = q_seq[qp + d * step];
-        u8 ta = t_seq[tp + d];
-        int sc = (qa < 20 && ta < 20) ? (int)B62_I8[qa][ta] : ((qa == 20 || ta == 20) ? -4 : -1);
-        core_sum += sc;
-        cur += sc;
-        if (cur < 0) cur = 0;
-        if (cur > best_span) best_span = cur;
-    }
-    if (best_span < 14 && core_sum < 10) return best_span;
-
-    int r_best = 0, r_cur = 0;
-    int qr = qp + span * step, tr = tp + span;
-    while (qr < q_len && tr < t_len) {
-        u8 qa = q_seq[qr], ta = t_seq[tr];
-        int sc = (qa < 20 && ta < 20) ? (int)B62_I8[qa][ta] : ((qa == 20 || ta == 20) ? -4 : -1);
-        r_cur += sc;
-        if (r_cur > r_best) r_best = r_cur;
-        else if (r_best - r_cur >= xdrop) break;
-        qr += step; tr += 1;
-    }
-    int l_best = 0, l_cur = 0;
-    int ql = qp - step, tl = tp - 1;
-    while (ql >= 0 && tl >= 0) {
-        u8 qa = q_seq[ql], ta = t_seq[tl];
-        int sc = (qa < 20 && ta < 20) ? (int)B62_I8[qa][ta] : ((qa == 20 || ta == 20) ? -4 : -1);
-        l_cur += sc;
-        if (l_cur > l_best) l_best = l_cur;
-        else if (l_best - l_cur >= xdrop) break;
-        ql -= step; tl -= 1;
-    }
-    int total = core_sum + r_best + l_best;
-    return (total > best_span) ? total : best_span;
 }
 
 static std::atomic<int> g_force_scalar{0};
@@ -158,7 +110,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 3; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 4; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -170,118 +122,116 @@ static inline u64 pack_hot_w7(u32 tag11, u8 a0, u8 a1, u8 a2, u8 a3, u8 a4, u8 a
     return ((u64)tag11 << 35) | (c6 << 30) | (c5 << 25) | (c4 << 20) | (c3 << 15) | (c2 << 10) | (c1 << 5) | c0;
 }
 
+static inline int ungapped_xdrop_s1_end(
+    const u8* __restrict__ q, int qlen, int qp,
+    const u8* __restrict__ t, int tlen, int tp,
+    int span, int xdrop, const int8_t b62_p22[22][22], int& out_end_tp
+) {
+    int cur = 0, best_f = 0;
+    int max_f = std::min(qlen - qp, tlen - tp);
+    int d = 0;
+    for (; d < max_f; ++d) {
+        u8 qa = q[qp + d], ta = t[tp + d];
+        cur += (int)b62_p22[qa < 22u ? qa : 21u][ta < 22u ? ta : 21u];
+        if (cur > best_f) best_f = cur;
+        else if (best_f - cur > xdrop && d >= span) { ++d; break; }
+    }
+    out_end_tp = tp + d;
+    cur = 0;
+    int best_b = 0;
+    int max_b = std::min(qp, tp);
+    for (int db = 1; db <= max_b; ++db) {
+        u8 qa = q[qp - db], ta = t[tp - db];
+        cur += (int)b62_p22[qa < 22u ? qa : 21u][ta < 22u ? ta : 21u];
+        if (cur > best_b) best_b = cur;
+        else if (best_b - cur > xdrop) break;
+    }
+    return best_f + best_b;
+}
+
 extern "C" void fast_cpu_prefilter_r11_w7(
     i64 Nq, const i64* q_offsets, const u8* q_aa_flat, int q_stride,
     i64 Nt, const i64* t_offsets, const u8* t_aa_flat,
-    int n_shapes, int min_ungap, int xdrop, int top_k, int s7_min,
+    int n_shapes, int min_ungap, int xdrop, int top_k, int diag_win,
     i32* out_t_idx, i16* out_scores, i32* out_qpos, i32* out_tpos, i32* out_counts
 ) {
-    if (n_shapes < 1) n_shapes = 1;
-    if (n_shapes > MAX_SHAPES_W7) n_shapes = MAX_SHAPES_W7;
     if (Nq <= 0 || Nt <= 0 || top_k <= 0) {
         if (out_counts && Nq > 0) std::memset(out_counts, 0, (size_t)Nq * sizeof(i32));
         return;
     }
+    if (n_shapes < 1) n_shapes = 1;
+    if (n_shapes > MAX_SHAPES_W7) n_shapes = MAX_SHAPES_W7;
+    if (diag_win < 1) diag_win = 48;
     int n_threads = 1;
 #ifdef _OPENMP
     n_threads = omp_get_max_threads();
 #endif
 
-    i64 total_q_aa = q_offsets[Nq];
-    std::vector<u8> q_r11((size_t)total_q_aa);
-    #pragma omp parallel for schedule(static)
-    for (i64 i = 0; i < total_q_aa; ++i) q_r11[(size_t)i] = aa_to_r11(q_aa_flat[i]);
+    int8_t b62_p22[22][22];
+    for (int a = 0; a < 22; ++a)
+        for (int b = 0; b < 22; ++b)
+            b62_p22[a][b] = (a < 20 && b < 20) ? B62_I8[a][b] : ((a == 20 || b == 20) ? (int8_t)-4 : (int8_t)-1);
 
-    // SoA split:
-    //   hot[e]  = 8-byte u64: bits 35..45 = exact 11-bit bijective tag (hv >> 21), bits 0..34 = ALL 7 seed AAs!
-    //             (8 entries per 64-byte cache line; mix_u32 is a bijection so same bucket + same tag11 <=> exact key equality!)
-    //   cold[e] = 8-byte {q_idx, q_pos} — NEVER loaded from DRAM unless both tag11 matches AND seed score passes!
-    struct ColdSeed { u32 q_idx; u32 q_pos; };
-    std::vector<std::vector<u32>> h_off(n_shapes, std::vector<u32>(HASH_SIZE + 1, 0));
-    std::vector<std::vector<u64>> bloom(n_shapes, std::vector<u64>(1u << (BLOOM_BITS - 6), 0ULL));
-    std::vector<std::vector<u64>> h_hot(n_shapes);
-    std::vector<std::vector<ColdSeed>> h_cold(n_shapes);
-
-    #pragma omp parallel for schedule(static, 1)
-    for (int sh = 0; sh < n_shapes; ++sh) {
-        int span = SHAPE7_SPAN[sh];
-        const int* off = SHAPE7_OFF[sh];
-        std::vector<u32> cnt(HASH_SIZE, 0);
-        for (i64 qi = 0; qi < Nq; ++qi) {
-            i64 qs = q_offsets[qi], qe = q_offsets[qi + 1];
-            int qlen = (int)(qe - qs);
-            const u8* qr = q_r11.data() + qs;
-            if (q_stride == 1) {
-                for (int p = 0; p <= qlen - span; ++p) {
-                    u32 key;
-                    if (extract_key_r11_w7(qr, p, sh, key)) cnt[mix_u32(key) & HASH_MASK]++;
-                }
-            } else {
-                for (int f = 0; f < 3; ++f) {
-                    int n_aa = (qlen - f + 2) / 3;
-                    for (int a = 0; a <= n_aa - span; ++a) {
-                        u32 r0 = qr[f + (a + off[0]) * 3], r1 = qr[f + (a + off[1]) * 3], r2 = qr[f + (a + off[2]) * 3], r3 = qr[f + (a + off[3]) * 3];
-                        u32 r4 = qr[f + (a + off[4]) * 3], r5 = qr[f + (a + off[5]) * 3], r6 = qr[f + (a + off[6]) * 3];
-                        if ((r0 | r1 | r2 | r3 | r4 | r5 | r6) & 0xF0u) continue;
-                        u32 key = (r0 << 24) | (r1 << 20) | (r2 << 16) | (r3 << 12) | (r4 << 8) | (r5 << 4) | r6;
-                        cnt[mix_u32(key) & HASH_MASK]++;
-                    }
-                }
+    // 1. De-interleave query into contiguous stride-1 frames (Nf = Nq if protein, 3*Nq if 3-frame strand).
+    const int n_fr = (q_stride == 3) ? 3 : 1;
+    const i64 Nf = Nq * n_fr;
+    std::vector<i64> f_off((size_t)(Nf + 1), 0);
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        int qlen = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+        if (n_fr == 1) {
+            f_off[(size_t)(qi + 1)] = f_off[(size_t)qi] + qlen;
+        } else {
+            for (int f = 0; f < 3; ++f) {
+                int fl = (qlen > f) ? ((qlen - f + 2) / 3) : 0;
+                f_off[(size_t)(qi * 3 + f + 1)] = f_off[(size_t)(qi * 3 + f)] + fl;
             }
         }
-        u32 total = 0;
-        for (u32 b = 0; b < HASH_SIZE; ++b) { h_off[sh][b] = total; total += cnt[b]; }
-        h_off[sh][HASH_SIZE] = total;
-        h_hot[sh].resize(total);
-        h_cold[sh].resize(total);
-        std::vector<u32> cur(h_off[sh].begin(), h_off[sh].begin() + HASH_SIZE);
-        for (i64 qi = 0; qi < Nq; ++qi) {
-            i64 qs = q_offsets[qi], qe = q_offsets[qi + 1];
-            int qlen = (int)(qe - qs);
-            const u8* qr = q_r11.data() + qs;
-            const u8* qa = q_aa_flat + qs;
-            if (q_stride == 1) {
-                for (int p = 0; p <= qlen - span; ++p) {
-                    u32 key;
-                    if (extract_key_r11_w7(qr, p, sh, key)) {
-                        u32 hv = mix_u32(key);
-                        u32 b = hv & HASH_MASK;
-                        u32 tag11 = hv >> HASH_BITS;
-                        u32 bb = hv & BLOOM_MASK;
-                        bloom[sh][bb >> 6] |= (1ULL << (bb & 63u)) | (1ULL << ((hv >> 25) & 63u));
-                        u32 idx_e = cur[b]++;
-                        h_hot[sh][idx_e] = pack_hot_w7(tag11, qa[p+off[0]], qa[p+off[1]], qa[p+off[2]], qa[p+off[3]], qa[p+off[4]], qa[p+off[5]], qa[p+off[6]]);
-                        h_cold[sh][idx_e] = {(u32)qi, (u32)p};
-                    }
-                }
-            } else {
-                for (int f = 0; f < 3; ++f) {
-                    int n_aa = (qlen - f + 2) / 3;
-                    for (int a = 0; a <= n_aa - span; ++a) {
-                        u32 r0 = qr[f + (a + off[0]) * 3], r1 = qr[f + (a + off[1]) * 3], r2 = qr[f + (a + off[2]) * 3], r3 = qr[f + (a + off[3]) * 3];
-                        u32 r4 = qr[f + (a + off[4]) * 3], r5 = qr[f + (a + off[5]) * 3], r6 = qr[f + (a + off[6]) * 3];
-                        if ((r0 | r1 | r2 | r3 | r4 | r5 | r6) & 0xF0u) continue;
-                        u32 key = (r0 << 24) | (r1 << 20) | (r2 << 16) | (r3 << 12) | (r4 << 8) | (r5 << 4) | r6;
-                        u32 hv = mix_u32(key);
-                        u32 b = hv & HASH_MASK;
-                        u32 tag11 = hv >> HASH_BITS;
-                        u32 bb = hv & BLOOM_MASK;
-                        bloom[sh][bb >> 6] |= (1ULL << (bb & 63u)) | (1ULL << ((hv >> 25) & 63u));
-                        int p = f + a * 3;
-                        u32 idx_e = cur[b]++;
-                        h_hot[sh][idx_e] = pack_hot_w7(tag11, qa[p+off[0]*3], qa[p+off[1]*3], qa[p+off[2]*3], qa[p+off[3]*3], qa[p+off[4]*3], qa[p+off[5]*3], qa[p+off[6]*3]);
-                        h_cold[sh][idx_e] = {(u32)qi, (u32)p};
-                    }
+    }
+    const i64 tot_f_aa = f_off[(size_t)Nf];
+    std::vector<u8> f_aa((size_t)tot_f_aa);
+    std::vector<u8> f_red((size_t)tot_f_aa);
+    #pragma omp parallel for schedule(static)
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        const u8* qa = q_aa_flat + q_offsets[qi];
+        int qlen = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+        if (n_fr == 1) {
+            i64 d0 = f_off[(size_t)qi];
+            for (int p = 0; p < qlen; ++p) {
+                u8 a = qa[p];
+                f_aa[(size_t)(d0 + p)] = a;
+                f_red[(size_t)(d0 + p)] = aa_to_r11(a);
+            }
+        } else {
+            for (int f = 0; f < 3; ++f) {
+                i64 d0 = f_off[(size_t)(qi * 3 + f)];
+                int fl = (int)(f_off[(size_t)(qi * 3 + f + 1)] - d0);
+                for (int a = 0; a < fl; ++a) {
+                    u8 c = qa[f + a * 3];
+                    f_aa[(size_t)(d0 + a)] = c;
+                    f_red[(size_t)(d0 + a)] = aa_to_r11(c);
                 }
             }
         }
     }
 
-    int8_t b62_p21[21][21];
-    for (int a = 0; a < 21; ++a)
-        for (int b = 0; b < 21; ++b)
-            b62_p21[a][b] = (a < 20 && b < 20) ? B62_I8[a][b] : (int8_t)-1;
+    // 2. Adaptive L2-resident Bloom & single-shape reusable 8-byte SoA HotSeed buffers (~6x lower peak RAM!).
+    struct ColdSeed { u32 f_idx; u32 f_pos; };
+    const u32 est_seeds = (tot_f_aa > 0x7FFFFFFFLL) ? 0x7FFFFFFFu : (u32)tot_f_aa;
+    const u32 BB = (est_seeds < 180000u) ? 21u : ((est_seeds < 450000u) ? 22u : ((est_seeds < 1200000u) ? 23u : 24u));
+    const u32 BM = (1u << BB) - 1u;
+    const u32 HB = (est_seeds < 250000u) ? 18u : ((est_seeds < 800000u) ? 19u : 21u);
+    const u32 HS = 1u << HB, HM = HS - 1u;
 
+    std::vector<u32> h_off(HS + 1, 0u);
+    std::vector<u64> bloom(1u << (BB - 6), 0ULL);
+    std::vector<u64> h_hot;
+    std::vector<ColdSeed> h_cold;
+
+    // 3. Stream targets one shape at a time with exact monotone top-k pruning, 64-bin parallel merge,
+    //    collision-free linear-probing Altschul 2-Hit (s7 >= 18 two-hit within diag_win OR s7 >= 26 single-hit),
+    //    and zero-loss same-diagonal last_end_tp deduplication (100% target/query/revcomp shuffle invariant!).
+    static constexpr int S7_WEAK = 18;
+    static constexpr int S7_SINGLE = 26;
     struct Cand { i32 t_idx; i16 score; i32 q_pos; i32 t_pos; };
     auto cmp_cand = [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
@@ -291,17 +241,44 @@ extern "C" void fast_cpu_prefilter_r11_w7(
     for (i64 qi = 0; qi < Nq; ++qi) global_cands[(size_t)qi].reserve((size_t)std::min(top_k, 64));
     std::vector<i16> kth_thr((size_t)Nq, (i16)min_ungap);
 
+    struct DiagEntry { u64 key; i32 last_j; i32 end_tp; i32 stamp; };
     static constexpr int N_BINS = 64;
     struct ThrWork {
         std::vector<i32> seen_t;
         std::vector<i16> best_s;
-        std::vector<i32> best_qp;
-        std::vector<i32> best_tp;
+        std::vector<i32> best_qp, best_tp;
         std::vector<u32> touched;
-        std::vector<u8> tr11;
-        struct HitJob { int j; u32 hv; u32 s0; u32 s1; };
-        std::vector<HitJob> hq;
+        struct HJ { int j; u32 hv; u32 s0, s1; };
+        std::vector<HJ> hq;
+        std::vector<DiagEntry> dtab;
+        u32 dmask = 2047u;
+        u32 dused = 0u;
         std::vector<std::pair<u32, Cand>> bins[N_BINS];
+
+        inline DiagEntry* lookup_or_insert(u64 key, i32 stamp, bool& found) {
+            if ((dused + 1u) * 2u >= (dmask + 1u)) {
+                u32 new_sz = (dmask + 1u) * 2u;
+                u32 new_mask = new_sz - 1u;
+                std::vector<DiagEntry> nt(new_sz, {0ULL, -1000000, -1, -1});
+                for (const auto& e : dtab) {
+                    if (e.stamp != stamp) continue;
+                    u32 p = (u32)((e.key * 0x9E3779B97F4A7C15ULL) >> 32) & new_mask;
+                    while (nt[p].stamp == stamp) p = (p + 1u) & new_mask;
+                    nt[p] = e;
+                }
+                dtab.swap(nt);
+                dmask = new_mask;
+            }
+            u32 p = (u32)((key * 0x9E3779B97F4A7C15ULL) >> 32) & dmask;
+            while (dtab[p].stamp == stamp) {
+                if (dtab[p].key == key) { found = true; return &dtab[p]; }
+                p = (p + 1u) & dmask;
+            }
+            found = false;
+            dtab[p] = {key, -1000000, -1, stamp};
+            dused++;
+            return &dtab[p];
+        }
     };
     std::vector<ThrWork> twork(n_threads);
     for (int t = 0; t < n_threads; ++t) {
@@ -310,147 +287,255 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         twork[t].best_qp.assign((size_t)Nq, 0);
         twork[t].best_tp.assign((size_t)Nq, 0);
         twork[t].touched.reserve(128);
-        twork[t].tr11.reserve(2048);
-        twork[t].hq.reserve(512);
+        twork[t].hq.reserve(256);
+        twork[t].dtab.assign(2048u, {0ULL, -1000000, -1, -1});
+        twork[t].dmask = 2047u;
     }
 
-    const bool use_s7 = (s7_min > 0);
-    constexpr i64 T_CHUNK = 16384;
-    for (i64 t_lo = 0; t_lo < Nt; t_lo += T_CHUNK) {
-        i64 t_hi = std::min(Nt, t_lo + T_CHUNK);
-        const i16* kth_ptr = kth_thr.data();
+    const u64 tag_mask = ~((1ULL << 35) - 1ULL);
+    constexpr i64 T_CHUNK = 32768; // Larger chunk (18 chunks vs 35) -> half the merge/barrier overhead!
+    // Parallel 64-partition bucket build buffers (reused across shapes -> ~5 MB total, 32x faster build!)
+    static constexpr int PB = 64;
+    const u32 b_per_p = HS / (u32)PB;
+    struct RawQSeed { u32 hv; u64 hot; ColdSeed cold; };
+    std::vector<u32> p_tot(PB, 0u);
+    std::vector<u32> p_base(PB + 1, 0u);
+    std::vector<std::vector<u8>> thr_tred(n_threads);
+    for (int t = 0; t < n_threads; ++t) thr_tred[t].reserve(2048);
 
+    // Outer loop over single shape: parallel 64-partition build into ONE reusable HotSeed + Bloom table!
+    for (int sh = 0; sh < n_shapes; ++sh) {
+        const int span = SHAPE7_SPAN[sh];
+        const int* off = SHAPE7_OFF[sh];
+
+        std::fill(bloom.begin(), bloom.end(), 0ULL);
+
+        // Step A: parallel extract query seeds into thread-local 64-way partition buffers
+        std::vector<std::vector<std::vector<RawQSeed>>> thr_part(n_threads, std::vector<std::vector<RawQSeed>>(PB));
         #pragma omp parallel
         {
             int tid = 0;
 #ifdef _OPENMP
             tid = omp_get_thread_num();
 #endif
-            auto& tw = twork[tid];
-            for (int b = 0; b < N_BINS; ++b) tw.bins[b].clear();
-            i32* seen_t = tw.seen_t.data();
-            i16* best_s = tw.best_s.data();
-            i32* best_qp = tw.best_qp.data();
-            i32* best_tp = tw.best_tp.data();
-            auto& touched = tw.touched;
-            auto& tr11 = tw.tr11;
-            auto& hq = tw.hq;
+            auto& myp = thr_part[tid];
+            #pragma omp for schedule(dynamic, 64)
+            for (i64 fi = 0; fi < Nf; ++fi) {
+                i64 fs = f_off[(size_t)fi], fe = f_off[(size_t)(fi + 1)];
+                int flen = (int)(fe - fs);
+                const u8* fr = f_red.data() + fs;
+                const u8* fa = f_aa.data() + fs;
+                for (int pos = 0; pos <= flen - span; ++pos) {
+                    u32 key;
+                    if (!extract_key_r11_w7(fr, pos, sh, key)) continue;
+                    u32 hv = mix_u32(key);
+                    u32 b = hv & HM;
+                    u64 pk = pack_hot_w7(
+                        hv >> HB,
+                        fa[pos + off[0]], fa[pos + off[1]], fa[pos + off[2]], fa[pos + off[3]],
+                        fa[pos + off[4]], fa[pos + off[5]], fa[pos + off[6]]
+                    );
+                    myp[b / b_per_p].push_back({hv, pk, {(u32)fi, (u32)pos}});
+                }
+            }
+        }
+        // Step B: compute exact partition sizes & total
+        for (int p = 0; p < PB; ++p) {
+            u32 s = 0;
+            for (int t = 0; t < n_threads; ++t) s += (u32)thr_part[t][p].size();
+            p_tot[p] = s;
+        }
+        u32 tot = 0;
+        for (int p = 0; p < PB; ++p) { p_base[p] = tot; tot += p_tot[p]; }
+        p_base[PB] = tot;
+        h_hot.resize(tot);
+        h_cold.resize(tot);
+        h_off[HS] = tot;
 
-            #pragma omp for schedule(dynamic, 128)
-            for (i64 ti = t_lo; ti < t_hi; ++ti) {
-                i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
-                int tlen = (int)(te - ts);
-                if (tlen < 11) continue;
-                const u8* tseq = t_aa_flat + ts;
-                tr11.resize((size_t)tlen);
-                for (int j = 0; j < tlen; ++j) tr11[(size_t)j] = aa_to_r11(tseq[j]);
-                const u8* trp = tr11.data();
-                touched.clear();
+        // Step C: parallel per-partition exact CSR scatter (zero atomics! each partition owns disjoint buckets [p*b_per_p .. (p+1)*b_per_p)!)
+        #pragma omp parallel for schedule(dynamic, 1)
+        for (int p = 0; p < PB; ++p) {
+            u32 b0 = (u32)p * b_per_p;
+            std::vector<u32> lcnt(b_per_p, 0u);
+            for (int t = 0; t < n_threads; ++t)
+                for (const auto& s : thr_part[t][p]) lcnt[(s.hv & HM) - b0]++;
+            u32 run = p_base[p];
+            for (u32 lb = 0; lb < b_per_p; ++lb) { h_off[b0 + lb] = run; run += lcnt[lb]; }
+            std::vector<u32> lcur(b_per_p);
+            for (u32 lb = 0; lb < b_per_p; ++lb) lcur[lb] = h_off[b0 + lb];
+            for (int t = 0; t < n_threads; ++t) {
+                for (const auto& s : thr_part[t][p]) {
+                    u32 ie = lcur[(s.hv & HM) - b0]++;
+                    h_hot[ie] = s.hot;
+                    h_cold[ie] = s.cold;
+                }
+                std::vector<RawQSeed>().swap(thr_part[t][p]);
+            }
+        }
+        // Populate Bloom in parallel: reconstruct exact hv = (tag << HB) | b from h_hot[e] and bucket b.
+        #pragma omp parallel for schedule(static)
+        for (u32 b = 0; b < HS; ++b) {
+            u32 s0 = h_off[b], s1 = h_off[b + 1];
+            for (u32 e = s0; e < s1; ++e) {
+                u32 hv = ((u32)(h_hot[e] >> 35) << HB) | b;
+                u32 bb = hv & BM;
+                u64 bm = (1ULL << (bb & 63u)) | (1ULL << ((hv >> 24) & 63u));
+                __atomic_fetch_or(&bloom[bb >> 6], bm, __ATOMIC_RELAXED);
+            }
+        }
 
-                for (int sh = 0; sh < n_shapes; ++sh) {
-                    int span = SHAPE7_SPAN[sh];
-                    const int* off = SHAPE7_OFF[sh];
+        const u32* off_arr = h_off.data();
+        const u64* hot_arr = h_hot.data();
+        const ColdSeed* cold_arr = h_cold.data();
+        const u64* bloom_arr = bloom.data();
+
+        for (i64 t_lo = 0; t_lo < Nt; t_lo += T_CHUNK) {
+            i64 t_hi = std::min(Nt, t_lo + T_CHUNK);
+            const i16* kth_ptr = kth_thr.data();
+            for (int t = 0; t < n_threads; ++t)
+                for (int b = 0; b < N_BINS; ++b) twork[t].bins[b].clear();
+
+            #pragma omp parallel
+            {
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                auto& tw = twork[tid];
+                auto& tred = thr_tred[tid];
+                i32* seen_t = tw.seen_t.data();
+                i16* best_s = tw.best_s.data();
+                i32* best_qp = tw.best_qp.data();
+                i32* best_tp = tw.best_tp.data();
+                auto& touched = tw.touched;
+                auto& hq = tw.hq;
+
+                #pragma omp for schedule(dynamic, 128)
+                for (i64 ti = t_lo; ti < t_hi; ++ti) {
+                    i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
+                    int tlen = (int)(te - ts);
                     int lim = tlen - span + 1;
                     if (lim <= 0) continue;
-                    const u32* off_arr = h_off[sh].data();
-                    const u64* hot_arr = h_hot[sh].data();
-                    const ColdSeed* cold_arr = h_cold[sh].data();
-                    const u64* bloom_arr = bloom[sh].data();
-
-                    // Stage 1: scan target residues, filter via Bloom, and prefetch off_arr[b] ahead!
+                    const u8* tseq = t_aa_flat + ts;
+                    tred.resize((size_t)tlen);
+                    for (int k = 0; k < tlen; ++k) tred[(size_t)k] = aa_to_r11(tseq[k]);
+                    const u8* trp = tred.data();
                     hq.clear();
+                    touched.clear();
+                    tw.dused = 0u;
+                    const i32 stamp = (i32)ti * 16 + sh;
+
                     for (int j = 0; j < lim; ++j) {
                         u32 key;
                         if (!extract_key_r11_w7(trp, j, sh, key)) continue;
                         u32 hv = mix_u32(key);
-                        u32 bb = hv & BLOOM_MASK;
-                        u64 bm = (1ULL << (bb & 63u)) | (1ULL << ((hv >> 25) & 63u));
+                        u32 bb = hv & BM;
+                        u64 bm = (1ULL << (bb & 63u)) | (1ULL << ((hv >> 24) & 63u));
                         if ((bloom_arr[bb >> 6] & bm) != bm) continue;
-                        u32 b = hv & HASH_MASK;
-#if defined(__GNUC__) || defined(__clang__)
+                        u32 b = hv & HM;
                         __builtin_prefetch(off_arr + b, 0, 1);
-#endif
                         hq.push_back({j, hv, b, 0});
                     }
-                    // Stage 2: resolve bucket bounds [s0, s1) and prefetch hot_arr[s0] ahead!
                     size_t n_hq = 0;
                     for (size_t q = 0; q < hq.size(); ++q) {
                         u32 b = hq[q].s0;
                         u32 s0 = off_arr[b], s1 = off_arr[b + 1];
                         if (s0 == s1) continue;
-#if defined(__GNUC__) || defined(__clang__)
                         __builtin_prefetch(hot_arr + s0, 0, 1);
-#endif
                         hq[n_hq++] = {hq[q].j, hq[q].hv, s0, s1};
                     }
-                    // Stage 3: process hot_arr buckets (already prefetched into L1/L2!)
                     for (size_t q = 0; q < n_hq; ++q) {
-#if defined(__GNUC__) || defined(__clang__)
                         if (q + 8 < n_hq) __builtin_prefetch(hot_arr + hq[q + 8].s0, 0, 1);
-#endif
                         int j = hq[q].j;
-                        u32 hv = hq[q].hv;
-                        u32 s0 = hq[q].s0, s1 = hq[q].s1;
-
-                        const u64 tag_shift = (u64)(hv >> HASH_BITS) << 35;
-                        const int8_t* tb0 = b62_p21[(tseq[j + off[0]] < 20u) ? tseq[j + off[0]] : 20u];
-                        const int8_t* tb1 = b62_p21[(tseq[j + off[1]] < 20u) ? tseq[j + off[1]] : 20u];
-                        const int8_t* tb2 = b62_p21[(tseq[j + off[2]] < 20u) ? tseq[j + off[2]] : 20u];
-                        const int8_t* tb3 = b62_p21[(tseq[j + off[3]] < 20u) ? tseq[j + off[3]] : 20u];
-                        const int8_t* tb4 = b62_p21[(tseq[j + off[4]] < 20u) ? tseq[j + off[4]] : 20u];
-                        const int8_t* tb5 = b62_p21[(tseq[j + off[5]] < 20u) ? tseq[j + off[5]] : 20u];
-                        const int8_t* tb6 = b62_p21[(tseq[j + off[6]] < 20u) ? tseq[j + off[6]] : 20u];
-
+                        u32 hv = hq[q].hv, s0 = hq[q].s0, s1 = hq[q].s1;
+                        u64 tag_s = (u64)(hv >> HB) << 35;
+                        const int8_t* tb0 = b62_p22[(tseq[j + off[0]] < 20u) ? tseq[j + off[0]] : 21u];
+                        const int8_t* tb1 = b62_p22[(tseq[j + off[1]] < 20u) ? tseq[j + off[1]] : 21u];
+                        const int8_t* tb2 = b62_p22[(tseq[j + off[2]] < 20u) ? tseq[j + off[2]] : 21u];
+                        const int8_t* tb3 = b62_p22[(tseq[j + off[3]] < 20u) ? tseq[j + off[3]] : 21u];
+                        const int8_t* tb4 = b62_p22[(tseq[j + off[4]] < 20u) ? tseq[j + off[4]] : 21u];
+                        const int8_t* tb5 = b62_p22[(tseq[j + off[5]] < 20u) ? tseq[j + off[5]] : 21u];
+                        const int8_t* tb6 = b62_p22[(tseq[j + off[6]] < 20u) ? tseq[j + off[6]] : 21u];
                         for (u32 e = s0; e < s1; ++e) {
                             u64 h = hot_arr[e];
-                            if ((h & ~((1ULL << 35) - 1ULL)) != tag_shift) continue;
-                            int s6 = tb0[h & 31u] + tb1[(h >> 5) & 31u] + tb2[(h >> 10) & 31u]
-                                   + tb3[(h >> 15) & 31u] + tb4[(h >> 20) & 31u] + tb5[(h >> 25) & 31u];
-                            if (use_s7) {
-                                if (s6 + tb6[(h >> 30) & 31u] < s7_min) continue;
-                            } else {
-                                if (s6 < 16) continue;
+                            if ((h & tag_mask) != tag_s) continue;
+                            int s7 = tb0[h & 31u] + tb1[(h >> 5) & 31u] + tb2[(h >> 10) & 31u]
+                                   + tb3[(h >> 15) & 31u] + tb4[(h >> 20) & 31u] + tb5[(h >> 25) & 31u]
+                                   + tb6[(h >> 30) & 31u];
+                            if (s7 < S7_WEAK) continue;
+                            u32 fi = cold_arr[e].f_idx;
+                            int fp = (int)cold_arr[e].f_pos;
+                            u64 fd = ((u64)fi << 32) | (u64)(u32)(fp - j + 0x40000000);
+                            bool found = false;
+                            DiagEntry* de = tw.lookup_or_insert(fd, stamp, found);
+                            if (found && de->end_tp >= 0 && j <= de->end_tp) {
+                                de->last_j = j;
+                                continue;
                             }
-                            u32 qi = cold_arr[e].q_idx;
-                            int qp = (int)cold_arr[e].q_pos;
-                            i64 qs = q_offsets[qi];
-                            int qlen = (int)(q_offsets[qi + 1] - qs);
-                            int sc = ungapped_xdrop(q_aa_flat + qs, qlen, qp, q_stride, tseq, tlen, j, span, xdrop);
-                            i16 thr_q = kth_ptr[qi];
-                            if (sc >= (int)thr_q) {
+                            bool trigger = (s7 >= S7_SINGLE) || (found && (j - de->last_j) <= diag_win);
+                            de->last_j = j;
+                            if (!trigger) continue;
+
+                            u32 qi = (n_fr == 1) ? fi : (fi / 3u);
+                            i64 fs = f_off[(size_t)fi];
+                            int flen = (int)(f_off[(size_t)(fi + 1)] - fs);
+                            int end_tp = j;
+                            int sc = ungapped_xdrop_s1_end(
+                                f_aa.data() + fs, flen, fp,
+                                tseq, tlen, j, span, xdrop, b62_p22, end_tp
+                            );
+                            if (end_tp > de->end_tp) de->end_tp = end_tp;
+                            if (sc >= (int)kth_ptr[qi]) {
                                 i16 sc16 = (sc > 32767) ? (i16)32767 : (i16)sc;
-                                if (seen_t[qi] != (i32)ti) {
-                                    seen_t[qi] = (i32)ti;
-                                    best_s[qi] = sc16; best_qp[qi] = qp; best_tp[qi] = j;
+                                int orig_qp = (n_fr == 1) ? fp : ((int)(fi % 3u) + fp * 3);
+                                if (seen_t[qi] != stamp) {
+                                    seen_t[qi] = stamp;
+                                    best_s[qi] = sc16;
+                                    best_qp[qi] = orig_qp;
+                                    best_tp[qi] = j;
                                     touched.push_back(qi);
-                                } else if (sc16 > best_s[qi]) {
-                                    best_s[qi] = sc16; best_qp[qi] = qp; best_tp[qi] = j;
+                                } else if (sc16 > best_s[qi]
+                                           || (sc16 == best_s[qi] && (orig_qp < best_qp[qi] || (orig_qp == best_qp[qi] && j < best_tp[qi])))) {
+                                    best_s[qi] = sc16;
+                                    best_qp[qi] = orig_qp;
+                                    best_tp[qi] = j;
                                 }
                             }
                         }
                     }
-                }
-                for (u32 qi : touched) {
-                    tw.bins[qi & (N_BINS - 1)].push_back({qi, {(i32)ti, best_s[qi], best_qp[qi], best_tp[qi]}});
-                }
-            }
-        }
-
-        #pragma omp parallel for schedule(dynamic, 1)
-        for (int b = 0; b < N_BINS; ++b) {
-            for (int t = 0; t < n_threads; ++t) {
-                for (const auto& kv : twork[t].bins[b]) global_cands[kv.first].push_back(kv.second);
-            }
-            for (i64 qi = b; qi < Nq; qi += N_BINS) {
-                auto& vec = global_cands[(size_t)qi];
-                if ((int)vec.size() >= top_k) {
-                    if ((int)vec.size() > top_k) {
-                        std::nth_element(vec.begin(), vec.begin() + top_k, vec.end(), cmp_cand);
-                        vec.resize((size_t)top_k);
+                    for (u32 qi : touched) {
+                        tw.bins[qi & (N_BINS - 1)].push_back({qi, {(i32)ti, best_s[qi], best_qp[qi], best_tp[qi]}});
                     }
-                    i16 min_sc = vec[0].score;
-                    for (int k = 1; k < top_k; ++k) if (vec[(size_t)k].score < min_sc) min_sc = vec[(size_t)k].score;
-                    if (min_sc > kth_thr[(size_t)qi]) kth_thr[(size_t)qi] = min_sc;
+                }
+            }
+
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (int b = 0; b < N_BINS; ++b) {
+                for (int t = 0; t < n_threads; ++t)
+                    for (const auto& kv : twork[t].bins[b]) global_cands[kv.first].push_back(kv.second);
+                for (i64 qi = b; qi < Nq; qi += N_BINS) {
+                    auto& vec = global_cands[(size_t)qi];
+                    if (vec.empty()) continue;
+                    std::sort(vec.begin(), vec.end(), [](const Cand& x, const Cand& y) {
+                        if (x.t_idx != y.t_idx) return x.t_idx < y.t_idx;
+                        if (x.score != y.score) return x.score > y.score;
+                        if (x.q_pos != y.q_pos) return x.q_pos < y.q_pos;
+                        return x.t_pos < y.t_pos;
+                    });
+                    size_t w_u = 0;
+                    for (size_t r_u = 0; r_u < vec.size(); ++r_u) {
+                        if (w_u == 0 || vec[r_u].t_idx != vec[w_u - 1].t_idx) vec[w_u++] = vec[r_u];
+                    }
+                    vec.resize(w_u);
+                    if ((int)vec.size() >= top_k) {
+                        if ((int)vec.size() > top_k) {
+                            std::nth_element(vec.begin(), vec.begin() + top_k, vec.end(), cmp_cand);
+                            vec.resize((size_t)top_k);
+                        }
+                        i16 min_sc = vec[0].score;
+                        for (int k = 1; k < top_k; ++k) if (vec[(size_t)k].score < min_sc) min_sc = vec[(size_t)k].score;
+                        if (min_sc > kth_thr[(size_t)qi]) kth_thr[(size_t)qi] = min_sc;
+                    }
                 }
             }
         }
@@ -467,14 +552,19 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         }
         std::sort(vec.begin(), vec.end(), cmp_cand);
         out_counts[qi] = cnt;
-        i32* dst_t = out_t_idx + qi * top_k;
-        i16* dst_s = out_scores + qi * top_k;
-        i32* dst_p = out_qpos + qi * top_k;
-        i32* dst_tp = out_tpos + qi * top_k;
+        i32* dst_t  = out_t_idx  + qi * top_k;
+        i16* dst_s  = out_scores + qi * top_k;
+        i32* dst_p  = out_qpos   + qi * top_k;
+        i32* dst_tp = out_tpos   + qi * top_k;
         for (int k = 0; k < cnt; ++k) {
-            dst_t[k] = vec[k].t_idx; dst_s[k] = vec[k].score; dst_p[k] = vec[k].q_pos; dst_tp[k] = vec[k].t_pos;
+            dst_t[k]  = vec[k].t_idx;
+            dst_s[k]  = vec[k].score;
+            dst_p[k]  = vec[k].q_pos;
+            dst_tp[k] = vec[k].t_pos;
         }
-        for (int k = cnt; k < top_k; ++k) { dst_t[k] = -1; dst_s[k] = 0; dst_p[k] = 0; dst_tp[k] = 0; }
+        for (int k = cnt; k < top_k; ++k) {
+            dst_t[k] = -1; dst_s[k] = 0; dst_p[k] = 0; dst_tp[k] = 0;
+        }
     }
 }
 
@@ -1234,7 +1324,8 @@ static inline __m256i shift_left_1_epi16_avx2(__m256i x, i16 fill0) {
 __attribute__((target("avx2")))
 static i32 sw_b62_striped_avx2_one(
     const u8* q, int Lq, int q_stride, const u8* t, int Lt, bool rev_t,
-    int go, int ge, int fs, int stop_pen
+    int go, int ge, int fs, int stop_pen,
+    std::vector<i16>& prof, std::vector<i16>& H_ring, std::vector<i16>& F_ring
 ) {
     if (Lq <= 0 || Lt <= 0) return 0;
     const int step = q_stride;
@@ -1248,7 +1339,8 @@ static i32 sw_b62_striped_avx2_one(
     const __m256i v_fs   = _mm256_set1_epi16((i16)fs);
 
     // Plain std::vector<i16> with unaligned loadu/storeu: 100% immune to pre-C++17 aligned-new limits (e.g. macOS x86_64 <10.13)!
-    std::vector<i16> prof((size_t)22 * (size_t)stride16);
+    size_t need_p = (size_t)22 * (size_t)stride16;
+    if (prof.size() < need_p) prof.resize(need_p);
     for (int qa = 0; qa < 22; ++qa) {
         const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
         const bool q_stop = (qa == 20);
@@ -1265,8 +1357,11 @@ static i32 sw_b62_striped_avx2_one(
         }
     }
 
-    std::vector<i16> H_ring((size_t)5 * (size_t)stride16, 0);
-    std::vector<i16> F_ring((size_t)5 * (size_t)stride16, NEG16);
+    size_t need_r = (size_t)5 * (size_t)stride16;
+    if (H_ring.size() < need_r) H_ring.resize(need_r);
+    if (F_ring.size() < need_r) F_ring.resize(need_r);
+    std::memset(H_ring.data(), 0, need_r * sizeof(i16));
+    std::fill_n(F_ring.data(), need_r, NEG16);
     __m256i v_best = v_zero;
 
     for (int i = 0; i < Lq; ++i) {
@@ -1347,22 +1442,28 @@ extern "C" void fast_cpu_sw_b62_batch(
     if (P <= 0) return;
     constexpr float HALFBIT_TO_NAT = 0.34657359027997264f;
     const bool use_avx2 = (force_scalar == 0) && cpu_supports_avx2_runtime();
-    #pragma omp parallel for schedule(dynamic, 16)
-    for (i64 k = 0; k < P; ++k) {
-        i32 qi = pair_q[k], ti = pair_t[k];
-        const u8* q = q_aa_flat + q_offsets[qi] + pair_q_off[k];
-        int Lq = (int)pair_q_len[k];
-        const u8* t = t_aa_flat + t_offsets[ti];
-        int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
-        i32 sc = 0;
+    #pragma omp parallel
+    {
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
-        if (use_avx2) sc = sw_b62_striped_avx2_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
-        else          sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
-#else
-        (void)use_avx2;
-        sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
+        std::vector<i16> prof, H_ring, F_ring;
 #endif
-        out_nats[k] = (float)sc * HALFBIT_TO_NAT;
+        #pragma omp for schedule(dynamic, 16)
+        for (i64 k = 0; k < P; ++k) {
+            i32 qi = pair_q[k], ti = pair_t[k];
+            const u8* q = q_aa_flat + q_offsets[qi] + pair_q_off[k];
+            int Lq = (int)pair_q_len[k];
+            const u8* t = t_aa_flat + t_offsets[ti];
+            int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+            i32 sc = 0;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+            if (use_avx2) sc = sw_b62_striped_avx2_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen, prof, H_ring, F_ring);
+            else          sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
+#else
+            (void)use_avx2;
+            sc = sw_b62_scalar_one(q, Lq, q_stride, t, Lt, rev_t != 0, go, ge, fs, stop_pen);
+#endif
+            out_nats[k] = (float)sc * HALFBIT_TO_NAT;
+        }
     }
 }
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.15.0] - 2026-12-22
+
+### Added
+- **6-Shape R11 Two-Hit Diagonal Prefilter with Near-Lossless Collision-Free Deduplication (`libparallax_seqcpu` ABI v4):** Replaces single-hit 4-shape seeding with 6 orthogonal weight-7 R11 spaced shapes using an auto-growing open-addressed diagonal table (`diag_win = 48`, `S7_WEAK = 18`, `S7_SINGLE = 26`, 0 evictions; same-shape overlapping hits within 48 AA trigger extension) and near-lossless same-diagonal extension deduplication (`j <= end_tp`), preserving 100% target-shuffle, query-shuffle, reverse-complement, and AVX2-vs-scalar SHA-256 invariance.
+- **Parallel 1-Shape-at-a-Time Seed-Table Reuse & De-Interleaved Stride-1 Query Frames:** Builds one 64-partition compact 8-byte SoA `HotSeed` + adaptive L2-resident Bloom filter per shape and streams targets with L1-resident reduced target buffers, cutting 32-thread mean wall time to 6.72 s (-9.7% vs. v0.14.0, -48.5% vs. v0.13.0 on x86-64 AVX2) and peak RAM to 587.8 MB (-5.1% vs. v0.14.0 with `MALLOC_ARENA_MAX=4`; ~+3% under default glibc arenas).
+- **Hoisted Layer-3 Striped SW Buffers & Edge-Case Guards:** Reuses per-thread `prof`, `H_ring`, and `F_ring` buffers in `fast_cpu_sw_b62_batch` with zero behavioral change; enforces early return on `Nq <= 0 || Nt <= 0 || top_k <= 0` and passes `FAST_DIAG_WIN` explicitly in `calibrate_fast_b62`.
+- **Self-Consistent Refitted `--fast` Calibration (`alp_fast_b62.json`):** Refitted via conditional Gumbel MLE (`blastp`: `lam0 = 0.707`, `K0 = 1.105325e-6`; `blastx`: `lam0 = 0.788`, `K0 = 2.367439e-6`).
+- **Regression Tests:** Added `test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance` and `test_v0150_prefilter_nonpositive_top_k_and_empty_guards` in `tests/test_v0130_fast_cpu_and_db.py`, and updated `.github/workflows/publish.yml` to assert `parallax_seqcpu_abi_version() == 4`.
+
+### Benchmarks (Matched 32-Thread x86-64 AVX2 CPU, 558k Swiss-Prot, Zero GPU)
+- **Mean 4-task wall / RAM / discovery:** 6.72 s / 587.8 MB (`MALLOC_ARENA_MAX=4`) / 0.5273 vs. v0.14.0 7.44 s / 619.2 MB / 0.5221 (+0.52 pp discovery, -9.7% wall, -5.1% RAM).
+- **Remote domains & viral fossils (`--fast`):** CATH40 `blastp` 0.1536 (+0.81 pp, 0/0 decoys), `blastx` 0.1522 (+0.82 pp, 3/1 decoys vs. 1/0 in v0.14.0), 300 bp 0.1115 (+0.69 pp, 2/0 vs. 0/0), 150 bp 0.0588 (+0.51 pp, 1/0 vs. 0/0), `fs5` 0.0551 (-0.08 pp, 0/0), SCOPe40 2.08 0.1329 (+0.87 pp, 0/0 decoys), Dev EVEs 0.9550 AUPRC / 0.9467 recall (+2.13 / +2.67 pp, 0.00 FP/Mb), Blind-2 EVEs 0.9311 AUPRC (+3.32 pp, 0.00 FP/Mb; 0.760 recall [19/25] at E ≤ 1e-5 vs. 0.800 [20/25]).
+- **Like-for-like null calibration & invariance:** 0 FPs at E ≤ 1e-3 and E ≤ 1e-5 across all 4 structureless scales (5k / 15k / 558k / 1.1M 2-block), `tblastn`/`tblastx` (0/0/0 across all 4 sizes), and `fwd_bp`/`fwd_bx` (184/0/0 [0.97×] and 193/0/0 [1.01×]); `RS_bp` 94/0/0 (0.99×), `RS_bx` 106/2/0 (1.11×), `dinuc_cath` 79/0/0, `hg38` intergenic vs. 5k CATH40 58/12/9 (vs. 48/12/9), 51–150 nt short reads 0 at E ≤ 1e-5 (75 nt: 3,366/12/0 at 0.1/1e-3/1e-5, 1.77× at E ≤ 0.1), and 0-diff shuffle/revcomp/scalar invariance.
+- **Default ProstT5 mode:** Zero code or output change (0-byte SHA-256 drift vs. v0.12.0–v0.14.0).
+
 ## [0.14.0] - 2026-12-22
 
 ### Fast CPU Engine Speed & Memory Overhaul (100% Byte-Exact Output Parity with v0.13.0)

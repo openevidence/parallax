@@ -753,6 +753,11 @@ class ParallaxIndex:
         man_p = self.index_dir / "manifest.json"
         if man_p.exists():
             man = json.loads(man_p.read_text())
+            if man.get("mode") == "aa_only":
+                raise ValueError(
+                    f"Index {self.index_dir} is a sequence-only fast CPU index (mode='aa_only'). "
+                    "Pass --fast to search it on CPU, or rebuild with `parallax makedb` (without --fast) for full ProstT5 structural search."
+                )
             self.format_version = int(man.get("format_version", 2))
             self.t_conf_packed = bool(man.get("t_conf_packed", False))
             self.model_sha256 = man.get("model_sha256", "")

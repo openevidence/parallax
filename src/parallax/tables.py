@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 import numpy as np
-from numba import njit
 
 AA_ALPHABET = "ACDEFGHIKLMNPQRSTVWY"
 AA_TO_IDX = {a: i for i, a in enumerate(AA_ALPHABET)}
@@ -138,8 +137,16 @@ BLOSUM62_HALFBITS = np.array([
 BLOSUM62_NATS = (BLOSUM62_HALFBITS * (np.log(2.0) / 2.0)).astype(np.float32)
 
 
-@njit(cache=True)
-def _dna_bytes_to_2strand_codons_numba(dna_u8: np.ndarray, base_map: np.ndarray, comp_base: np.ndarray, c2aa: np.ndarray):
+_DNA_2STRAND_NB = None
+
+def _get_dna_2strand_nb():
+    global _DNA_2STRAND_NB
+    if _DNA_2STRAND_NB is None:
+        from numba import njit
+        _DNA_2STRAND_NB = njit(cache=True)(_dna_bytes_to_2strand_codons_py)
+    return _DNA_2STRAND_NB
+
+def _dna_bytes_to_2strand_codons_py(dna_u8: np.ndarray, base_map: np.ndarray, comp_base: np.ndarray, c2aa: np.ndarray):
     n = dna_u8.shape[0]
     if n < 3:
         empty = np.empty(0, dtype=np.uint8)
@@ -171,7 +178,7 @@ def _dna_bytes_to_2strand_codons_numba(dna_u8: np.ndarray, base_map: np.ndarray,
 def dna_to_2strand_codons(dna_seq: str, genetic_code: int = 1):
     """Encode DNA/RNA sequence into 2-strand codon-stride-1 arrays for any NCBI genetic code."""
     arr = np.frombuffer(dna_seq.encode("ascii", errors="ignore"), dtype=np.uint8)
-    return _dna_bytes_to_2strand_codons_numba(arr, _BASE_MAP, _COMP_BASE, get_codon_table(genetic_code))
+    return _get_dna_2strand_nb()(arr, _BASE_MAP, _COMP_BASE, get_codon_table(genetic_code))
 
 
 def protein_to_aa_idx(seq: str) -> np.ndarray:

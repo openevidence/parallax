@@ -1,0 +1,18 @@
+{
+  "calibration_method": "conditional_gumbel_mle_per_target_bonferroni_v13_renewal",
+  "source_corpus": "dev_sprot50k.faa (n_targets=2000, n_queries=500, seed=4242)",
+  "blastp": {
+    "lam0": 0.703,
+    "K0": 1.447678e-06,
+    "h_entropy": 0.38,
+    "lam_rev": 0.703,
+    "K_rev": 1.447678e-06
+  },
+  "blastx": {
+    "lam0": 0.762,
+    "K0": 1.867836e-06,
+    "h_entropy": 0.38,
+    "lam_rev": 0.762,
+    "K_rev": 9.33918e-07
+  }
+}

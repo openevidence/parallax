@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.13.0] - 2026-12-21
+
+### Added
+- **Zero-torch Fast CPU Mode (`--fast`):** New explicit `--fast` flag across `parallax makedb`, `blastx`, `blastp`, `tblastn`, and `tblastx` powered by a portable C++/OpenMP sequence-only native engine (`libparallax_seqcpu`, ABI v2, runtime CPUID AVX2 Farrar 16-wide striped SW on x86_64 with exact bit-identical scalar fallback on ARM64 / non-AVX2 hosts).
+  - Imports strictly Python stdlib + NumPy + ctypes (zero `torch`, `transformers`, or `numba` import; `< 0.1 s` startup).
+  - Reuses `t_aa.npy` directly from any full ProstT5 `.pxdb` index with zero rebuild (verified SHA-256 byte-identical on 576k Swiss-Prot), or builds a compact `aa_only` `.pxdb` (~220 MB, 8.6 s on 32 threads for 558k Swiss-Prot).
+  - Never silently downgrades default neural ProstT5 searches to `--fast`; passing an `aa_only` index without `--fast` raises a clear actionable error.
+  - Matched 32-thread CPU shootout vs 558k Swiss-Prot (4 real unseen CDS tasks, fresh OS subprocess medians): **16.76 s** mean wall, **1,926 MB** mean RAM, **0.5221** mean discovery at E ≤ 1e-5, **0.8872** mean query coverage — matching DIAMOND `--sensitive -F 15` mean wall (16.86 s / 0.5285), beating it on 5% frameshifts (12.73 s / 0.4660 vs 18.55 s / 0.4620), beating DIAMOND `--sensitive` (0.4816) and MMseqs2 `-s 7.5` (0.4900 / 3,651 MB) on mean discovery, and 4.0× faster than DIAMOND `--ultra-sensitive -F 15` (66.63 s / 2,750 MB).
+  - Blind-2 Pure EVE holdout (`--fast` CPU): **0.800** recall at E ≤ 1e-5, **0.898** AUPRC, **0.00 FP/Mb** in 4.5 s.
+  - Calibration (`src/parallax/_data/alp_fast_b62.json`): exact two-sided symmetric BLOSUM62 Layer-2 MGF + Layer-3 reflected reverse-target calibration + per-target Bonferroni edge-corrected area (`0` false positives at E ≤ 1e-5 across all 10 null benchmarks including 4-scale structureless nulls up to 1.1M targets / 408M AA 2-block; exact 1-block & multi-block target-shuffle, query-shuffle, and reverse-complement invariance).
+- **Prebuilt Reference Database Downloads (`parallax download-db`):** Zero-dependency stdlib downloader (`src/parallax/_download_db.py`) with streaming SHA-256 verification, HTTP Range resume, strict pre-extraction tarfile traversal/symlink/hardlink rejection, atomic directory promotion, and future multi-part shard support (for Hugging Face Hub databases such as UniRef50).
+  - Ships official **UniProtKB/Swiss-Prot Release 2026_04** (576,073 proteins, 209.2M AA, CC BY 4.0 `LICENSE_UNIPROT.txt`): `parallax download-db swissprot` (761.1 MB full ProstT5-24L index usable by both default and `--fast`) and `parallax download-db swissprot --fast` (116.9 MB sequence-only CPU index).
+- **CI / Packaging Hardening:** Added `v*` release-tag guards to `.github/workflows/publish.yml` and bundled `libparallax_seqcpu` ABI + zero-heavy-import wheel smoke tests in `cibuildwheel`.
+
+### Unchanged
+- **Default ProstT5 Structural Mode:** Zero-byte output drift vs `v0.12.0`/`v0.12.1` (SHA-256 identical on `cath40_blastp` and `dev_eve_pure`), `scoring_version = 11`, `NATIVE_ABI_VERSION = 13`, `0` regressions across all 204 v0.12.1 benchmarks.
+
 ## [0.12.1] - 2026-12-21
 
 ### Fixed

@@ -28,7 +28,7 @@ def _find_nvcc() -> str | None:
     return None
 
 
-_PLAIN_LIBRARIES = ("parallax._native.libparallax_fast", "parallax._native.libparallax_arrays")
+_PLAIN_LIBRARIES = ("parallax._native.libparallax_fast", "parallax._native.libparallax_arrays", "parallax._native.libparallax_seqcpu")
 
 
 class ParallaxBuildExt(build_ext):
@@ -151,6 +151,13 @@ def _make_extensions() -> list[Extension]:
             sources=["src/parallax/csrc/host_arrays.cpp"],
             language="c++",
             extra_compile_args=compile_args + ["-fno-fast-math", "-ffp-contract=off"],
+            extra_link_args=link_args,
+        ),
+        Extension(
+            name="parallax._native.libparallax_seqcpu",
+            sources=["src/parallax/csrc/parallax_seqcpu.cpp"],
+            language="c++",
+            extra_compile_args=compile_args + ["-fno-fast-math", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"] + (["-Wno-unknown-pragmas"] if sys.platform == "darwin" else []),
             extra_link_args=link_args,
         ),
     ]

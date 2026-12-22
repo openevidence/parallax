@@ -1,6 +1,6 @@
 {
   "method": "PARALLAX",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "hardware": {
     "gpu": "1x NVIDIA H100 80GB HBM3",
     "cpu": "32-core AMD EPYC (Zen 3, AVX2)",
@@ -2292,7 +2292,7 @@
     },
     "yu_altschul_cpp_vs_numba_max_diff": 1.79e-07
   },
-  "parallax_version": "0.12.0",
+  "parallax_version": "0.13.0",
   "v0101_baseline_snapshot": {
     "commit": "29f46dc60f40c234e50309720fd3ea74c1b1b34b",
     "isolated_3x_base": {
@@ -3857,8 +3857,8 @@
     }
   },
   "source_commit": "3e7239f4ed4a33534e8f1c731e4a1455c5daa311",
-  "base_version": "0.11.1",
-  "base_commit": "18c0895345ed55090e8ec3e515fc31d6a6ef7cae",
+  "base_version": "0.12.1",
+  "base_commit": "85efb85ef7c2231388d772f9e2f39681471798e5",
   "v0102_baseline_snapshot": {
     "commit": "7610ef3533664139011825a7542b07c887b10868",
     "independent_open_eval_v0102": {
@@ -7258,6 +7258,735 @@
         8789.0,
         4781.0
       ]
+    }
+  },
+  "v0.13.0_fast_cpu": {
+    "index_build_558k": {
+      "parallax_fast": {
+        "wall_s": 8.641,
+        "vmhwm_mb": 719.0,
+        "disk_mb": 220.15
+      },
+      "diamond_2.2.9": {
+        "wall_s": 2.593,
+        "vmhwm_mb": 414.8,
+        "disk_mb": 225.74
+      },
+      "mmseqs2": {
+        "wall_s": 1.984,
+        "vmhwm_mb": 369.3,
+        "disk_mb": 247.5
+      }
+    },
+    "cds_32t_3x": {
+      "parallax_fast": {
+        "sulfolobus": {
+          "wall_s_med": 33.01,
+          "wall_runs": [
+            32.637,
+            33.469,
+            33.009
+          ],
+          "vmhwm_mb_med": 2600.4,
+          "disc_1e5": 0.578766,
+          "qcov": 0.896193
+        },
+        "syn_300bp": {
+          "wall_s_med": 6.77,
+          "wall_runs": [
+            6.934,
+            6.766,
+            6.274
+          ],
+          "vmhwm_mb_med": 1741.4,
+          "disc_1e5": 0.501,
+          "qcov": 0.933167
+        },
+        "syn_fs5": {
+          "wall_s_med": 12.73,
+          "wall_runs": [
+            12.821,
+            12.729,
+            12.131
+          ],
+          "vmhwm_mb_med": 1727.8,
+          "disc_1e5": 0.466,
+          "qcov": 0.836871
+        },
+        "mpneum_c4": {
+          "wall_s_med": 14.52,
+          "wall_runs": [
+            14.52,
+            13.863,
+            16.501
+          ],
+          "vmhwm_mb_med": 1635.0,
+          "disc_1e5": 0.542818,
+          "qcov": 0.88273
+        }
+      },
+      "diamond_fast": {
+        "sulfolobus": {
+          "wall_s_med": 3.04,
+          "wall_runs": [
+            3.036,
+            2.655,
+            3.337
+          ],
+          "vmhwm_mb_med": 905.6,
+          "disc_1e5": 0.402676,
+          "qcov": 0.90182
+        },
+        "syn_300bp": {
+          "wall_s_med": 2.24,
+          "wall_runs": [
+            2.488,
+            2.242,
+            2.208
+          ],
+          "vmhwm_mb_med": 885.6,
+          "disc_1e5": 0.326,
+          "qcov": 0.93773
+        },
+        "syn_fs5": {
+          "wall_s_med": 2.5,
+          "wall_runs": [
+            2.573,
+            2.496,
+            2.468
+          ],
+          "vmhwm_mb_med": 881.5,
+          "disc_1e5": 0.195,
+          "qcov": 0.442103
+        },
+        "mpneum_c4": {
+          "wall_s_med": 2.8,
+          "wall_runs": [
+            2.804,
+            2.666,
+            4.76
+          ],
+          "vmhwm_mb_med": 888.4,
+          "disc_1e5": 0.385359,
+          "qcov": 0.88454
+        }
+      },
+      "diamond_sensitive": {
+        "sulfolobus": {
+          "wall_s_med": 15.61,
+          "wall_runs": [
+            15.78,
+            15.612,
+            14.519
+          ],
+          "vmhwm_mb_med": 1013.2,
+          "disc_1e5": 0.578334,
+          "qcov": 0.875791
+        },
+        "syn_300bp": {
+          "wall_s_med": 12.34,
+          "wall_runs": [
+            12.338,
+            12.285,
+            12.781
+          ],
+          "vmhwm_mb_med": 1019.9,
+          "disc_1e5": 0.505,
+          "qcov": 0.92295
+        },
+        "syn_fs5": {
+          "wall_s_med": 14.11,
+          "wall_runs": [
+            13.67,
+            14.105,
+            14.227
+          ],
+          "vmhwm_mb_med": 996.9,
+          "disc_1e5": 0.307,
+          "qcov": 0.452713
+        },
+        "mpneum_c4": {
+          "wall_s_med": 14.55,
+          "wall_runs": [
+            14.548,
+            13.571,
+            16.19
+          ],
+          "vmhwm_mb_med": 1000.2,
+          "disc_1e5": 0.535912,
+          "qcov": 0.867184
+        }
+      },
+      "diamond_sensitive_F15": {
+        "sulfolobus": {
+          "wall_s_med": 18.85,
+          "wall_runs": [
+            18.853,
+            18.889,
+            18.301
+          ],
+          "vmhwm_mb_med": 1035.5,
+          "disc_1e5": 0.593871,
+          "qcov": 0.882628
+        },
+        "syn_300bp": {
+          "wall_s_med": 13.19,
+          "wall_runs": [
+            13.191,
+            13.312,
+            13.14
+          ],
+          "vmhwm_mb_med": 990.5,
+          "disc_1e5": 0.511,
+          "qcov": 0.928297
+        },
+        "syn_fs5": {
+          "wall_s_med": 18.55,
+          "wall_runs": [
+            16.347,
+            18.816,
+            18.546
+          ],
+          "vmhwm_mb_med": 1011.9,
+          "disc_1e5": 0.462,
+          "qcov": 0.827374
+        },
+        "mpneum_c4": {
+          "wall_s_med": 16.85,
+          "wall_runs": [
+            16.853,
+            16.472,
+            17.432
+          ],
+          "vmhwm_mb_med": 1008.1,
+          "disc_1e5": 0.546961,
+          "qcov": 0.869111
+        }
+      },
+      "diamond_ultra": {
+        "sulfolobus": {
+          "wall_s_med": 44.6,
+          "wall_runs": [
+            48.835,
+            40.369
+          ],
+          "vmhwm_mb_med": 2757.9,
+          "disc_1e5": 0.587397,
+          "qcov": 0.876802
+        },
+        "syn_300bp": {
+          "wall_s_med": 29.06,
+          "wall_runs": [
+            27.693,
+            30.419
+          ],
+          "vmhwm_mb_med": 2696.7,
+          "disc_1e5": 0.515,
+          "qcov": 0.922408
+        },
+        "syn_fs5": {
+          "wall_s_med": 38.52,
+          "wall_runs": [
+            39.366,
+            37.678
+          ],
+          "vmhwm_mb_med": 2719.2,
+          "disc_1e5": 0.308,
+          "qcov": 0.453588
+        },
+        "mpneum_c4": {
+          "wall_s_med": 38.67,
+          "wall_runs": [
+            41.593,
+            35.756
+          ],
+          "vmhwm_mb_med": 2692.1,
+          "disc_1e5": 0.544199,
+          "qcov": 0.868352
+        }
+      },
+      "diamond_ultra_F15": {
+        "sulfolobus": {
+          "wall_s_med": 84.43,
+          "wall_runs": [
+            90.903,
+            77.957
+          ],
+          "vmhwm_mb_med": 2796.6,
+          "disc_1e5": 0.60984,
+          "qcov": 0.884424
+        },
+        "syn_300bp": {
+          "wall_s_med": 42.91,
+          "wall_runs": [
+            43.834,
+            41.993
+          ],
+          "vmhwm_mb_med": 2733.2,
+          "disc_1e5": 0.52,
+          "qcov": 0.928385
+        },
+        "syn_fs5": {
+          "wall_s_med": 68.84,
+          "wall_runs": [
+            65.137,
+            72.551
+          ],
+          "vmhwm_mb_med": 2741.6,
+          "disc_1e5": 0.481,
+          "qcov": 0.826534
+        },
+        "mpneum_c4": {
+          "wall_s_med": 70.34,
+          "wall_runs": [
+            64.744,
+            75.938
+          ],
+          "vmhwm_mb_med": 2729.3,
+          "disc_1e5": 0.560773,
+          "qcov": 0.872531
+        }
+      },
+      "mmseqs2_s7.5": {
+        "sulfolobus": {
+          "wall_s_med": 19.3,
+          "wall_runs": [
+            19.993,
+            19.297,
+            18.013
+          ],
+          "vmhwm_mb_med": 3768.2,
+          "disc_1e5": 0.58524,
+          "qcov": 0.883462
+        },
+        "syn_300bp": {
+          "wall_s_med": 8.09,
+          "wall_runs": [
+            7.972,
+            8.196,
+            8.092
+          ],
+          "vmhwm_mb_med": 3405.8,
+          "disc_1e5": 0.516,
+          "qcov": 0.927578
+        },
+        "syn_fs5": {
+          "wall_s_med": 19.51,
+          "wall_runs": [
+            19.512,
+            22.002,
+            19.159
+          ],
+          "vmhwm_mb_med": 3679.7,
+          "disc_1e5": 0.323,
+          "qcov": 0.208808
+        },
+        "mpneum_c4": {
+          "wall_s_med": 14.44,
+          "wall_runs": [
+            14.435,
+            14.75,
+            13.394
+          ],
+          "vmhwm_mb_med": 3748.7,
+          "disc_1e5": 0.535912,
+          "qcov": 0.872337
+        }
+      }
+    },
+    "laptop_8t": {
+      "parallax_fast": {
+        "sulfolobus": {
+          "wall_s": 104.271,
+          "vmhwm_mb": 2626.3
+        },
+        "syn_300bp": {
+          "wall_s": 17.287,
+          "vmhwm_mb": 1755.4
+        }
+      },
+      "diamond_fast": {
+        "sulfolobus": {
+          "wall_s": 5.4,
+          "vmhwm_mb": 742.1
+        },
+        "syn_300bp": {
+          "wall_s": 4.878,
+          "vmhwm_mb": 740.7
+        }
+      },
+      "diamond_sensitive": {
+        "sulfolobus": {
+          "wall_s": 39.175,
+          "vmhwm_mb": 856.9
+        },
+        "syn_300bp": {
+          "wall_s": 34.172,
+          "vmhwm_mb": 849.3
+        }
+      },
+      "diamond_sensitive_F15": {
+        "sulfolobus": {
+          "wall_s": 47.132,
+          "vmhwm_mb": 882.3
+        },
+        "syn_300bp": {
+          "wall_s": 34.569,
+          "vmhwm_mb": 841.7
+        }
+      },
+      "mmseqs2_s7.5": {
+        "sulfolobus": {
+          "wall_s": 55.735,
+          "vmhwm_mb": 2701.2
+        },
+        "syn_300bp": {
+          "wall_s": 22.832,
+          "vmhwm_mb": 2521.9
+        }
+      }
+    },
+    "structural": {
+      "cath_bp": {
+        "wall_s": 1.69,
+        "vmhwm_mb": 458.7,
+        "sf": 0.145489,
+        "fam": 0.913669,
+        "f1": 0.77791,
+        "dec3": 0,
+        "dec5": 0
+      },
+      "cath_bx": {
+        "wall_s": 4.415,
+        "vmhwm_mb": 575.2,
+        "sf": 0.143951,
+        "fam": 0.913669,
+        "f1": 0.784661,
+        "dec3": 1,
+        "dec5": 0
+      },
+      "cath_300": {
+        "wall_s": 3.409,
+        "vmhwm_mb": 579.1,
+        "sf": 0.104636,
+        "fam": 0.784173,
+        "f1": 0.711502,
+        "dec3": 0,
+        "dec5": 0
+      },
+      "cath_150": {
+        "wall_s": 2.679,
+        "vmhwm_mb": 554.1,
+        "sf": 0.05365,
+        "fam": 0.543165,
+        "f1": 0.443598,
+        "dec3": 0,
+        "dec5": 0
+      },
+      "cath_fs5": {
+        "wall_s": 2.11,
+        "vmhwm_mb": 481.1,
+        "sf": 0.055918,
+        "fam": 0.485075,
+        "f1": 0.467572,
+        "dec3": 0,
+        "dec5": 0
+      },
+      "scope_bp": {
+        "wall_s": 1.424,
+        "vmhwm_mb": 282.5,
+        "sf": 0.124166,
+        "fam": 0.273358,
+        "f1": 0.784457,
+        "dec3": 0,
+        "dec5": 0
+      }
+    },
+    "eve": {
+      "dev_pure_eve": {
+        "wall_s": 15.766,
+        "vmhwm_mb": 715.8,
+        "auprc": 0.9337,
+        "rec_1e5": 0.92,
+        "fp5": 0,
+        "fp_mb": 0.0
+      },
+      "blind2_pure_eve": {
+        "wall_s": 4.524,
+        "vmhwm_mb": 344.0,
+        "auprc": 0.8979,
+        "rec_1e5": 0.8,
+        "fp5": 0,
+        "fp_mb": 0.0
+      }
+    },
+    "nulls": {
+      "RS_bp": {
+        "wall_s": 0.515,
+        "k_0.1": 75,
+        "k_1e3": 1,
+        "k_1e5": 0
+      },
+      "RS_bx": {
+        "wall_s": 1.267,
+        "k_0.1": 95,
+        "k_1e3": 1,
+        "k_1e5": 0
+      },
+      "FWD_bp": {
+        "wall_s": 1.349,
+        "k_0.1": 114,
+        "k_1e3": 0,
+        "k_1e5": 0
+      },
+      "FWD_bx": {
+        "wall_s": 5.416,
+        "k_0.1": 153,
+        "k_1e3": 1,
+        "k_1e5": 0
+      },
+      "dinuc_cath": {
+        "wall_s": 3.84,
+        "k_0.1": 65,
+        "k_1e3": 0,
+        "k_1e5": 0
+      },
+      "lowcomp_cath": {
+        "wall_s": 1.956,
+        "k_0.1": 0,
+        "k_1e3": 0,
+        "k_1e5": 0
+      },
+      "struct_5k": {
+        "wall_s": 4.451,
+        "k_0.1": 46,
+        "k_1e3": 0,
+        "k_1e5": 0
+      },
+      "struct_15k": {
+        "wall_s": 4.877,
+        "k_0.1": 29,
+        "k_1e3": 0,
+        "k_1e5": 0
+      },
+      "struct_558k": {
+        "wall_s": 11.286,
+        "k_0.1": 19,
+        "k_1e3": 0,
+        "k_1e5": 0
+      },
+      "struct_1.1M_2b": {
+        "wall_s": 20.166,
+        "k_0.1": 8,
+        "k_1e3": 0,
+        "k_1e5": 0
+      }
+    },
+    "c3_sweep": {
+      "n_shapes": {
+        "2": {
+          "cath_bp_sf": 0.119794,
+          "cath_bp_wall_s": 0.829,
+          "syn_fs5_disc": 0.459,
+          "syn_fs5_wall_s": 8.313
+        },
+        "4": {
+          "cath_bp_sf": 0.145486,
+          "cath_bp_wall_s": 0.931,
+          "syn_fs5_disc": 0.467,
+          "syn_fs5_wall_s": 12.229
+        },
+        "8": {
+          "cath_bp_sf": 0.17132,
+          "cath_bp_wall_s": 1.163,
+          "syn_fs5_disc": 0.473,
+          "syn_fs5_wall_s": 18.747
+        }
+      },
+      "min_ungap": {
+        "14": {
+          "cath_bp_sf": 0.145486,
+          "cath_bp_wall_s": 0.978,
+          "syn_fs5_disc": 0.467,
+          "syn_fs5_wall_s": 13.896
+        },
+        "28": {
+          "cath_bp_sf": 0.145486,
+          "cath_bp_wall_s": 0.975,
+          "syn_fs5_disc": 0.467,
+          "syn_fs5_wall_s": 12.141
+        },
+        "56": {
+          "cath_bp_sf": 0.125112,
+          "cath_bp_wall_s": 0.333,
+          "syn_fs5_disc": 0.455,
+          "syn_fs5_wall_s": 9.006
+        }
+      },
+      "xdrop": {
+        "8": {
+          "cath_bp_sf": 0.144896,
+          "cath_bp_wall_s": 0.955,
+          "syn_fs5_disc": 0.466,
+          "syn_fs5_wall_s": 12.344
+        },
+        "16": {
+          "cath_bp_sf": 0.145486,
+          "cath_bp_wall_s": 1.019,
+          "syn_fs5_disc": 0.467,
+          "syn_fs5_wall_s": 13.506
+        },
+        "32": {
+          "cath_bp_sf": 0.145575,
+          "cath_bp_wall_s": 0.967,
+          "syn_fs5_disc": 0.467,
+          "syn_fs5_wall_s": 13.879
+        }
+      },
+      "top_k": {
+        "64": {
+          "cath_bp_sf": 0.144323,
+          "cath_bp_wall_s": 0.869,
+          "syn_fs5_disc": 0.463,
+          "syn_fs5_wall_s": 12.373
+        },
+        "128": {
+          "cath_bp_sf": 0.145486,
+          "cath_bp_wall_s": 1.038,
+          "syn_fs5_disc": 0.467,
+          "syn_fs5_wall_s": 13.518
+        },
+        "256": {
+          "cath_bp_sf": 0.146428,
+          "cath_bp_wall_s": 1.337,
+          "syn_fs5_disc": 0.469,
+          "syn_fs5_wall_s": 15.943
+        }
+      }
+    },
+    "invariance": {
+      "avx2_vs_scalar_cath40_sha_exact": true,
+      "sulfo_2.4mb_chr_distinct_targets_1e5": 5000,
+      "target_shuffle_1b_sha_exact": true,
+      "target_shuffle_multi_block_same_layout_sha_exact": true,
+      "query_shuffle_exact": true,
+      "revcomp_exact": true,
+      "zero_heavy_imports": true
+    },
+    "comparator_commands": {
+      "parallax_fast": "parallax blastx --fast -d <idx> -q <q> -o <out> -e 1e-3 -k 500 --genetic-code <gc> --threads 32",
+      "diamond_fast": "diamond blastx -d <db> -q <q> -o <out> -e 1e-3 -k 500 --threads 32 --query-gencode <gc> --fast",
+      "diamond_sensitive": "diamond blastx -d <db> -q <q> -o <out> -e 1e-3 -k 500 --threads 32 --query-gencode <gc> --sensitive",
+      "diamond_sensitive_F15": "diamond blastx -d <db> -q <q> -o <out> -e 1e-3 -k 500 --threads 32 --query-gencode <gc> --sensitive -F 15",
+      "diamond_ultra": "diamond blastx -d <db> -q <q> -o <out> -e 1e-3 -k 500 --threads 32 --query-gencode <gc> --ultra-sensitive",
+      "diamond_ultra_F15": "diamond blastx -d <db> -q <q> -o <out> -e 1e-3 -k 500 --threads 32 --query-gencode <gc> --ultra-sensitive -F 15",
+      "mmseqs2_s7.5": "mmseqs easy-search <q> <db> <out> <tmp> -s 7.5 -e 1e-3 --max-seqs 500 --threads 32 --search-type 2 --translation-table <gc> (with lcl| query-ID prefix restored before scoring)"
+    },
+    "prebuilt_sprot_2026_04": {
+      "release": "UniProtKB/Swiss-Prot Release 2026_04 (04-Nov-2026)",
+      "n_targets": 576073,
+      "total_aa": 209202719,
+      "full_archive": "swissprot_2026_04_v11.pxdb.tar.gz",
+      "full_bytes": 761133819,
+      "full_mb": 761.13,
+      "full_sha256": "adbcbe841fa8f87838b58515a98fec7e9f97484971b82ef6feb3d16b9fb3deb4",
+      "full_build_h100_s": 1362.6,
+      "aa_only_archive": "swissprot_2026_04_aa_only.pxdb.tar.gz",
+      "aa_only_bytes": 116909369,
+      "aa_only_mb": 116.91,
+      "aa_only_sha256": "43fa959300c4e2920ed29372916118cdada97572d047d92abfb0226f60a35bda",
+      "aa_only_build_s": 5.05,
+      "roundtrip_search_exact": true,
+      "roundtrip_rows": 2116,
+      "live_http_full_vs_aa_only_fast_sha_exact": true
+    },
+    "tblastn_tblastx_nulls": {
+      "tblastn_20p_1000c": {
+        "wall_s": 0.27,
+        "n_queries": 20,
+        "n_subjects": 1000,
+        "q_0.1": 0,
+        "q_1e3": 0,
+        "q_1e5": 0,
+        "tot_0.1": 0
+      },
+      "tblastn_20p_20000c": {
+        "wall_s": 3.67,
+        "n_queries": 20,
+        "n_subjects": 20000,
+        "q_0.1": 0,
+        "q_1e3": 0,
+        "q_1e5": 0,
+        "tot_0.1": 0
+      },
+      "tblastx_50q_200s": {
+        "wall_s": 0.14,
+        "n_queries": 50,
+        "n_subjects": 200,
+        "q_0.1": 1,
+        "q_1e3": 0,
+        "q_1e5": 0,
+        "tot_0.1": 1
+      },
+      "tblastx_50q_1000s": {
+        "wall_s": 0.31,
+        "n_queries": 50,
+        "n_subjects": 1000,
+        "q_0.1": 0,
+        "q_1e3": 0,
+        "q_1e5": 0,
+        "tot_0.1": 0
+      }
+    },
+    "short_read_nulls_558k_20k": {
+      "51nt": {
+        "n_queries": 20000,
+        "k_0.1": 1733,
+        "k_1e3": 7,
+        "k_1e5": 0
+      },
+      "75nt": {
+        "n_queries": 20000,
+        "k_0.1": 2384,
+        "k_1e3": 7,
+        "k_1e5": 0
+      },
+      "100nt": {
+        "n_queries": 20000,
+        "k_0.1": 1067,
+        "k_1e3": 4,
+        "k_1e5": 0
+      },
+      "150nt": {
+        "n_queries": 20000,
+        "k_0.1": 531,
+        "k_1e3": 0,
+        "k_1e5": 0
+      }
+    },
+    "hg38_intergenic_1000_vs_5k": {
+      "n_queries": 1000,
+      "k_0.1": 48,
+      "k_1e3": 12,
+      "k_1e5": 9
+    },
+    "alp_fast_b62": {
+      "calibration_method": "conditional_gumbel_mle_per_target_bonferroni_v13_renewal",
+      "source_corpus": "dev_sprot50k.faa (n_targets=2000, n_queries=500, seed=4242)",
+      "blastp": {
+        "lam0": 0.703,
+        "K0": 1.447678e-06,
+        "h_entropy": 0.38,
+        "lam_rev": 0.703,
+        "K_rev": 1.447678e-06
+      },
+      "blastx": {
+        "lam0": 0.762,
+        "K0": 1.867836e-06,
+        "h_entropy": 0.38,
+        "lam_rev": 0.762,
+        "K_rev": 9.33918e-07
+      }
     }
   }
 }

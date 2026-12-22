@@ -1,4 +1,4 @@
-"""Command-line interface for PARALLAX (makedb, blastx, blastp, tblastn, tblastx, build-native)."""
+"""Command-line interface for PARALLAX (makedb, blastx, blastp, tblastn, tblastx, download-db, build-native)."""
 
 from __future__ import annotations
 import argparse
@@ -23,7 +23,7 @@ def _positive_int(val: str) -> int:
     return n
 
 
-def _apply_threads(threads: int | None):
+def _apply_threads(threads: int | None, skip_heavy_imports: bool = False):
     if threads is None or threads <= 0:
         return
     t = str(int(threads))
@@ -31,6 +31,8 @@ def _apply_threads(threads: int | None):
     os.environ["OPENBLAS_NUM_THREADS"] = t
     os.environ["MKL_NUM_THREADS"] = t
     os.environ["NUMBA_NUM_THREADS"] = t
+    if skip_heavy_imports:
+        return
     try:
         import torch
         torch.set_num_threads(int(threads))
@@ -108,6 +110,14 @@ def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto")
                 subprocess.run(link_cmd, check=True)
             obj.unlink(missing_ok=True)
             print(f"Built {out_so}")
+            seq_src = csrc / "parallax_seqcpu.cpp"
+            if seq_src.is_file():
+                seq_so = pkg_dir / ("libparallax_seqcpu.dylib" if sys.platform == "darwin" else "libparallax_seqcpu.so")
+                seq_flags = ["-O3", "-fno-fast-math", "-ffp-contract=off", "-std=c++17", "-fPIC", "-shared"]
+                if sys.platform != "darwin":
+                    seq_flags.append("-fopenmp")
+                subprocess.run([cxx_bin, *seq_flags, str(seq_src), "-o", str(seq_so)], check=True)
+                print(f"Built {seq_so}")
         except subprocess.CalledProcessError as e:
             print(f"CPU C++ build failed ({e}); bundled/Numba fallback remains active.")
     else:
@@ -152,6 +162,7 @@ def main(argv: list[str] | None = None):
     p_db.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:0, ...")
     p_db.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
     p_db.add_argument("--block-aa", type=int, default=DEFAULT_BLOCK_AA_LIMIT, help="Residues per mmap DB block")
+    p_db.add_argument("--fast", action="store_true", help="Build a lightweight sequence-only CPU index (~220 MB for Swiss-Prot, zero neural encoder)")
     p_db.add_argument("--resume", action="store_true", help="Skip verified completed blocks in an existing index directory")
     p_db.add_argument("-q", "--quiet", action="store_true")
 
@@ -169,6 +180,7 @@ def main(argv: list[str] | None = None):
     p_bx.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
     p_bx.add_argument("--model-dir", default=None)
     p_bx.add_argument("--device", default="auto")
+    p_bx.add_argument("--fast", action="store_true", help="Fast CPU sequence-only search (zero GPU, zero neural encoder; reuses full or --fast .pxdb)")
     p_bx.add_argument("--quiet", action="store_true")
 
     # blastp
@@ -183,6 +195,7 @@ def main(argv: list[str] | None = None):
     p_bp.add_argument("--threads", type=_positive_int, default=None)
     p_bp.add_argument("--model-dir", default=None)
     p_bp.add_argument("--device", default="auto")
+    p_bp.add_argument("--fast", action="store_true", help="Fast CPU sequence-only search (zero GPU, zero neural encoder; reuses full or --fast .pxdb)")
     p_bp.add_argument("--quiet", action="store_true")
 
     # tblastn
@@ -198,6 +211,7 @@ def main(argv: list[str] | None = None):
     p_tn.add_argument("--threads", type=_positive_int, default=None)
     p_tn.add_argument("--model-dir", default=None)
     p_tn.add_argument("--device", default="auto")
+    p_tn.add_argument("--fast", action="store_true", help="Fast CPU sequence-only search (zero GPU, zero neural encoder; reuses full or --fast .pxdb)")
     p_tn.add_argument("--quiet", action="store_true")
 
     # tblastx
@@ -213,7 +227,17 @@ def main(argv: list[str] | None = None):
     p_tx.add_argument("--threads", type=_positive_int, default=None)
     p_tx.add_argument("--model-dir", default=None)
     p_tx.add_argument("--device", default="auto")
+    p_tx.add_argument("--fast", action="store_true", help="Fast CPU sequence-only search (zero GPU, zero neural encoder; reuses full or --fast .pxdb)")
     p_tx.add_argument("--quiet", action="store_true")
+
+    # download-db
+    p_dl = sub.add_parser("download-db", help="Download a prebuilt, SHA-256-verified PARALLAX reference database")
+    p_dl.add_argument("name", nargs="?", default=None, help="Database name (e.g. swissprot; omit with --list)")
+    p_dl.add_argument("--fast", action="store_true", help="Download the compact sequence-only index (for --fast CPU search)")
+    p_dl.add_argument("-o", "--out", dest="out_dir", default=None, help="Destination directory (default $PARALLAX_DB_DIR or ~/.local/share/parallax/db)")
+    p_dl.add_argument("--force", action="store_true", help="Re-download even if already installed")
+    p_dl.add_argument("--list", action="store_true", help="List available prebuilt databases and exit")
+    p_dl.add_argument("-q", "--quiet", action="store_true")
 
     # build-native
     p_bn = sub.add_parser("build-native", help="Compile host-optimized AVX-512/AVX2 C++ and optional CUDA libraries")
@@ -222,45 +246,91 @@ def main(argv: list[str] | None = None):
     p_bn.add_argument("--cuda-arch", default="auto")
 
     args = p.parse_args(argv)
+    is_light = bool(getattr(args, "fast", False) or args.cmd == "download-db")
     if getattr(args, "threads", None):
-        _apply_threads(args.threads)
+        _apply_threads(args.threads, skip_heavy_imports=is_light)
 
-    if args.cmd == "build-native":
+    if args.cmd == "download-db":
+        from ._download_db import download_db, list_databases
+        if args.list or not args.name:
+            dbs = list_databases()
+            for k, v in dbs.items():
+                sz_mb = v.get("size_bytes", 0) / 1e6
+                print(f"{k:16s}  {sz_mb:6.1f} MB  [{v.get('provider','github')}]  {v.get('title','')}")
+            return
+        path = download_db(args.name, dest_dir=args.out_dir, fast=args.fast, force=args.force, quiet=args.quiet)
+        print(path)
+    elif args.cmd == "build-native":
         build_native(args.cxx, args.nvcc, args.cuda_arch)
     elif args.cmd == "makedb":
-        from .engine import index
-        index(
-            args.target_fasta, args.db, model_dir=args.model_dir, device=args.device,
-            block_aa_limit=args.block_aa, resume=args.resume, quiet=args.quiet,
-        )
+        if args.fast:
+            from .fast_cpu import makedb_aa_only
+            makedb_aa_only(args.target_fasta, args.db, block_aa_limit=args.block_aa, quiet=args.quiet)
+        else:
+            from .engine import index
+            index(
+                args.target_fasta, args.db, model_dir=args.model_dir, device=args.device,
+                block_aa_limit=args.block_aa, resume=args.resume, quiet=args.quiet,
+            )
     elif args.cmd == "blastx":
-        from .engine import search
-        search(
-            args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
-            evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
-            genetic_code=args.genetic_code, outfmt=args.outfmt, chunk_nt=args.chunk_nt, return_hits=False, quiet=args.quiet,
-        )
+        if args.fast:
+            from .fast_cpu import fast_search
+            fast_search(
+                args.query, args.db, out_tsv=args.out, mode="blastx",
+                genetic_code=args.genetic_code, evalue=args.evalue,
+                max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, chunk_size=args.chunk_nt, quiet=args.quiet,
+            )
+        else:
+            from .engine import search
+            search(
+                args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
+                genetic_code=args.genetic_code, outfmt=args.outfmt, chunk_nt=args.chunk_nt, return_hits=False, quiet=args.quiet,
+            )
     elif args.cmd == "blastp":
-        from .modes import blastp
-        blastp(
-            args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
-            evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt,
-            chunk_aa=args.chunk_aa, return_hits=False, quiet=args.quiet,
-        )
+        if args.fast:
+            from .fast_cpu import fast_search
+            fast_search(
+                args.query, args.db, out_tsv=args.out, mode="blastp",
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, chunk_size=args.chunk_aa, quiet=args.quiet,
+            )
+        else:
+            from .modes import blastp
+            blastp(
+                args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt,
+                chunk_aa=args.chunk_aa, return_hits=False, quiet=args.quiet,
+            )
     elif args.cmd == "tblastn":
-        from .modes import tblastn
-        tblastn(
-            args.query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
-            evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
-            query_db=args.query_db, outfmt=args.outfmt, quiet=args.quiet,
-        )
+        if args.fast:
+            from .fast_cpu import fast_tblastn
+            fast_tblastn(
+                args.query, args.subject, out_tsv=args.out, genetic_code=args.genetic_code,
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs,
+                query_db=args.query_db, outfmt=args.outfmt, quiet=args.quiet,
+            )
+        else:
+            from .modes import tblastn
+            tblastn(
+                args.query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
+                query_db=args.query_db, outfmt=args.outfmt, quiet=args.quiet,
+            )
     elif args.cmd == "tblastx":
-        from .modes import tblastx
-        tblastx(
-            args.query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
-            evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
-            subject_db=args.subject_db, outfmt=args.outfmt, quiet=args.quiet,
-        )
+        if args.fast:
+            from .fast_cpu import fast_tblastx
+            fast_tblastx(
+                args.query, args.subject, out_tsv=args.out, genetic_code=args.genetic_code,
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs,
+                subject_db=args.subject_db, outfmt=args.outfmt, quiet=args.quiet,
+            )
+        else:
+            from .modes import tblastx
+            tblastx(
+                args.query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
+                evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
+                subject_db=args.subject_db, outfmt=args.outfmt, quiet=args.quiet,
+            )
 
 
 if __name__ == "__main__":

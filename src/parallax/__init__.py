@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 if sys.platform == "darwin":
     os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
-__version__ = "0.12.1"
+__version__ = "0.13.0"
 
 if TYPE_CHECKING:
     from .engine import ParallaxIndex, ParallaxModels, index, search, calibrate_alp
@@ -21,7 +21,7 @@ _ENGINE_EXPORTS = {"ParallaxModels", "ParallaxIndex", "index", "search", "calibr
 _MODES_EXPORTS = {"blastp", "tblastn", "tblastx"}
 _SUBMODULES = {
     "cli", "dp", "engine", "esm3di", "evalue", "modes",
-    "prefilter", "quantize", "tables", "_defaults", "_native_loader",
+    "fast_cpu", "prefilter", "quantize", "tables", "_defaults", "_download_db", "_native_loader",
 }
 
 __all__ = [
@@ -35,6 +35,7 @@ __all__ = [
     "tblastn",
     "tblastx",
     "calibrate_alp",
+    "download_db",
 ]
 
 
@@ -53,6 +54,10 @@ def __getattr__(name: str):
         val = getattr(modes, name)
         globals()[name] = val
         return val
+    if name == "download_db":
+        from ._download_db import download_db
+        globals()["download_db"] = download_db
+        return download_db
     if name in _SUBMODULES:
         mod = importlib.import_module(f"{__name__}.{name}")
         globals()[name] = mod

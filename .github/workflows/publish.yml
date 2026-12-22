@@ -7,6 +7,7 @@ on:
 
 jobs:
   build-sdist:
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     name: Build source distribution
     runs-on: ubuntu-latest
     steps:
@@ -25,6 +26,7 @@ jobs:
           path: dist/*.tar.gz
 
   build-wheels:
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     name: Build wheels (${{ matrix.os }} / ${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -54,7 +56,8 @@ jobs:
       CIBW_ENVIRONMENT_LINUX: "PARALLAX_REQUIRE_NATIVE=1 ${{ matrix.extra_env }} PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu"
       CIBW_TEST_REQUIRES: "pytest"
       CIBW_TEST_COMMAND: >-
-        python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Loaded bundled native C++:', loaded_cpu_lib_path())"
+        python -c "import sys; from parallax import fast_cpu; assert fast_cpu._load_seqcpu_lib().parallax_seqcpu_abi_version() == 2; assert 'torch' not in sys.modules and 'transformers' not in sys.modules and 'numba' not in sys.modules; print('Loaded bundled libparallax_seqcpu (zero heavy imports)')"
+        && python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Loaded bundled native C++:', loaded_cpu_lib_path())"
         && pytest -v {project}/tests/
     steps:
       - uses: actions/checkout@v4
@@ -67,7 +70,7 @@ jobs:
           path: wheelhouse/*.whl
 
   publish:
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')
     name: Publish to PyPI
     needs: [build-sdist, build-wheels]
     runs-on: ubuntu-latest

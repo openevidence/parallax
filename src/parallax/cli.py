@@ -176,7 +176,7 @@ def main(argv: list[str] | None = None):
     p_bx.add_argument("--max-hsps", type=int, default=1, help="Max non-overlapping HSPs per (query, target)")
     p_bx.add_argument("--genetic-code", type=int, default=1, help="NCBI genetic code table (default 1; e.g. 2, 4, 5, 6, 11)")
     p_bx.add_argument("--outfmt", default=None, help="Space-separated columns (default standard 12-col outfmt 6; optional qlen slen qcovhsp frames)")
-    p_bx.add_argument("--chunk-nt", type=int, default=DEFAULT_CHUNK_NT, help="Streaming query chunk size in nt")
+    p_bx.add_argument("--chunk-nt", type=int, default=None, help="Streaming query chunk size in nt (default: 3,000,000 structural; 10,000,000 --fast)")
     p_bx.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
     p_bx.add_argument("--model-dir", default=None)
     p_bx.add_argument("--device", default="auto")
@@ -278,14 +278,16 @@ def main(argv: list[str] | None = None):
             fast_search(
                 args.query, args.db, out_tsv=args.out, mode="blastx",
                 genetic_code=args.genetic_code, evalue=args.evalue,
-                max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, chunk_size=args.chunk_nt, quiet=args.quiet,
+                max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, chunk_size=(args.chunk_nt if args.chunk_nt is not None else DEFAULT_CHUNK_NT), quiet=args.quiet,
             )
         else:
-            from .engine import search
+            from .engine import DEFAULT_STRUCTURAL_CHUNK_NT, search
             search(
                 args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
-                genetic_code=args.genetic_code, outfmt=args.outfmt, chunk_nt=args.chunk_nt, return_hits=False, quiet=args.quiet,
+                genetic_code=args.genetic_code, outfmt=args.outfmt,
+                chunk_nt=(args.chunk_nt if args.chunk_nt is not None else DEFAULT_STRUCTURAL_CHUNK_NT),
+                return_hits=False, quiet=args.quiet,
             )
     elif args.cmd == "blastp":
         if args.fast:

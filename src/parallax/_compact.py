@@ -3,6 +3,31 @@ from __future__ import annotations
 from typing import NamedTuple
 import numpy as np
 
+from .tables import BLOSUM62_NATS, CALIBRATED_GE, CALIBRATED_GE_J, MAT3DI_NATS
+
+# Exact Gotoh positivity theorem (zero tuning constants): in any single positive-score local alignment
+# (H > 0) covering t_span target residues, total substitution gain <= t_span * s_max (including BLOSUM62 +
+# 4-stage RVQ codebook or 3Di) while query insertions beyond 3 * t_span bases pay >= ge_min per codon
+# (frameshifts +4 nt cost fs with 3*fs/ge_min > 1). Thus H > 0 strictly bounds query span:
+#   Delta_Q <= (3 + 3 * s_max / ge_min) * t_span + window_span.
+_GE_MIN = float(min(CALIBRATED_GE, CALIBRATED_GE_J))
+_RVQ_W_MAX_FALLBACK = 5.93  # exact upper bound for the released 4-stage RVQ codebook (W-W = 5.929 nats)
+
+
+def gotoh_nt_per_target_aa(rvq_cb: np.ndarray | None = None) -> float:
+    b62_max = float(np.max(BLOSUM62_NATS[:20, :20]))
+    m3di_max = float(np.max(MAT3DI_NATS[:20, :20]))
+    if rvq_cb is not None:
+        cb = np.asarray(rvq_cb, dtype=np.float64)
+        per_aa_rvq = np.sum(np.max(cb[:, :, :20], axis=1), axis=0)
+        evo_max = float(np.max(np.max(BLOSUM62_NATS[:20, :20], axis=1) + per_aa_rvq))
+    else:
+        evo_max = max(b62_max, _RVQ_W_MAX_FALLBACK)
+    return 3.0 + 3.0 * (max(evo_max, m3di_max) / _GE_MIN)
+
+
+_GOTOH_NT_PER_TARGET_AA = gotoh_nt_per_target_aa(None)
+
 
 def _starts(change):
     return np.r_[np.intp(0), np.flatnonzero(change) + 1]
@@ -70,7 +95,7 @@ class Clusters(NamedTuple):
     length: np.ndarray
 
 
-def clusters(h, max_targets):
+def clusters(h, max_targets, rvq_cb=None):
     # Incoming windows are in stable ascending (query, E, -bits) order. A target's
     # first positive-length window sets its rank, including ties at the retention cut.
     valid = np.flatnonzero(h.trace[:, 4] > 0)
@@ -103,13 +128,23 @@ def clusters(h, max_targets):
             (hi[1:] > hi[:-1]) & (h.trace[r[1:], 3] >= h.trace[r[:-1], 3]) &
             (((dq <= 360) & (ds >= -60) & (np.abs(dq / 3.0 - ds) <= 120.0)) |
              ((dq < 0) & (ds <= 60))))
+    t_lo = h.trace[r, 2].astype(np.int64)
+    t_hi = h.trace[r, 3].astype(np.int64)
+    nt_per_aa = gotoh_nt_per_target_aa(rvq_cb)
     anchor = previous = -1
+    t_min = 0
     for i in np.flatnonzero(join).tolist():
         if previous != i:
             anchor = i
-        if hi[i + 1] - lo[anchor] > 15_000:
+            t_min = int(t_lo[i])
+        t_min_next = min(t_min, int(t_lo[i + 1]))
+        t_span = max(1, int(t_hi[i + 1]) - t_min_next + 1)
+        if hi[i + 1] - lo[anchor] > int(nt_per_aa * t_span) + int(h.span[r[anchor]]):
             join[i] = False
             anchor = i + 1
+            t_min = int(t_lo[i + 1])
+        else:
+            t_min = t_min_next
         previous = i + 1
     starts = _starts(~join)
     size = np.diff(np.r_[starts, len(r)])

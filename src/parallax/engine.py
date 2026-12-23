@@ -24,6 +24,7 @@ import math
 import os
 import pickle
 import shutil
+import zipfile
 import sys
 import tarfile
 import tempfile
@@ -47,6 +48,10 @@ from .tables import (
 )
 from .quantize import (
     encode_rvq_4x16, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, pq_m_for_dim,
+)
+from ._fold_manifold import (
+    UNIV_FOLD_FILENAME, UniversalFoldManifold, fit_universal_fold_calibration_end_to_end,
+    harmonic_upper_bound, merge_corroborated_channel,
 )
 from .esm3di import FastESM3DiRunner
 from .prefilter import (
@@ -80,12 +85,13 @@ DEFAULT_MODEL_SHA256 = "3e3fd61037f6473d33578d2b0134d72397905490d16aec34fbe2b313
 SCORING_VERSION = 11
 VERSIONED_ALP_FILENAME = "alp_dual_v12.json"
 _BUNDLED_ALP_PATH = Path(__file__).resolve().parent / "_data" / VERSIONED_ALP_FILENAME
+_BUNDLED_FOLD_PATH = Path(__file__).resolve().parent / "_data" / UNIV_FOLD_FILENAME
 
 # Uniform tiling & retrieval constants (identical across all query lengths and DB sizes)
 WINDOW_SIZE_NT = 1050
+DEFAULT_STRUCTURAL_CHUNK_NT = 3_000_000
 WINDOW_STEP_NT = 525
 SPARSE_TOP_K = 128
-DENSE_TOP_K = 48
 MIN_UNGAPPED_SCORE = 4.2
 
 # Standard + extended BLAST tabular column names
@@ -154,6 +160,7 @@ _KNOWN_MODEL_FILES = (
     "t5_config.json",
     "alp_dual_v11.json",
     "alp_dual_v12.json",
+    "univ_pq_fr_v12.npz",
     "LICENSE_PROSTT5.txt",
 )
 
@@ -194,12 +201,15 @@ def resolve_model_dir(model_dir: str | Path | None = None, quiet: bool = False) 
         return p
 
     def _stage_bundled_alp(mdir: Path) -> Path:
-        dst = mdir / VERSIONED_ALP_FILENAME
-        if not dst.exists() and _BUNDLED_ALP_PATH.is_file():
-            try:
-                shutil.copy2(_BUNDLED_ALP_PATH, dst)
-            except OSError:
-                pass
+        for fn, src_p in ((VERSIONED_ALP_FILENAME, _BUNDLED_ALP_PATH), (UNIV_FOLD_FILENAME, _BUNDLED_FOLD_PATH)):
+            dst = mdir / fn
+            if not dst.exists() and src_p.is_file():
+                try:
+                    tmp = mdir / f".{fn}.{os.getpid()}.tmp"
+                    shutil.copy2(src_p, tmp)
+                    os.replace(tmp, dst)
+                except OSError:
+                    pass
         return mdir
 
     env_dir = os.environ.get("PARALLAX_MODEL_DIR")
@@ -467,6 +477,17 @@ class ParallaxModels:
             self.cal_evo_blastp = EValueCalibrator(lam0=0.8419999999999999, K0=0.025845612533191974, fs_pen=CALIBRATED_FS, h_entropy=0.3862737419312173, lam_rev=0.71, K_rev=0.015575542633879023)
             self.cal_joint_blastp = EValueCalibrator(lam0=0.155, K0=5.237766701564957e-07, fs_pen=CALIBRATED_FS_J, h_entropy=0.6560569412327446, lam_rev=0.38, K_rev=0.00021009069458451267)
 
+        self.fold_manifold: UniversalFoldManifold | None = None
+        for fm_cand in (self.model_dir / UNIV_FOLD_FILENAME, _BUNDLED_FOLD_PATH):
+            if fm_cand.is_file():
+                try:
+                    self.fold_manifold = UniversalFoldManifold(
+                        fm_cand, expected_sha256=self.model_sha256, expected_dim=self.runner.hidden_size,
+                    )
+                    break
+                except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+                    continue
+
 class ParallaxBlock:
     """Memory-mapped target database block (<= ~250M AA, ~1.3 GB hot DP + PQ-60).
 
@@ -693,7 +714,7 @@ class ParallaxBlock:
 
 
     def dense_topk_windows(self, win_pooled: np.ndarray, top_k: int, device: str = "cuda") -> np.ndarray:
-        """Per-window dense top-K (max across 3 reading frames before top-K -> exact <=48 pairs/window!)."""
+        """Per-window dense top-K (max across 3 reading frames before top-K -> exact <=128 pairs/window!)."""
         W, _, D = win_pooled.shape
         K = min(int(top_k), self.n_targets)
         if W == 0 or K <= 0:
@@ -915,6 +936,7 @@ def index(
     encode_chunk: int = 8192,
     resume: bool = False,
     quiet: bool = False,
+    emb_center_mean: np.ndarray | None = None,
 ) -> ParallaxIndex:
     """Stream-build a block-sharded mmap PARALLAX v2 index (5 B/res + 60 B/target PQ-60, zero persistent CSR).
 
@@ -979,8 +1001,13 @@ def index(
             recs_ord, models, encode_chunk, _already_sorted=True,
         )
         canon_ord = np.arange(len(recs_ord), dtype=np.int64)
+        _fm_idx = getattr(models, "fold_manifold", None)
         if t_emb_mean is None:
-            if len(t_emb_raw) > 0:
+            if emb_center_mean is not None and len(emb_center_mean) == models.runner.hidden_size:
+                t_emb_mean = np.array(emb_center_mean, dtype=np.float32, copy=True)
+            elif _fm_idx is not None and len(_fm_idx.mu_raw_np) == models.runner.hidden_size:
+                t_emb_mean = np.array(_fm_idx.mu_raw_np, dtype=np.float32, copy=True)
+            elif len(t_emb_raw) > 0:
                 acc64 = np.zeros(models.runner.hidden_size, dtype=np.float64)
                 for cs in range(0, len(t_emb_raw), 16384):
                     acc64 += t_emb_raw[cs : cs + 16384].sum(axis=0, dtype=np.float64)
@@ -992,7 +1019,14 @@ def index(
         t_emb_c /= np.maximum(1e-8, np.linalg.norm(t_emb_c, axis=1, keepdims=True))
         pq_m = pq_m_for_dim(models.runner.hidden_size)
         if pq_centroids is None:
-            pq_centroids = fit_pq60(t_emb_c, device=models.device, canon_order=canon_ord) if len(t_emb_c) > 0 else np.zeros((pq_m, 256, models.runner.hidden_size // pq_m), dtype=np.float32)
+            if (
+                _fm_idx is not None
+                and getattr(_fm_idx, "pq_centroids_univ", None) is not None
+                and _fm_idx.pq_centroids_univ.shape == (pq_m, 256, models.runner.hidden_size // pq_m)
+            ):
+                pq_centroids = np.array(_fm_idx.pq_centroids_univ, dtype=np.float32, copy=True)
+            else:
+                pq_centroids = fit_pq60(t_emb_c, device=models.device, canon_order=canon_ord) if len(t_emb_c) > 0 else np.zeros((pq_m, 256, models.runner.hidden_size // pq_m), dtype=np.float32)
             np.save(pq_cb_p, pq_centroids)
         t_pq = encode_pq60(t_emb_c, pq_centroids, device=models.device) if len(t_emb_c) > 0 else np.empty((0, int(pq_centroids.shape[0])), dtype=np.uint8)
 
@@ -1151,9 +1185,20 @@ def _encode_queries(
                 q_conf_flat[sl] = cf_l[k]
             if prof_l is not None and q_3di_prof_flat is not None:
                 q_3di_prof_flat[sl] = prof_l[k]
+        win_frame_conf = np.ones((W, 3), dtype=np.float32) if need_pooled else np.empty((0, 3), dtype=np.float32)
         if need_pooled and sub_res is not None:
             _, sub_p, _ = sub_res
             win_pooled = sub_p.reshape(W, 3, models.runner.hidden_size)
+            if need_3di_prof:
+                fc_flat = np.zeros(W * 3, dtype=np.float32)
+                for k_f, spans_k in enumerate(fr_spans):
+                    cf_arr = cf_l[k_f]
+                    aa_arr = fr_aa[k_f]
+                    for sub_i, a0, a1 in spans_k:
+                        ok_m = aa_arr[a0:a1] < 20
+                        if ok_m.any():
+                            fc_flat[sub_i] = float(cf_arr[a0:a1][ok_m].mean())
+                win_frame_conf = fc_flat.reshape(W, 3)
 
     return {
         "q_names": q_names, "q_nt_lens": q_nt_lens, "s_lens": s_lens,
@@ -1163,6 +1208,7 @@ def _encode_queries(
         "win_q_off": np.array(wq_o, dtype=np.int32),
         "win_q_len": np.array(wq_l, dtype=np.int32),
         "win_pooled": win_pooled,
+        "win_frame_conf": win_frame_conf,
     }
 
 
@@ -1177,7 +1223,7 @@ def _chain_and_emit_chunk(
     """Process a single block's columnar results, then expand by query as needed."""
     h = chunk_hits
     n = len(qdata["q_names"])
-    c = None if h is None else _compact.clusters(h, max_target_seqs)
+    c = None if h is None else _compact.clusters(h, max_target_seqs, rvq_cb=models.rvq_cb)
     if c is None:
         return [[] for _ in range(n)]
     trace, offset = h.trace[c.winners], h.off[c.winners]
@@ -1301,20 +1347,29 @@ def _search_chunk_against_block(
     pair_off = qdata["win_q_off"][w_ids].astype(np.int32)
     pair_len = qdata["win_q_len"][w_ids].astype(np.int32)
 
-    # Always-on memory-bounded PQ-60 dense retrieval (max over 3 reading frames per window -> exact <=48 pairs/window!)
+    # Always-on memory-bounded PQ-60 dense retrieval (max over 3 reading frames per window -> exact <=128 pairs/window!)
+    _fm_raw = getattr(models, "fold_manifold", None)
+    fm = _fm_raw if (use_joint_channel and use_dense_prefilter and _fm_raw is not None and _fm_raw.supports_block(blk)) else None
     if use_dense_prefilter and use_joint_channel and blk.n_targets > 0:
         w_has = (np.linalg.norm(qdata["win_pooled"], axis=2) > 1e-6).any(axis=1)
         if w_has.any():
             vw = np.nonzero(w_has)[0]
-            top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs // 2)), device=dev)
+            # Cap dense retrieval at SPARSE_TOP_K (128) and keep stock PQ cosine retrieval for blastx
+            # (whitened fold-manifold B is used for 3rd-channel corroboration scoring only).
+            k_dense = min(blk.n_targets, SPARSE_TOP_K)
+            top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], k_dense, device=dev)
             k_eff = top_idx.shape[1]
             if k_eff > 0:
                 d_wids = np.repeat(vw, k_eff)
-                pair_wid = np.concatenate([pair_wid, d_wids.astype(np.int32)])
-                pair_q = np.concatenate([pair_q, qdata["win_q_idx"][d_wids].astype(np.int32)])
-                pair_t = np.concatenate([pair_t, top_idx.reshape(-1).astype(np.int32)])
-                pair_off = np.concatenate([pair_off, qdata["win_q_off"][d_wids].astype(np.int32)])
-                pair_len = np.concatenate([pair_len, qdata["win_q_len"][d_wids].astype(np.int32)])
+                d_t = top_idx.reshape(-1).astype(np.int32)
+                ok_d = d_t >= 0
+                if np.any(ok_d):
+                    d_wids = d_wids[ok_d]
+                    pair_wid = np.concatenate([pair_wid, d_wids.astype(np.int32)])
+                    pair_q = np.concatenate([pair_q, qdata["win_q_idx"][d_wids].astype(np.int32)])
+                    pair_t = np.concatenate([pair_t, d_t[ok_d]])
+                    pair_off = np.concatenate([pair_off, qdata["win_q_off"][d_wids].astype(np.int32)])
+                    pair_len = np.concatenate([pair_len, qdata["win_q_len"][d_wids].astype(np.int32)])
 
     if len(pair_q) > 0:
         ord_d = np.lexsort((pair_off, pair_t, pair_q))
@@ -1367,8 +1422,12 @@ def _search_chunk_against_block(
     # Self-stopping adaptive extension for windows that filled k_init AND whose k_init-th candidate passed evalue!
     cal_e, cal_j = models.cal_evo, models.cal_joint
     w3_cur = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
-    m_eff_cur = float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0
-    bonf = max(1.0, min(2.0, m_eff_cur))
+    if fm is not None:
+        lam_c_x, K_c_x, bonf = fm.corrob_cal(False)
+    else:
+        lam_c_x, K_c_x = 0.0, 0.0
+        m_eff_cur = float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0
+        bonf = max(1.0, min(2.0, m_eff_cur))
     if k_cap > k_init and W > 0:
         sat_w = np.nonzero(cand_t[:, k_init - 1] >= 0)[0]
         if len(sat_w) > 0:
@@ -1447,18 +1506,45 @@ def _search_chunk_against_block(
     _LAM_E_UB = 2.41
     _LAM_J_UB = 1.00
     ev_nom_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (_LAM_E_UB * cal_e.lam0 * inv_sq_tau) * sc_evo)
+    b_fold = np.zeros(len(pair_q), dtype=np.float32) if (use_joint_channel and fm is not None) else None
+    p_areas_c = None
     if use_joint_channel:
         p_areas_j = compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
         ev_nom_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (_LAM_J_UB * cal_j.lam0 * inv_sq_tau) * sc_jnt)
+        q_err_fac_pre = None
+        if (not use_gpu_blk) and _CPU_DP_IS_INT16:
+            lam_max = max(_LAM_E_UB * cal_e.lam0, max(_LAM_J_UB * cal_j.lam0, 3.0 * _LAM_J_UB * lam_c_x))
+            q_err_fac_pre = np.exp(np.minimum(50.0, lam_max * (pair_len.astype(np.float64) / 64.0)))
+        if fm is not None:
+            # Since K_c_x == cal_j.K0 (exact Karlin-Altschul prefactor!), reuse p_areas_j directly when equal (0 extra memory!)
+            p_areas_c = p_areas_j if abs(K_c_x - cal_j.K0) <= 1e-12 * max(1.0, abs(cal_j.K0)) else compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, K_c_x, cal_j.h_entropy, False)
+            x_nm_c = (_LAM_J_UB * lam_c_x * inv_sq_tau) * sc_jnt
+            ev_ceil = clamped_exp_evalue(bonf * K_c_x * p_areas_c, harmonic_upper_bound(x_nm_c, fm.b_max))
+            ev_thr_b = (float(evalue) * q_err_fac_pre) if q_err_fac_pre is not None else float(evalue)
+            cand_b = np.nonzero(ev_ceil <= ev_thr_b)[0]
+            del ev_ceil
+            if len(cand_b) > 0:
+                b_fold[cand_b] = fm.compute_pair_b_nats_blastx(
+                    pair_wid[cand_b], pair_t[cand_b], pair_len[cand_b], ha["t_offsets"],
+                    qdata.get("win_pooled"), qdata.get("win_frame_conf"), models.c_cal, blk, device=dev,
+                ).astype(np.float32)
+            ev_nom_c = clamped_exp_evalue(bonf * K_c_x * p_areas_c, harmonic_upper_bound(x_nm_c, b_fold))
+            del x_nm_c
+            np.minimum(ev_nom_j, ev_nom_c, out=ev_nom_j)
+            del ev_nom_c
         ev_nom = np.minimum(ev_nom_e, ev_nom_j)
     else:
         p_areas_j = p_areas_e
         ev_nom_j = None
         ev_nom = ev_nom_e
+        q_err_fac_pre = None
 
     if (not use_gpu_blk) and _CPU_DP_IS_INT16:
-        lam_max = max(_LAM_E_UB * cal_e.lam0, (_LAM_J_UB * cal_j.lam0) if use_joint_channel else 0.0)
-        q_err_fac = np.exp(np.minimum(50.0, lam_max * (pair_len.astype(np.float64) / 64.0)))
+        if q_err_fac_pre is not None:
+            q_err_fac = q_err_fac_pre
+        else:
+            lam_max = _LAM_E_UB * cal_e.lam0
+            q_err_fac = np.exp(np.minimum(50.0, lam_max * (pair_len.astype(np.float64) / 64.0)))
         cand_fp32 = np.nonzero(ev_nom <= (float(evalue) * q_err_fac))[0].astype(np.int64)
         if len(cand_fp32) > 0:
             se_f, sj_f = _score_pairs(
@@ -1471,9 +1557,21 @@ def _search_chunk_against_block(
             )
             if use_joint_channel:
                 sc_jnt[cand_fp32] = sj_f
-                ev_nom_j[cand_fp32] = clamped_exp_evalue(
+                ev_loc_f = clamped_exp_evalue(
                     bonf * cal_j.K0 * p_areas_j[cand_fp32], (_LAM_J_UB * cal_j.lam0 * inv_sq_tau[cand_fp32]) * sj_f,
                 )
+                if fm is not None and p_areas_c is not None:
+                    b_fold[cand_fp32] = fm.compute_pair_b_nats_blastx(
+                        pair_wid[cand_fp32], pair_t[cand_fp32], pair_len[cand_fp32], ha["t_offsets"],
+                        qdata.get("win_pooled"), qdata.get("win_frame_conf"), models.c_cal, blk, device=dev,
+                    ).astype(np.float32)
+                    ev_c_f = clamped_exp_evalue(
+                        bonf * K_c_x * p_areas_c[cand_fp32],
+                        harmonic_upper_bound((_LAM_J_UB * lam_c_x * inv_sq_tau[cand_fp32]) * sj_f, b_fold[cand_fp32]),
+                    )
+                    ev_nom_j[cand_fp32] = np.minimum(ev_loc_f, ev_c_f)
+                else:
+                    ev_nom_j[cand_fp32] = ev_loc_f
                 ev_nom[cand_fp32] = np.minimum(ev_nom_e[cand_fp32], ev_nom_j[cand_fp32])
             else:
                 ev_nom[cand_fp32] = ev_nom_e[cand_fp32]
@@ -1547,7 +1645,13 @@ def _search_chunk_against_block(
                         q_3di_prof_flat=qdata.get("q_3di_prof"), t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_cur,
                         target_budget_bytes=_stream.hardware_bytes(t_gpu),
                     )
-            ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64))
+            ev_l2_j_loc = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64))
+            if fm is not None and p_areas_c is not None:
+                x_l2_c = np.float64(lam_c_x) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64)
+                ev_l2_c = clamped_exp_evalue(bonf * K_c_x * p_areas_c[nom_idx], harmonic_upper_bound(x_l2_c, b_fold[nom_idx]))
+                ev_l2_j = np.minimum(ev_l2_j_loc, ev_l2_c)
+            else:
+                ev_l2_j = ev_l2_j_loc
             l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
         else:
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
@@ -1582,6 +1686,12 @@ def _search_chunk_against_block(
         cal_j.lam0, cal_j.K0, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev,
         use_joint_channel, False, bonf,
     )
+    if use_joint_channel and fm is not None and p_areas_c is not None:
+        ev_arr, bits_arr, chj_arr = merge_corroborated_channel(
+            ev_arr, bits_arr, chj_arr, nom_idx, pair_len, ha["t_offsets"], pair_t,
+            sc_jnt, rev_jnt_s, tau_per_pair, lam_3d_ratio, b_fold[nom_idx], p_areas_c[nom_idx],
+            lam_c_x, K_c_x, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev, bonf, False, edge_corrected_area,
+        )
 
     pass_i = np.nonzero(ev_arr <= evalue)[0]
     if len(pass_i) == 0:
@@ -1635,9 +1745,9 @@ def search(
     max_hsps: int = 1,
     genetic_code: int = 1,
     outfmt: str | list[str] | tuple[str, ...] | None = None,
-    chunk_nt: int = DEFAULT_CHUNK_NT,
+    chunk_nt: int = DEFAULT_STRUCTURAL_CHUNK_NT,
     use_joint_channel: bool = True,
-    use_dense_prefilter: bool = False,
+    use_dense_prefilter: bool = True,
     use_layer2_comp: bool = True,
     use_layer3_rev: bool = True,
     keep_nonoverlapping_hsps: bool = False,
@@ -1828,6 +1938,7 @@ def search(
                             }
                             if use_dense_prefilter and use_joint_channel:
                                 save_d["win_pooled"] = qdata["win_pooled"]
+                                save_d["win_frame_conf"] = qdata["win_frame_conf"]
                             if qdata.get("q_3di_prof") is not None:
                                 save_d["q_3di_prof"] = qdata["q_3di_prof"]
                             np.savez(td / f"q_{ci:06d}.npz", **save_d)
@@ -1849,6 +1960,7 @@ def search(
                                         "win_q_idx": zf["win_q_idx"], "win_q_off": zf["win_q_off"],
                                         "win_q_len": zf["win_q_len"],
                                         "win_pooled": zf["win_pooled"] if "win_pooled" in zf.files else np.empty((0, 3, 1), dtype=np.float32),
+                                        "win_frame_conf": zf["win_frame_conf"] if "win_frame_conf" in zf.files else np.empty((0, 3), dtype=np.float32),
                                     }
                                     q_alpha_joint = zf["q_alpha_joint"]
                                     q_alpha_pref = zf["q_alpha_pref"] if "q_alpha_pref" in zf.files else q_alpha_joint
@@ -2280,4 +2392,8 @@ def calibrate_alp(
         alp_v = models.model_dir / VERSIONED_ALP_FILENAME
         if alp_v.exists():
             alp_v.write_text(payload)
+        if len(recs) >= 128:
+            fit_universal_fold_calibration_end_to_end(
+                val_proteins_fasta, models, seed=seed, save_npz_path=models.model_dir / UNIV_FOLD_FILENAME,
+            )
     return res

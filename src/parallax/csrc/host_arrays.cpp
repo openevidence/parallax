@@ -12,6 +12,8 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
+extern "C" i32 parallax_arrays_abi_version() { return 2; }
+
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
     for (i64 i = 0; i + 2 < n; ++i) {
@@ -160,7 +162,7 @@ extern "C" void area_batch(i64 n, const i32* q, const i32* t, const i32* lens, c
 
 struct ScoreRes { double ev, bits; };
 
-// Exact v0.11.0 survivor scoring: bonf = clamp(m_eff, 1, 2), bit_pen = log2(bonf), le_f = lam * yr * inv_sq!
+// Exact v0.11.0 survivor scoring: bonf = clamp(m_eff, 1, 3), bit_pen = log2(bonf), le_f = lam * yr * inv_sq!
 static inline ScoreRes score_chan_v11(const double* cal, double q, double N, double forward, double reverse,
                                       double yr_or_y3, double inv_sq, double area, double logK,
                                       double inv_ln2, double log_ln2, double uf, double bonf, double bit_pen,
@@ -182,7 +184,7 @@ extern "C" void survivors_v11(i64 n, const i64* nom, const i32* t, const i32* wi
                               int joint, int protein, double m_eff, double uf,
                               double* ev, float* bits, u8* ch) {
     const double inv_ln2 = 1.0 / std::log(2.0), log_ln2 = std::log(std::log(2.0));
-    const double bonf = joint ? max(1.0, min(2.0, m_eff)) : 1.0;
+    const double bonf = joint ? max(1.0, min(3.0, m_eff)) : 1.0;
     const double bit_pen = joint ? (std::log(bonf) * inv_ln2) : 0.0;
     const double lk = std::log(max(1e-30, cal[1])), lj = std::log(max(1e-30, cal[6]));
     #pragma omp parallel for schedule(static)

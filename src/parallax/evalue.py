@@ -1503,7 +1503,7 @@ def score_survivors_batch_numba(
     out_ev = np.empty(M, dtype=np.float64)
     out_bits = np.empty(M, dtype=np.float32)
     out_ch_j = np.zeros(M, dtype=np.uint8)
-    bonf = max(1.0, min(2.0, float(m_eff))) if use_joint else 1.0
+    bonf = max(1.0, min(3.0, float(m_eff))) if use_joint else 1.0
     bit_pen = math.log(bonf) / math.log(2.0) if use_joint else 0.0
     inv_ln2 = 1.0 / math.log(2.0)
     log_ln2 = math.log(math.log(2.0))

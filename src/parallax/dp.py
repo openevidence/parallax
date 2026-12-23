@@ -188,100 +188,202 @@ def fsw3_score_batch_numba(
 
 
 @njit(fastmath=False, cache=True)
+def _fsw3_tb_forward_range_numba(
+    i_begin, i_end, Lt, qs_step,
+    q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, r0, r1, r2, r3, t_bias_u8, has_tb,
+    rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_3di_prof, has_prof, rvq_lut, _tconf_lut,
+    H_ring, I_ring, write_bt, bt_strip, ckpt_stride, ckpt_H, ckpt_I, track_best, best_in, bi_in, bj_in,
+):
+    best = best_in; bi = bi_in; bj = bj_in
+    for i in range(i_begin, i_end):
+        if ckpt_stride > 0 and ((i - i_begin) % ckpt_stride) == 0:
+            slot = (i - i_begin) // ckpt_stride
+            ckpt_H[slot, :, :] = H_ring
+            ckpt_I[slot, :, :] = I_ring
+        cur = i & 7; im2 = (i - 2) & 7; im3 = (i - qs_step) & 7; im4 = (i - 4) & 7
+        H_ring[cur, 0] = 0.0; I_ring[cur, 0] = -1e9
+        if write_bt:
+            bt_strip[i - i_begin, 0] = 0
+        E_prev = np.float32(-1e9)
+        H_prev = np.float32(0.0)
+        aa = int(q_aa[i]); q3 = int(q_3di[i]) & 0x1F
+        al = q_alpha[i]; qbi = q_bias[i]
+        for j in range(1, Lt + 1):
+            jm1 = j - 1
+            ta = int(t_aa[jm1])
+            if aa == 20 or ta == 20:
+                s_ij = np.float32(stop_pen)
+            elif aa >= 20 or ta >= 20:
+                s_ij = np.float32(-0.25)
+            else:
+                rg = np.float32(rvq_lut[(int(t_3di[jm1]) >> 5) & 7])
+                s_evo = np.float32(b62[ta, aa]) + rg * (
+                    np.float32(rvq_cb[0, r0[jm1], aa]) + np.float32(rvq_cb[1, r1[jm1], aa])
+                    + np.float32(rvq_cb[2, r2[jm1], aa]) + np.float32(rvq_cb[3, r3[jm1], aa])
+                )
+                if al > 0.0:
+                    t3_raw = int(t_3di[jm1]); t3_s = t3_raw & 0x1F
+                    al_eff = min(np.float32(1.0), np.float32(al) * np.float32(_tconf_lut[(t3_raw >> 5) & 7]))
+                    s3_v = np.float32(float(q_3di_prof[i, t3_s]) * 0.0625) if has_prof else np.float32(m3di[q3, t3_s])
+                    bi_v = np.float32(0.5) * (np.float32(qbi) + np.float32(t_bias_u8[jm1]) * np.float32(0.02)) if has_tb else np.float32(qbi)
+                    s_ij = (np.float32(1.0) - al_eff) * s_evo + al_eff * (s3_v - bi_v)
+                else:
+                    s_ij = s_evo
+            prev_m = np.float32(0.0); m_src = 1
+            if i >= qs_step and H_ring[im3, jm1] > prev_m:
+                prev_m = H_ring[im3, jm1]; m_src = 1
+            if qs_step == 3 and i >= 2:
+                v2 = H_ring[im2, jm1] - np.float32(fs)
+                if v2 > prev_m:
+                    prev_m = v2; m_src = 2
+            if qs_step == 3 and i >= 4:
+                v4 = H_ring[im4, jm1] - np.float32(fs)
+                if v4 > prev_m:
+                    prev_m = v4; m_src = 3
+            m_val = prev_m + s_ij
+            e_open = H_prev - np.float32(go); e_ext = E_prev - np.float32(ge)
+            if e_ext > e_open:
+                e_val = e_ext; e_ext_bit = 0x08
+            else:
+                e_val = e_open; e_ext_bit = 0x00
+            E_prev = e_val
+            i_ext_bit = 0x00
+            if i >= qs_step:
+                i_open = H_ring[im3, j] - np.float32(go); i_ext = I_ring[im3, j] - np.float32(ge)
+                if i_ext > i_open:
+                    i_val = i_ext; i_ext_bit = 0x10
+                else:
+                    i_val = i_open
+            else:
+                i_val = np.float32(-1e9)
+            I_ring[cur, j] = i_val
+            h_val = np.float32(0.0); code = 0
+            if m_val > h_val:
+                h_val = m_val; code = m_src
+            if e_val > h_val:
+                h_val = e_val; code = 4
+            if i_val > h_val:
+                h_val = i_val; code = 5
+            H_ring[cur, j] = h_val; H_prev = h_val
+            if write_bt:
+                bt_strip[i - i_begin, j] = np.uint8(code | e_ext_bit | i_ext_bit)
+            if track_best and h_val > best:
+                best = h_val; bi = i; bj = j
+    return best, bi, bj
+
+
+@njit(fastmath=False, cache=True)
 def fsw3_traceback_pair_numba(
     q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, t_rvq, t_bias_u8, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3, q_3di_prof=_EMPTY_PROF, rvq_lut=_ONES_8,
 ):
     Lq = q_aa.shape[0]; Lt = t_aa.shape[0]
     qs_step = 1 if q_stride == 1 else 3
-    if Lq < qs_step or Lt < 1: return 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    if Lq < qs_step or Lt < 1:
+        return 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     has_tb = t_bias_u8.shape[0] == Lt
-    H = np.zeros((Lq, Lt + 1), dtype=np.float32)
-    E_mat = np.full((Lq, Lt + 1), -1e9, dtype=np.float32)
-    I_mat = np.full((Lq, Lt + 1), -1e9, dtype=np.float32)
-    bt = np.zeros((Lq, Lt + 1), dtype=np.uint8)
+    has_prof = q_3di_prof.shape[0] == Lq
     r0 = (t_rvq & 0xF).astype(np.uint8); r1 = ((t_rvq >> 4) & 0xF).astype(np.uint8)
     r2 = ((t_rvq >> 8) & 0xF).astype(np.uint8); r3 = ((t_rvq >> 12) & 0xF).astype(np.uint8)
-    best = 0.0; bi = 0; bj = 0
-    for i in range(Lq):
-        aa = int(q_aa[i]); q3 = int(q_3di[i]) & 0x1F
-        al = q_alpha[i]; one_m_al = 1.0 - al; qbi = q_bias[i]
-        has_prof = q_3di_prof.shape[0] == Lq
-        for j in range(1, Lt + 1):
-            jm1 = j - 1
-            ta = int(t_aa[jm1])
-            if aa == 20 or ta == 20:
-                s_ij = stop_pen
-            elif aa >= 20 or ta >= 20:
-                s_ij = -0.25
-            else:
-                rg = float(rvq_lut[(int(t_3di[jm1]) >> 5) & 7])
-                s_evo = b62[ta, aa] + rg * (
-                    rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
-                    + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
-                )
-                if al > 0.0:
-                    t3_raw = int(t_3di[jm1]); t3_s = t3_raw & 0x1F
-                    al_eff = min(1.0, al * float(_TCONF_SQRT_LUT[(t3_raw >> 5) & 7]))
-                    s3_v = (float(q_3di_prof[i, t3_s]) * 0.0625) if has_prof else float(m3di[q3, t3_s])
-                    bi_v = (0.5 * (qbi + float(t_bias_u8[jm1]) * 0.02)) if has_tb else qbi
-                    s_ij = (1.0 - al_eff) * s_evo + al_eff * (s3_v - bi_v)
-                else:
-                    s_ij = s_evo
-            prev_m = 0.0; m_src = 1
-            if i >= qs_step and H[i - qs_step, jm1] > prev_m: prev_m = H[i - qs_step, jm1]; m_src = 1
-            if qs_step == 3 and i >= 2 and H[i - 2, jm1] - fs > prev_m: prev_m = H[i - 2, jm1] - fs; m_src = 2
-            if qs_step == 3 and i >= 4 and H[i - 4, jm1] - fs > prev_m: prev_m = H[i - 4, jm1] - fs; m_src = 3
-            m_val = prev_m + s_ij
-            e_open = H[i, jm1] - go; e_ext = E_mat[i, jm1] - ge
-            if e_ext > e_open: e_val = e_ext; e_ext_bit = 0x08
-            else: e_val = e_open; e_ext_bit = 0x00
-            E_mat[i, j] = e_val
-            i_ext_bit = 0x00
-            if i >= qs_step:
-                i_open = H[i - qs_step, j] - go; i_ext = I_mat[i - qs_step, j] - ge
-                if i_ext > i_open: i_val = i_ext; i_ext_bit = 0x10
-                else: i_val = i_open
-            else: i_val = -1e9
-            I_mat[i, j] = i_val
-            h_val = 0.0; code = 0
-            if m_val > h_val: h_val = m_val; code = m_src
-            if e_val > h_val: h_val = e_val; code = 4
-            if i_val > h_val: h_val = i_val; code = 5
-            H[i, j] = h_val; bt[i, j] = code | e_ext_bit | i_ext_bit
-            if h_val > best: best = h_val; bi = i; bj = j
-    if best <= 0.0 or bj == 0: return 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+
+    TB_STRIP = 128
+    TB_SUPER = 4096
+    H_ring = np.zeros((8, Lt + 1), dtype=np.float32)
+    I_ring = np.full((8, Lt + 1), -1e9, dtype=np.float32)
+    single = Lq <= (TB_SUPER // TB_STRIP) * 64  # plain byte table while it is no larger than the inner checkpoints
+    strip_rows = Lq if single else TB_STRIP
+    bt_strip = np.zeros((strip_rows, Lt + 1), dtype=np.uint8)
+
+    if single:
+        dummy_ck = np.empty((1, 8, Lt + 1), dtype=np.float32)
+        best, bi, bj = _fsw3_tb_forward_range_numba(
+            0, Lq, Lt, qs_step, q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, r0, r1, r2, r3, t_bias_u8, has_tb,
+            rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_3di_prof, has_prof, rvq_lut, _TCONF_SQRT_LUT,
+            H_ring, I_ring, True, bt_strip, 0, dummy_ck, dummy_ck, True, np.float32(0.0), 0, 0,
+        )
+        outer_H = dummy_ck; outer_I = dummy_ck
+    else:
+        n_outer = (Lq + TB_SUPER - 1) // TB_SUPER
+        outer_H = np.empty((n_outer, 8, Lt + 1), dtype=np.float32)
+        outer_I = np.empty((n_outer, 8, Lt + 1), dtype=np.float32)
+        best, bi, bj = _fsw3_tb_forward_range_numba(
+            0, Lq, Lt, qs_step, q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, r0, r1, r2, r3, t_bias_u8, has_tb,
+            rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_3di_prof, has_prof, rvq_lut, _TCONF_SQRT_LUT,
+            H_ring, I_ring, False, bt_strip, TB_SUPER, outer_H, outer_I, True, np.float32(0.0), 0, 0,
+        )
+    if best <= 0.0 or bj == 0:
+        return 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+
+    n_in_alloc = 1 if single else min(TB_SUPER // TB_STRIP, (Lq + TB_STRIP - 1) // TB_STRIP)
+    inner_H = np.empty((n_in_alloc, 8, Lt + 1), dtype=np.float32)
+    inner_I = np.empty((n_in_alloc, 8, Lt + 1), dtype=np.float32)
+    loaded_super = 0 if single else -1
+    loaded_strip = 0 if single else -1
+    strip_i0 = 0
+
     ci, cj = bi, bj
     q_end = bi; t_end = bj - 1; q_start = bi; t_start = bj - 1
     alen = 0; n_ident = 0; n_mismatch = 0; n_gapopen = 0; n_fs = 0; state = 0
     while ci >= 0 and cj >= 1:
-        packed = int(bt[ci, cj])
+        if not single:
+            sup = ci // TB_SUPER
+            stp = (ci - sup * TB_SUPER) // TB_STRIP
+            if sup != loaded_super:
+                sup_i0 = sup * TB_SUPER
+                sup_i1 = min(bi + 1, sup_i0 + TB_SUPER)
+                H_ring[:, :] = outer_H[sup, :, :]
+                I_ring[:, :] = outer_I[sup, :, :]
+                _fsw3_tb_forward_range_numba(
+                    sup_i0, sup_i1, cj, qs_step, q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, r0, r1, r2, r3, t_bias_u8, has_tb,
+                    rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_3di_prof, has_prof, rvq_lut, _TCONF_SQRT_LUT,
+                    H_ring, I_ring, False, bt_strip, TB_STRIP, inner_H, inner_I, False, np.float32(0.0), 0, 0,
+                )
+                loaded_super = sup
+                loaded_strip = -1
+            if stp != loaded_strip:
+                strip_i0 = sup * TB_SUPER + stp * TB_STRIP
+                strip_i1 = min(bi + 1, strip_i0 + TB_STRIP)
+                H_ring[:, :] = inner_H[stp, :, :]
+                I_ring[:, :] = inner_I[stp, :, :]
+                _fsw3_tb_forward_range_numba(
+                    strip_i0, strip_i1, cj, qs_step, q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, r0, r1, r2, r3, t_bias_u8, has_tb,
+                    rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_3di_prof, has_prof, rvq_lut, _TCONF_SQRT_LUT,
+                    H_ring, I_ring, True, bt_strip, 0, inner_H, inner_I, False, np.float32(0.0), 0, 0,
+                )
+                loaded_strip = stp
+        packed = int(bt_strip[ci - strip_i0, cj])
         if state == 0:
-            if H[ci, cj] <= 0.0: break
             code = packed & 0x07
-            if code == 0: break
+            if code == 0:
+                break
             if code <= 3:
                 q_start = ci; t_start = cj - 1; alen += 1
-                if q_aa[ci] == t_aa[cj - 1] and q_aa[ci] < 20: n_ident += 1
-                else: n_mismatch += 1
-                if code == 2 or code == 3: n_fs += 1; n_gapopen += 1
+                if q_aa[ci] == t_aa[cj - 1] and q_aa[ci] < 20:
+                    n_ident += 1
+                else:
+                    n_mismatch += 1
+                if code == 2 or code == 3:
+                    n_fs += 1; n_gapopen += 1
                 step_i = qs_step if code == 1 else (2 if code == 2 else 4)
-                if ci < step_i or cj == 1: break
-                ni = ci - step_i; nj = cj - 1
-                if H[ni, nj] <= 0.0: break
-                ci, cj = ni, nj
-            elif code == 4: n_gapopen += 1; state = 4
-            else: n_gapopen += 1; state = 5
+                if ci < step_i or cj == 1:
+                    break
+                ci -= step_i; cj -= 1
+            elif code == 4:
+                n_gapopen += 1; state = 4
+            else:
+                n_gapopen += 1; state = 5
         elif state == 4:
             q_start = ci; t_start = cj - 1; alen += 1
             keep_e = (packed & 0x08) != 0
-            if cj <= 1: break
+            if cj <= 1:
+                break
             cj -= 1; state = 4 if keep_e else 0
         else:
             q_start = ci; t_start = cj - 1; alen += 1
             keep_i = (packed & 0x10) != 0
-            if ci < qs_step: break
+            if ci < qs_step:
+                break
             ci -= qs_step; state = 5 if keep_i else 0
-    return best, q_start, q_end, t_start, t_end, alen, n_ident, n_mismatch, n_gapopen, n_fs
+    return float(best), q_start, q_end, t_start, t_end, alen, n_ident, n_mismatch, n_gapopen, n_fs
 
 
 @njit(parallel=True, fastmath=False, cache=True)

@@ -53,10 +53,12 @@ static inline void _parallax_parallel_chunks(int32_t n_items, int32_t chunk, Wor
 #endif
 }
 
+#if defined(__AVX512BW__) || defined(__AVX2__)
+static constexpr int32_t TCONF_SQRT_Q8[8] = {256, 0, 105, 148, 181, 209, 234, 256};
+#endif
 static constexpr float TCONF_SQRT_LUT[8] = {
     1.0f, 0.0f, 0.40824829f, 0.57735027f, 0.70710678f, 0.81649658f, 0.91287093f, 1.0f
 };
-static constexpr int32_t TCONF_SQRT_Q8[8] = {256, 0, 105, 148, 181, 209, 234, 256};
 
 extern "C" {
 
@@ -1253,8 +1255,151 @@ void prefilter_unified_cpp(
 }
 
 // =============================================================================
-// 3. FAST 1-BYTE/CELL L1-RING-BUFFER EXACT 3-STATE GOTOH AFFINE-GAP TRACEBACK
+// 3. UNIFIED 2-LEVEL GRIEWANK O(L_t) LINEAR-SPACE EXACT 3-STATE GOTOH TRACEBACK
+//    Bit-for-bit identical IEEE-754 float32 recurrence and tie-breaking to full
+//    O(Lq * Lt) table across all lengths, while bounding memory on 36,000-AA Titin
+//    (108,000 nt x 36,000 AA = 3.89B cells) from 3.89 GB down to ~140 MB.
 // =============================================================================
+static inline void _fsw3_tb_forward_range(
+    int32_t i_begin, int32_t i_end, int32_t Lt, size_t stride, int32_t qs_step,
+    int64_t qs,
+    const uint8_t* q_aa, const uint8_t* q_3d, const float* q_al, const float* q_bi,
+    const uint8_t* t_aa, const uint8_t* t_3d, const uint16_t* t_rvq, const uint8_t* t_bi,
+    bool has_tb,
+    const float* rvq_cb_T, const float* b62_T, const float* m3di,
+    float go, float ge, float fs, float stop_pen,
+    const int8_t* q_3di_prof_flat,
+    float* ring_state,        // [16 * stride]: H_ring = [0..8*stride), I_ring = [8*stride..16*stride)
+    uint8_t* bt_out,          // nullptr or [(i_end - i_begin) * stride]
+    int32_t ckpt_stride,      // 0 if not saving checkpoints, else multiple of 8
+    float* ckpt_buf,          // nullptr or checkpoint destination (saves ring_state BEFORE row i when (i - i_begin) % ckpt_stride == 0)
+    float* best_io, int32_t* bi_io, int32_t* bj_io
+) {
+    float* H_ring = ring_state;
+    float* I_ring = ring_state + 8 * stride;
+    const size_t ring_floats = 16 * stride;
+    float best = best_io ? *best_io : 0.0f;
+    int32_t bi = bi_io ? *bi_io : 0;
+    int32_t bj = bj_io ? *bj_io : 0;
+
+    for (int32_t i = i_begin; i < i_end; ++i) {
+        if (ckpt_stride > 0 && ckpt_buf != nullptr && ((i - i_begin) % ckpt_stride) == 0) {
+            size_t slot = (size_t)((i - i_begin) / ckpt_stride);
+            std::memcpy(ckpt_buf + slot * ring_floats, ring_state, ring_floats * sizeof(float));
+        }
+        int cur = i & 7, im2 = (i - 2) & 7, im3 = (i - qs_step) & 7, im4 = (i - 4) & 7;
+        float* H_cur = H_ring + cur * stride;
+        float* I_cur = I_ring + cur * stride;
+        const float* H_m2 = H_ring + im2 * stride;
+        const float* H_m3 = H_ring + im3 * stride;
+        const float* H_m4 = H_ring + im4 * stride;
+        const float* I_m3 = I_ring + im3 * stride;
+        uint8_t* bt_row = (bt_out != nullptr) ? (bt_out + (size_t)(i - i_begin) * stride) : nullptr;
+
+        H_cur[0] = 0.0f; I_cur[0] = -1e9f;
+        if (bt_row != nullptr) bt_row[0] = 0;
+        float E_prev = -1e9f;
+        float H_prev = 0.0f;
+
+        int aa = q_aa[i];
+        float al = q_al[i], qbi = q_bi[i];
+        const float* rr = (aa < 20) ? (rvq_cb_T + aa * 64) : nullptr;
+        const float* br = (aa < 20) ? (b62_T + aa * 20) : nullptr;
+        const int q3_i = (int)(q_3d[i] & 0x1F);
+        const float* mr = (al > 0.0f && q3_i < 20) ? (m3di + q3_i * 20) : nullptr;
+        const int8_t* pr = (al > 0.0f && q_3di_prof_flat != nullptr) ? (q_3di_prof_flat + (qs + i) * 20) : nullptr;
+        const bool has_m2 = (qs_step == 3 && i >= 2), has_m3 = (i >= qs_step), has_m4 = (qs_step == 3 && i >= 4);
+
+        if (aa < 20 && !(al > 0.0f)) {
+            for (int32_t j = 1; j <= Lt; ++j) {
+                int32_t jm1 = j - 1;
+                int ta = t_aa[jm1];
+                float s_ij;
+                if (ta == 20) { s_ij = stop_pen; }
+                else if (ta >= 20) { s_ij = -0.25f; }
+                else {
+                    uint16_t rc = t_rvq[jm1];
+                    float rg = g_cpu_rvq_conf[(t_3d[jm1] >> 5) & 7];
+                    s_ij = br[ta] + rg * (rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
+                         + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)]);
+                }
+                float prev_m = 0.0f; uint8_t m_src = 1;
+                if (has_m3) { float v = H_m3[jm1]; if (v > prev_m) { prev_m = v; m_src = 1; } }
+                if (has_m2) { float v = H_m2[jm1] - fs; if (v > prev_m) { prev_m = v; m_src = 2; } }
+                if (has_m4) { float v = H_m4[jm1] - fs; if (v > prev_m) { prev_m = v; m_src = 3; } }
+                float m_val = prev_m + s_ij;
+
+                float eo = H_prev - go, ee = E_prev - ge;
+                uint8_t e_ext_bit = (ee > eo) ? 0x08 : 0x00;
+                float e_val = (ee > eo) ? ee : eo;
+                E_prev = e_val;
+
+                float i_val = -1e9f; uint8_t i_ext_bit = 0x00;
+                if (has_m3) {
+                    float io = H_m3[j] - go, ie = I_m3[j] - ge;
+                    if (ie > io) { i_val = ie; i_ext_bit = 0x10; } else i_val = io;
+                }
+                I_cur[j] = i_val;
+
+                float h_val = 0.0f; uint8_t code = 0;
+                if (m_val > h_val) { h_val = m_val; code = m_src; }
+                if (e_val > h_val) { h_val = e_val; code = 4; }
+                if (i_val > h_val) { h_val = i_val; code = 5; }
+                H_cur[j] = h_val; H_prev = h_val;
+                if (bt_row != nullptr) bt_row[j] = code | e_ext_bit | i_ext_bit;
+                if (best_io != nullptr && h_val > best) { best = h_val; bi = i; bj = j; }
+            }
+        } else {
+            for (int32_t j = 1; j <= Lt; ++j) {
+                int32_t jm1 = j - 1;
+                float s_ij;
+                int ta = t_aa[jm1];
+                if (aa == 20 || ta == 20) s_ij = stop_pen;
+                else if (aa >= 20 || ta >= 20) s_ij = -0.25f;
+                else {
+                    uint16_t rc = t_rvq[jm1];
+                    uint8_t t3_raw = t_3d[jm1];
+                    float rg = g_cpu_rvq_conf[(t3_raw >> 5) & 7];
+                    float s_evo = br[ta] + rg * (rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
+                                + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)]);
+                    int t3d = (int)(t3_raw & 0x1F);
+                    float al_eff = std::min(1.0f, al * TCONF_SQRT_LUT[(t3_raw >> 5) & 7]);
+                    float s3_v = (pr != nullptr) ? ((float)pr[t3d] * 0.0625f) : ((mr != nullptr && t3d < 20) ? mr[t3d] : 0.0f);
+                    float b_val = has_tb ? (0.5f * (qbi + (float)t_bi[jm1] * 0.02f)) : qbi;
+                    s_ij = (1.0f - al_eff) * s_evo + al_eff * (s3_v - b_val);
+                }
+
+                float prev_m = 0.0f; uint8_t m_src = 1;
+                if (has_m3) { float v = H_m3[jm1]; if (v > prev_m) { prev_m = v; m_src = 1; } }
+                if (has_m2) { float v = H_m2[jm1] - fs; if (v > prev_m) { prev_m = v; m_src = 2; } }
+                if (has_m4) { float v = H_m4[jm1] - fs; if (v > prev_m) { prev_m = v; m_src = 3; } }
+                float m_val = prev_m + s_ij;
+
+                float eo = H_prev - go, ee = E_prev - ge;
+                uint8_t e_ext_bit = (ee > eo) ? 0x08 : 0x00;
+                float e_val = (ee > eo) ? ee : eo;
+                E_prev = e_val;
+
+                float i_val = -1e9f; uint8_t i_ext_bit = 0x00;
+                if (has_m3) {
+                    float io = H_m3[j] - go, ie = I_m3[j] - ge;
+                    if (ie > io) { i_val = ie; i_ext_bit = 0x10; } else i_val = io;
+                }
+                I_cur[j] = i_val;
+
+                float h_val = 0.0f; uint8_t code = 0;
+                if (m_val > h_val) { h_val = m_val; code = m_src; }
+                if (e_val > h_val) { h_val = e_val; code = 4; }
+                if (i_val > h_val) { h_val = i_val; code = 5; }
+                H_cur[j] = h_val; H_prev = h_val;
+                if (bt_row != nullptr) bt_row[j] = code | e_ext_bit | i_ext_bit;
+                if (best_io != nullptr && h_val > best) { best = h_val; bi = i; bj = j; }
+            }
+        }
+    }
+    if (best_io != nullptr) { *best_io = best; *bi_io = bi; *bj_io = bj; }
+}
+
 void fsw3_v2_traceback_batch_cpp(
     int32_t P,
     const int32_t* pair_q_idx, const int32_t* pair_t_idx,
@@ -1272,9 +1417,15 @@ void fsw3_v2_traceback_batch_cpp(
     if (P <= 0) return;
     const bool has_tb = (t_bias_flat != nullptr);
     const int32_t qs_step = (q_stride == 1) ? 1 : 3;
+    // INFRA/TILE Griewank strip heights (multiples of 8; provably bit-identical output across any multiple of 8)
+    constexpr int32_t TB_STRIP = 128;
+    constexpr int32_t TB_SUPER = 4096;
+    // One strip while the plain byte table is no larger than the inner checkpoints it would replace (32 x 64 B per column).
+    constexpr int32_t TB_SINGLE = (TB_SUPER / TB_STRIP) * 16 * (int32_t)sizeof(float);
+
     _parallax_parallel_chunks(P, 16, [&](auto&& _next) {
-        std::vector<float> H_ring, I_ring;
-        std::vector<uint8_t> bt;
+        std::vector<float> ring_state, outer_ckpt, inner_ckpt;
+        std::vector<uint8_t> bt_strip;
 
         int32_t _b0, _b1;
         while (_next(_b0, _b1))
@@ -1289,11 +1440,11 @@ void fsw3_v2_traceback_batch_cpp(
             int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
             if (Lq < qs_step || Lt < 1) continue;
 
-            size_t stride = (size_t)(Lt + 1);
-            size_t ring_need = 8 * stride;
-            if (H_ring.size() < ring_need) { H_ring.resize(ring_need); I_ring.resize(ring_need); }
-            size_t bt_need = (size_t)Lq * stride;
-            if (bt.size() < bt_need) bt.resize(bt_need);
+            const size_t stride = (size_t)(Lt + 1);
+            const size_t ring_floats = 16 * stride;
+            if (ring_state.size() < ring_floats) ring_state.resize(ring_floats);
+            std::fill(ring_state.begin(), ring_state.begin() + 8 * stride, 0.0f);
+            std::fill(ring_state.begin() + 8 * stride, ring_state.begin() + ring_floats, -1e9f);
 
             const uint8_t* q_aa = q_aa_flat + qs; const uint8_t* q_3d = q_3di_flat + qs;
             const float* q_al = q_alpha_flat + qs; const float* q_bi = q_bias_flat + qs;
@@ -1301,124 +1452,73 @@ void fsw3_v2_traceback_batch_cpp(
             const uint16_t* t_rvq = t_rvq_flat + ts;
             const uint8_t* t_bi = has_tb ? (t_bias_flat + ts) : nullptr;
 
+            const bool single = (Lq <= TB_SINGLE);
+            const int32_t strip_rows = single ? Lq : TB_STRIP;
+            if (bt_strip.size() < (size_t)strip_rows * stride) bt_strip.resize((size_t)strip_rows * stride);
+
             float best = 0.0f; int32_t bi = 0, bj = 0;
-
-            for (int32_t i = 0; i < Lq; ++i) {
-                int cur = i & 7, im2 = (i - 2) & 7, im3 = (i - qs_step) & 7, im4 = (i - 4) & 7;
-                float* H_cur = H_ring.data() + cur * stride;
-                float* I_cur = I_ring.data() + cur * stride;
-                const float* H_m2 = H_ring.data() + im2 * stride;
-                const float* H_m3 = H_ring.data() + im3 * stride;
-                const float* H_m4 = H_ring.data() + im4 * stride;
-                const float* I_m3 = I_ring.data() + im3 * stride;
-                uint8_t* bt_row = bt.data() + (size_t)i * stride;
-
-                H_cur[0] = 0.0f; I_cur[0] = -1e9f; bt_row[0] = 0;
-                float E_prev = -1e9f;
-                float H_prev = 0.0f;
-
-                int aa = q_aa[i];
-                float al = q_al[i], qbi = q_bi[i];
-                const float* rr = (aa < 20) ? (rvq_cb_T + aa * 64) : nullptr;
-                const float* br = (aa < 20) ? (b62_T + aa * 20) : nullptr;
-                const int q3_i = (int)(q_3d[i] & 0x1F);
-                const float* mr = (al > 0.0f && q3_i < 20) ? (m3di + q3_i * 20) : nullptr;
-                const int8_t* pr = (al > 0.0f && q_3di_prof_flat != nullptr) ? (q_3di_prof_flat + (qs + i) * 20) : nullptr;
-                const bool has_m2 = (qs_step == 3 && i >= 2), has_m3 = (i >= qs_step), has_m4 = (qs_step == 3 && i >= 4);
-
-                if (aa < 20 && !(al > 0.0f)) {
-                    for (int32_t j = 1; j <= Lt; ++j) {
-                        int32_t jm1 = j - 1;
-                        int ta = t_aa[jm1];
-                        float s_ij;
-                        if (ta == 20) { s_ij = stop_pen; }
-                        else if (ta >= 20) { s_ij = -0.25f; }
-                        else {
-                            uint16_t rc = t_rvq[jm1];
-                            float rg = g_cpu_rvq_conf[(t_3d[jm1] >> 5) & 7];
-                            s_ij = br[ta] + rg * (rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
-                                 + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)]);
-                        }
-                        float prev_m = 0.0f; uint8_t m_src = 1;
-                        if (has_m3) { float v = H_m3[jm1]; if (v > prev_m) { prev_m = v; m_src = 1; } }
-                        if (has_m2) { float v = H_m2[jm1] - fs; if (v > prev_m) { prev_m = v; m_src = 2; } }
-                        if (has_m4) { float v = H_m4[jm1] - fs; if (v > prev_m) { prev_m = v; m_src = 3; } }
-                        float m_val = prev_m + s_ij;
-
-                        float eo = H_prev - go, ee = E_prev - ge;
-                        uint8_t e_ext_bit = (ee > eo) ? 0x08 : 0x00;
-                        float e_val = (ee > eo) ? ee : eo;
-                        E_prev = e_val;
-
-                        float i_val = -1e9f; uint8_t i_ext_bit = 0x00;
-                        if (has_m3) {
-                            float io = H_m3[j] - go, ie = I_m3[j] - ge;
-                            if (ie > io) { i_val = ie; i_ext_bit = 0x10; } else i_val = io;
-                        }
-                        I_cur[j] = i_val;
-
-                        float h_val = 0.0f; uint8_t code = 0;
-                        if (m_val > h_val) { h_val = m_val; code = m_src; }
-                        if (e_val > h_val) { h_val = e_val; code = 4; }
-                        if (i_val > h_val) { h_val = i_val; code = 5; }
-                        H_cur[j] = h_val; H_prev = h_val;
-                        bt_row[j] = code | e_ext_bit | i_ext_bit;
-                        if (h_val > best) { best = h_val; bi = i; bj = j; }
-                    }
-                } else {
-                    for (int32_t j = 1; j <= Lt; ++j) {
-                        int32_t jm1 = j - 1;
-                        float s_ij;
-                        int ta = t_aa[jm1];
-                        if (aa == 20 || ta == 20) s_ij = stop_pen;
-                        else if (aa >= 20 || ta >= 20) s_ij = -0.25f;
-                        else {
-                            uint16_t rc = t_rvq[jm1];
-                            uint8_t t3_raw = t_3d[jm1];
-                            float rg = g_cpu_rvq_conf[(t3_raw >> 5) & 7];
-                            float s_evo = br[ta] + rg * (rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
-                                        + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)]);
-                            int t3d = (int)(t3_raw & 0x1F);
-                            float al_eff = std::min(1.0f, al * TCONF_SQRT_LUT[(t3_raw >> 5) & 7]);
-                            float s3_v = (pr != nullptr) ? ((float)pr[t3d] * 0.0625f) : ((mr != nullptr && t3d < 20) ? mr[t3d] : 0.0f);
-                            float b_val = has_tb ? (0.5f * (qbi + (float)t_bi[jm1] * 0.02f)) : qbi;
-                            s_ij = (1.0f - al_eff) * s_evo + al_eff * (s3_v - b_val);
-                        }
-
-                        float prev_m = 0.0f; uint8_t m_src = 1;
-                        if (has_m3) { float v = H_m3[jm1]; if (v > prev_m) { prev_m = v; m_src = 1; } }
-                        if (has_m2) { float v = H_m2[jm1] - fs; if (v > prev_m) { prev_m = v; m_src = 2; } }
-                        if (has_m4) { float v = H_m4[jm1] - fs; if (v > prev_m) { prev_m = v; m_src = 3; } }
-                        float m_val = prev_m + s_ij;
-
-                        float eo = H_prev - go, ee = E_prev - ge;
-                        uint8_t e_ext_bit = (ee > eo) ? 0x08 : 0x00;
-                        float e_val = (ee > eo) ? ee : eo;
-                        E_prev = e_val;
-
-                        float i_val = -1e9f; uint8_t i_ext_bit = 0x00;
-                        if (has_m3) {
-                            float io = H_m3[j] - go, ie = I_m3[j] - ge;
-                            if (ie > io) { i_val = ie; i_ext_bit = 0x10; } else i_val = io;
-                        }
-                        I_cur[j] = i_val;
-
-                        float h_val = 0.0f; uint8_t code = 0;
-                        if (m_val > h_val) { h_val = m_val; code = m_src; }
-                        if (e_val > h_val) { h_val = e_val; code = 4; }
-                        if (i_val > h_val) { h_val = i_val; code = 5; }
-                        H_cur[j] = h_val; H_prev = h_val;
-                        bt_row[j] = code | e_ext_bit | i_ext_bit;
-                        if (h_val > best) { best = h_val; bi = i; bj = j; }
-                    }
-                }
+            if (single) {
+                _fsw3_tb_forward_range(
+                    0, Lq, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi, t_aa, t_3d, t_rvq, t_bi, has_tb,
+                    rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_3di_prof_flat,
+                    ring_state.data(), bt_strip.data(), 0, nullptr, &best, &bi, &bj
+                );
+            } else {
+                const size_t n_outer = (size_t)((Lq + TB_SUPER - 1) / TB_SUPER);
+                if (outer_ckpt.size() < n_outer * ring_floats) outer_ckpt.resize(n_outer * ring_floats);
+                _fsw3_tb_forward_range(
+                    0, Lq, Lt, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi, t_aa, t_3d, t_rvq, t_bi, has_tb,
+                    rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_3di_prof_flat,
+                    ring_state.data(), nullptr, TB_SUPER, outer_ckpt.data(), &best, &bi, &bj
+                );
             }
 
-            if (best <= 0.0f || bj == 0) continue;
+            if (best <= 0.0f || bj == 0) {
+                if ((outer_ckpt.capacity() + inner_ckpt.capacity()) > (4ULL << 20)) {
+                    std::vector<float>().swap(outer_ckpt);
+                    std::vector<float>().swap(inner_ckpt);
+                    std::vector<uint8_t>().swap(bt_strip);
+                }
+                continue;
+            }
+
+            int32_t loaded_super = single ? 0 : -1;
+            int32_t loaded_strip = single ? 0 : -1;
+            int32_t strip_i0 = 0;
+
             int32_t ci = bi, cj = bj, q_end = bi, t_end = bj - 1, q_start = bi, t_start = bj - 1;
             int32_t alen = 0, n_id = 0, n_mm = 0, n_go = 0, n_fs = 0, state = 0;
             while (ci >= 0 && cj >= 1) {
-                uint8_t packed = bt[(size_t)ci * stride + cj];
+                if (!single) {
+                    int32_t sup = ci / TB_SUPER;
+                    int32_t stp = (ci - sup * TB_SUPER) / TB_STRIP;
+                    if (sup != loaded_super) {
+                        int32_t sup_i0 = sup * TB_SUPER;
+                        int32_t sup_i1 = std::min(bi + 1, sup_i0 + TB_SUPER);
+                        size_t n_in = (size_t)((sup_i1 - sup_i0 + TB_STRIP - 1) / TB_STRIP);
+                        if (inner_ckpt.size() < n_in * ring_floats) inner_ckpt.resize(n_in * ring_floats);
+                        std::memcpy(ring_state.data(), outer_ckpt.data() + (size_t)sup * ring_floats, ring_floats * sizeof(float));
+                        _fsw3_tb_forward_range(
+                            sup_i0, sup_i1, cj, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi, t_aa, t_3d, t_rvq, t_bi, has_tb,
+                            rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_3di_prof_flat,
+                            ring_state.data(), nullptr, TB_STRIP, inner_ckpt.data(), nullptr, nullptr, nullptr
+                        );
+                        loaded_super = sup;
+                        loaded_strip = -1;
+                    }
+                    if (stp != loaded_strip) {
+                        strip_i0 = sup * TB_SUPER + stp * TB_STRIP;
+                        int32_t strip_i1 = std::min(bi + 1, strip_i0 + TB_STRIP);
+                        std::memcpy(ring_state.data(), inner_ckpt.data() + (size_t)stp * ring_floats, ring_floats * sizeof(float));
+                        _fsw3_tb_forward_range(
+                            strip_i0, strip_i1, cj, stride, qs_step, qs, q_aa, q_3d, q_al, q_bi, t_aa, t_3d, t_rvq, t_bi, has_tb,
+                            rvq_cb_T, b62_T, m3di, go, ge, fs, stop_pen, q_3di_prof_flat,
+                            ring_state.data(), bt_strip.data(), 0, nullptr, nullptr, nullptr, nullptr
+                        );
+                        loaded_strip = stp;
+                    }
+                }
+                uint8_t packed = bt_strip[(size_t)(ci - strip_i0) * stride + cj];
                 if (state == 0) {
                     uint8_t code = packed & 0x07;
                     if (code == 0) break;
@@ -1445,6 +1545,12 @@ void fsw3_v2_traceback_batch_cpp(
             }
             row[0] = q_start; row[1] = q_end; row[2] = t_start; row[3] = t_end;
             row[4] = alen; row[5] = n_id; row[6] = n_mm; row[7] = n_go; row[8] = n_fs;
+
+            if ((outer_ckpt.capacity() + inner_ckpt.capacity()) > (4ULL << 20)) {
+                std::vector<float>().swap(outer_ckpt);
+                std::vector<float>().swap(inner_ckpt);
+                std::vector<uint8_t>().swap(bt_strip);
+            }
         }
     });
 }

@@ -11,6 +11,12 @@ _I, _L, _D, _P = C.c_int32, C.c_int64, C.c_double, C.c_void_p
 _EXT = ".dylib" if sys.platform == "darwin" else ".so"
 try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
+    _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
+    if _abi_fn is None:
+        raise AttributeError("stale libparallax_arrays ABI < 2")
+    _abi_fn.restype = _I
+    if int(_abi_fn()) < 2:
+        raise AttributeError("stale libparallax_arrays ABI < 2")
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
         ("comp_bias_batch", [_L] + [_P] * 4 + [_L, _D, _I, _I, _P]),

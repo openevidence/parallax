@@ -34,6 +34,7 @@ from .dp import (
     fsw3_dual_score_batch_cpu, set_rvq_conf_lut, fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
 )
+from ._fold_manifold import build_blastp_subwindow_spans, harmonic_upper_bound, merge_corroborated_channel
 from .evalue import (
     edge_corrected_area, pair_edge_corrected_area,
     compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, set_mgf_rvq_conf_lut, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
@@ -47,7 +48,7 @@ from .engine import (
     ParallaxIndex, ParallaxModels, ParallaxBlock, index, search,
     iter_sequence_chunks as iter_sequence_chunks, _sequence_chunks, read_sequences, _open_text_out,
     parse_outfmt, format_hit_line, _block_fingerprint,
-    SPARSE_TOP_K, DENSE_TOP_K, MIN_UNGAPPED_SCORE, DEFAULT_CHUNK_NT,
+    SPARSE_TOP_K, MIN_UNGAPPED_SCORE, DEFAULT_CHUNK_NT,
 )
 
 
@@ -60,6 +61,7 @@ def _blastp_chunk_against_block(
     use_layer2_comp: bool, use_layer3_rev: bool,
     q_gpu: dict | None, use_gpu: bool, t_accum: dict,
     q_3di_prof: np.ndarray | None = None,
+    sub_info: dict | None = None,
 ) -> list[list[dict]]:
     Nq = len(q_names)
     per_q_hits: list[list[dict]] = [[] for _ in range(Nq)]
@@ -125,18 +127,49 @@ def _blastp_chunk_against_block(
     pair_q = win_q_idx[w_ids].astype(np.int32)
     pair_t = cand_t[valid_m].astype(np.int32)
 
+    _fm_raw = getattr(models, "fold_manifold", None)
+    fm = _fm_raw if (use_joint_channel and use_dense_prefilter and _fm_raw is not None and _fm_raw.supports_block(blk)) else None
     if use_dense_prefilter and use_joint_channel and q_pooled is not None and blk.n_targets > 0:
         wn = np.linalg.norm(q_pooled, axis=1)
         valid_f = wn > 1e-6
         if valid_f.any():
             vf = np.nonzero(valid_f)[0]
-            q_sub = q_pooled[vf] - blk.t_emb_mean[None, :]
-            q_sub /= np.maximum(1e-8, np.linalg.norm(q_sub, axis=1, keepdims=True))
-            top_idx = blk.dense_topk(q_sub, min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs // 2)), device=dev)
+            k_dense = min(blk.n_targets, max(SPARSE_TOP_K, min(256, max_target_seqs // 2)))
+            if fm is not None:
+                top_idx = fm.dense_topk_blastp(q_pooled[vf], blk, k_dense, device=dev)
+            else:
+                q_sub = q_pooled[vf] - blk.t_emb_mean[None, :]
+                q_sub /= np.maximum(1e-8, np.linalg.norm(q_sub, axis=1, keepdims=True))
+                top_idx = blk.dense_topk(q_sub, k_dense, device=dev)
             k_eff = top_idx.shape[1]
             if k_eff > 0:
-                pair_q = np.concatenate([pair_q, np.repeat(vf.astype(np.int32), k_eff)])
-                pair_t = np.concatenate([pair_t, top_idx.reshape(-1).astype(np.int32)])
+                d_q = np.repeat(vf.astype(np.int32), k_eff)
+                d_t = top_idx.reshape(-1).astype(np.int32)
+                ok_d = d_t >= 0
+                if np.any(ok_d):
+                    pair_q = np.concatenate([pair_q, d_q[ok_d]])
+                    pair_t = np.concatenate([pair_t, d_t[ok_d]])
+        # Sub-window dense retrieval for multi-domain queries (L_Q > 350 AA), strictly per-query invariant!
+        if fm is not None and sub_info is not None and len(sub_info.get("sub_pooled", ())) > 0:
+            sub_q_arr = sub_info["sub_q_idx"].astype(np.int32)
+            _, inv_q, sw_counts = np.unique(sub_q_arr, return_inverse=True, return_counts=True)
+            k_per_q = np.minimum(
+                blk.n_targets,
+                np.maximum(8, np.minimum(SPARSE_TOP_K, (2 * SPARSE_TOP_K) // np.maximum(1, sw_counts))),
+            )
+            k_per_sub = k_per_q[inv_q]
+            k_sw_max = int(k_per_sub.max()) if len(k_per_sub) else 0
+            if k_sw_max > 0:
+                sw_top = fm.dense_topk_blastp(sub_info["sub_pooled"], blk, k_sw_max, device=dev)
+                k_got = sw_top.shape[1]
+                if k_got > 0:
+                    col_idx = np.arange(k_got, dtype=np.int32)[None, :]
+                    keep_sw = (sw_top >= 0) & (col_idx < k_per_sub[:, None])
+                    if np.any(keep_sw):
+                        sw_q = np.broadcast_to(sub_q_arr[:, None], sw_top.shape)[keep_sw]
+                        sw_t = sw_top[keep_sw].astype(np.int32)
+                        pair_q = np.concatenate([pair_q, sw_q])
+                        pair_t = np.concatenate([pair_t, sw_t])
 
     if len(pair_q) > 0:
         ord_d = np.lexsort((pair_t, pair_q))
@@ -181,8 +214,12 @@ def _blastp_chunk_against_block(
     q_tau = compute_tau_batch_cpu(s_offsets, q_aa_flat, True)
     cal_e, cal_j = models.cal_evo_blastp, models.cal_joint_blastp
     w3_cur = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
-    m_eff_cur = float(getattr(models, "m_eff_blastp", 2.0)) if use_joint_channel else 1.0
-    bonf = max(1.0, min(2.0, m_eff_cur))
+    if fm is not None:
+        lam_c_p, K_c_p, bonf = fm.corrob_cal(True)
+    else:
+        lam_c_p, K_c_p = 0.0, 0.0
+        m_eff_cur = float(getattr(models, "m_eff_blastp", 2.0)) if use_joint_channel else 1.0
+        bonf = max(1.0, min(2.0, m_eff_cur))
     if k_cap > k_init and W > 0:
         sat_w = np.nonzero(cand_t[:, k_init - 1] >= 0)[0]
         if len(sat_w) > 0:
@@ -232,9 +269,27 @@ def _blastp_chunk_against_block(
     _LAM_E_UB = 2.41
     _LAM_J_UB = 1.00
     ev_nm_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (_LAM_E_UB * cal_e.lam0 * inv_sq_tau) * sc_evo)
+    b_fold = np.zeros(len(pair_q), dtype=np.float64)
+    p_areas_c = None
     if use_joint_channel:
         p_areas_j = compute_pair_areas_batch_numba(pair_q, pair_t, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True)
-        ev_nm_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (_LAM_J_UB * cal_j.lam0 * inv_sq_tau) * sc_jnt)
+        ev_nm_j_loc = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (_LAM_J_UB * cal_j.lam0 * inv_sq_tau) * sc_jnt)
+        if fm is not None:
+            p_areas_c = p_areas_j if abs(K_c_p - cal_j.K0) <= 1e-12 * max(1.0, abs(cal_j.K0)) else compute_pair_areas_batch_numba(pair_q, pair_t, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, K_c_p, cal_j.h_entropy, True)
+            x_nm_c = (_LAM_J_UB * lam_c_p * inv_sq_tau) * sc_jnt
+            ev_ceil = clamped_exp_evalue(bonf * K_c_p * p_areas_c, harmonic_upper_bound(x_nm_c, fm.b_max))
+            cand_b = np.nonzero(ev_ceil <= evalue)[0]
+            if len(cand_b) > 0:
+                w3_den = max(1e-6, float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX)))
+                q_fconf = np.array([float(np.mean(np.square(q_alpha_pref[s_offsets[qi_m]:s_offsets[qi_m+1]] / w3_den))) if s_offsets[qi_m+1] > s_offsets[qi_m] else 0.0 for qi_m in range(Nq)], dtype=np.float32)
+                b_fold[cand_b] = fm.compute_pair_b_nats_blastp(
+                    pair_q[cand_b], pair_t[cand_b], pair_len[cand_b], ha["t_offsets"], q_pooled, blk,
+                    q_fold_conf=q_fconf, c_cal=models.c_cal, sub_info=sub_info, device=dev,
+                )
+            ev_nm_c = clamped_exp_evalue(bonf * K_c_p * p_areas_c, harmonic_upper_bound(x_nm_c, b_fold))
+            ev_nm_j = np.minimum(ev_nm_j_loc, ev_nm_c)
+        else:
+            ev_nm_j = ev_nm_j_loc
         ev_nm = np.minimum(ev_nm_e, ev_nm_j)
     else:
         p_areas_j = p_areas_e
@@ -306,7 +361,13 @@ def _blastp_chunk_against_block(
                         q_3di_prof_flat=q_3di_prof, t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_cur,
                         target_budget_bytes=_stream.hardware_bytes(t_gpu),
                     )
-            ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64))
+            ev_l2_j_loc = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64))
+            if fm is not None and p_areas_c is not None:
+                x_l2_c = np.float64(lam_c_p) * s_inv * lam_3d_ratio.astype(np.float64) * sc_jnt[nom_idx].astype(np.float64)
+                ev_l2_c = clamped_exp_evalue(bonf * K_c_p * p_areas_c[nom_idx], harmonic_upper_bound(x_l2_c, b_fold[nom_idx]))
+                ev_l2_j = np.minimum(ev_l2_j_loc, ev_l2_c)
+            else:
+                ev_l2_j = ev_l2_j_loc
             l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
         else:
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
@@ -335,6 +396,12 @@ def _blastp_chunk_against_block(
         cal_j.lam0, cal_j.K0, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev,
         use_joint_channel, True, bonf,
     )
+    if use_joint_channel and fm is not None and p_areas_c is not None:
+        ev_arr, bits_arr, chj_arr = merge_corroborated_channel(
+            ev_arr, bits_arr, chj_arr, nom_idx, pair_len, ha["t_offsets"], pair_t,
+            sc_jnt, rev_jnt_s, tau_per_pair, lam_3d_ratio, b_fold[nom_idx], p_areas_c[nom_idx],
+            lam_c_p, K_c_p, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev, bonf, True, edge_corrected_area,
+        )
 
     pass_i = np.nonzero(ev_arr <= evalue)[0]
     if len(pass_i) == 0:
@@ -450,13 +517,30 @@ def blastp(
 
             te0 = time.perf_counter()
             want_pool = bool(use_dense_prefilter and use_joint_channel)
+            sub_spans_bp, n_sub_bp, sq_i, sq_0, sq_1 = build_blastp_subwindow_spans(q_aa_lens) if (want_pool and getattr(models, "fold_manifold", None) is not None) else (None, 0, None, None, None)
             if use_joint_channel:
-                s3_t1, _, cf_l, _, q_pooled, prof_l = models.runner.encode_aa_list(
-                    aa_list, need_pssm=False, need_pooled=want_pool, need_3di_prof=True, need_top2_conf=True,
+                s3_t1, _, cf_l, _, pool_ret, prof_l = models.runner.encode_aa_list(
+                    aa_list, need_pssm=False, need_pooled=want_pool, sub_spans=sub_spans_bp, n_sub_out=n_sub_bp, need_3di_prof=True, need_top2_conf=True,
                 )
             else:
-                s3_t1, _, cf_l, _, q_pooled = models.runner.encode_aa_list(aa_list, need_pssm=False, need_pooled=want_pool, need_top2_conf=False)
+                s3_t1, _, cf_l, _, pool_ret = models.runner.encode_aa_list(aa_list, need_pssm=False, need_pooled=want_pool, need_top2_conf=False)
                 prof_l = None
+            sub_info_bp = None
+            if isinstance(pool_ret, tuple):
+                q_pooled, sub_p_arr, _ = pool_ret
+                if n_sub_bp > 0 and sub_p_arr is not None and len(sub_p_arr) == n_sub_bp:
+                    sub_cf_arr = np.array([
+                        float(cf_l[int(sq_i[wi_s])][int(sq_0[wi_s]):int(sq_1[wi_s])].mean()) if int(sq_1[wi_s]) > int(sq_0[wi_s]) else 0.0
+                        for wi_s in range(n_sub_bp)
+                    ], dtype=np.float32)
+                    sub_info_bp = {
+                        "sub_pooled": sub_p_arr,
+                        "sub_q_idx": sq_i,
+                        "sub_lens": (sq_1 - sq_0).astype(np.int32),
+                        "sub_conf": sub_cf_arr,
+                    }
+            else:
+                q_pooled = pool_ret
             if own_model and exhausted:
                 models.runner = None
             s_offsets = np.zeros(Nq + 1, dtype=np.int64)
@@ -504,6 +588,7 @@ def blastp(
                     q_pooled, blk, idx, models, evalue, max_target_seqs,
                     use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev, q_gpu, use_gpu, t_accum,
                     q_3di_prof=q_3di_prof,
+                    sub_info=sub_info_bp,
                 )
                 for qi in range(Nq):
                     if bh[qi]:
@@ -650,7 +735,7 @@ def tblastn(
         per_q = _run_with_qidx(q_idx)
     else:
         with tempfile.TemporaryDirectory(prefix="parallax_tblastn_") as tmpd:
-            q_idx = index(query_protein_fasta, Path(tmpd) / "q_idx", models=models, quiet=True)
+            q_idx = index(query_protein_fasta, Path(tmpd) / "q_idx", models=models, quiet=True, emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None))
             per_q = _run_with_qidx(q_idx)
 
     out_lines: list[str] = []
@@ -733,7 +818,7 @@ def tblastx(
                 for fid, seq in s6f:
                     fw.write(f">{fid}\n{seq}\n")
             s_idx_dir = sdb_p if sdb_p is not None else (tmp / "s_idx")
-            s_idx = index(s_faa, s_idx_dir, models=models, quiet=True)
+            s_idx = index(s_faa, s_idx_dir, models=models, quiet=True, emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None))
             if sdb_p is not None and sdb_meta_p is not None:
                 meta_tmp = sdb_p / "tblastx_meta.json.tmp"
                 meta_tmp.write_text(json.dumps({

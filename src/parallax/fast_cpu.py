@@ -1091,6 +1091,7 @@ def fast_search(
     cal: dict | None = None,
     quiet: bool = False,
     _allow_multi_target_per_window: bool = False,
+    _exact_prefix: bool = False,
 ) -> dict:
     """Zero-torch, zero-neural-encoder sequence-only CPU search (`blastx` or `blastp`) with streaming chunks."""
     t0 = time.perf_counter()
@@ -1118,7 +1119,8 @@ def fast_search(
             if fout is not None:
                 for hs in per_q_hits:
                     for h in hs:
-                        fout.write(h[3]); n_rows += 1
+                        # tblastn/tblastx rescale and re-rank these rows, so hand them the unrounded E-value and bits.
+                        fout.write(f"{h[0]!r}\t{-h[1]!r}\t{h[3]}" if _exact_prefix else h[3]); n_rows += 1
     finally:
         if close and fout is not None:
             fout.close()
@@ -1229,6 +1231,7 @@ def fast_tblastn(
             outfmt="qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen frames",
             quiet=quiet,
             _allow_multi_target_per_window=True,
+            _exact_prefix=True,
         )
 
         # Rescale swapped-role blastx E-values by exact Bonferroni area ratio A_tn / A_bx (matching modes.py::tblastn)!
@@ -1240,7 +1243,7 @@ def fast_tblastn(
             if not ln.strip():
                 continue
             c = ln.split("\t")
-            s_id, q_id, pid, alen, mm, go, ss, se, qs, qe, ev_bx_s, bs_s, slen_nt_s, qlen_aa_s, fr = c
+            ev_bx_s, bs_x, s_id, q_id, pid, alen, mm, go, ss, se, qs, qe, _, bs_s, slen_nt_s, qlen_aa_s, fr = c
             q_aa = max(1.0, float(int(qlen_aa_s)))
             s_aa = max(1.0, float(int(slen_nt_s) // 3))
             a_bx = float(_pair_bonferroni_area_vec(np.array([s_aa]), np.array([q_aa]), float(q_tot_aa), n_q_prot, K0, h_ent, False)[0])
@@ -1255,7 +1258,7 @@ def fast_tblastn(
                 "evalue": f"{ev_tn:.2e}", "bitscore": bs_s,
                 "qlen": qlen_aa_s, "slen": slen_nt_s, "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": fr,
             }
-            by_q.setdefault(q_id, []).append((ev_tn, -float(bs_s), s_id, _format_hit_row(cols, rd)))
+            by_q.setdefault(q_id, []).append((ev_tn, -float(bs_x), s_id, _format_hit_row(cols, rd)))
 
         fout, close = _open_text_out(out_tsv)
         n_rows = 0
@@ -1331,13 +1334,14 @@ def fast_tblastx(
             max_target_seqs=max(int(max_target_seqs) * 6, 128),
             outfmt="qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen frames",
             quiet=quiet,
+            _exact_prefix=True,
         )
         best: dict[tuple[str, str], tuple[float, float, str]] = {}
         for ln in raw_tsv.read_text().splitlines():
             if not ln.strip():
                 continue
             c = ln.split("\t")
-            q_id, syn_id, pid, alen, mm, go, qs, qe, ss_aa_s, se_aa_s, ev_s, bs_s, qlen_s, _, qfr = c
+            ev_x, bs_x, q_id, syn_id, pid, alen, mm, go, qs, qe, ss_aa_s, se_aa_s, ev_s, bs_s, qlen_s, _, qfr = c
             meta = frame_meta.get(syn_id)
             if meta is None:
                 continue
@@ -1354,7 +1358,7 @@ def fast_tblastx(
                 sfr = f"-{f_i + 1}"
             qlen_i = int(qlen_s)
             qcov = 100.0 * (abs(int(qe) - int(qs)) + 1) / max(1, qlen_i)
-            ev = float(ev_s); bs = float(bs_s)
+            ev = float(ev_x); bs = float(bs_x)
             rd = {
                 "qseqid": q_id, "sseqid": orig_s, "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
                 "qstart": qs, "qend": qe, "sstart": sstart_nt, "send": send_nt,

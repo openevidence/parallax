@@ -1600,3 +1600,49 @@ def test_v0151_index_bytes_npy_alignment_binary_and_rollback(tmp_path, monkeypat
         assert False, "Expected OSError on truncated t_aa.npy write!"
     except OSError:
         pass
+
+
+def test_fast_translated_rescoring_uses_unrounded_evalues(tmp_path):
+    """tblastn/tblastx --fast must rescale, filter and rank on exact scores, not on the printed `.2e` / `.1f` text."""
+    from parallax import fast_cpu as fc
+
+    rng = np.random.default_rng(151)
+    alpha = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
+    codon = dict(zip(alpha, "GCT TGT GAT GAA TTT GGT CAT ATT AAA CTG ATG AAT CCT CAA CGT TCT ACT GTT TGG TAT".split()))
+    prot = rng.choice(alpha, size=120)
+    nt = "".join(codon[a] for a in prot)
+    subj = tmp_path / "s.fna"
+    with subj.open("w") as f:
+        for i in range(400):
+            hom = np.where(rng.random(120) < 0.55, rng.choice(alpha, size=120), prot)
+            tail = "".join(rng.choice(list("ACGT"), size=3 * int(rng.integers(0, 60))))
+            f.write(f">s{i:03d}\n{''.join(codon[a] for a in hom)}{tail}\n")
+
+    # tblastn: unrelated query proteins must not change one byte of p's rows, its cutoff set or its capped set.
+    alone = tmp_path / "alone.faa"; alone.write_text(f">p\n{''.join(prot)}\n")
+    mixed = tmp_path / "mixed.faa"
+    mixed.write_text(alone.read_text() + "".join(f">x{i}\n{''.join(rng.choice(alpha, size=110))}\n" for i in range(60)))
+
+    def p_rows(q, **kw):
+        out = tmp_path / "tn.tsv"
+        fc.fast_tblastn(q, subj, out, quiet=True, **kw)
+        return [ln for ln in out.read_text().splitlines() if ln.startswith("p\t")]
+
+    rows = p_rows(alone)
+    assert len(rows) > 300
+    assert p_rows(mixed) == rows
+    for cut in (rows[60], rows[180], rows[300]):
+        ev = float(cut.split("\t")[10])
+        assert p_rows(mixed, evalue=ev) == p_rows(alone, evalue=ev)
+    assert p_rows(mixed, max_target_seqs=100) == rows[:100]
+
+    # tblastx: subjects must rank like the blastx search over the same six-frame index.
+    q_nt = tmp_path / "q.fna"; q_nt.write_text(f">q\n{nt}\n")
+    db, tx, bx = tmp_path / "s6f.pxdb", tmp_path / "tx.tsv", tmp_path / "bx.tsv"
+    fc.fast_tblastx(q_nt, subj, tx, subject_db=db, quiet=True)
+    fc.fast_search(q_nt, db, bx, mode="blastx", max_target_seqs=3000, quiet=True)
+    frame_meta = json.loads((db / "tblastx_frame_meta.json").read_text())
+    want = list(dict.fromkeys(frame_meta[ln.split("\t")[1]][0] for ln in bx.read_text().splitlines()))
+    got = [ln.split("\t")[1] for ln in tx.read_text().splitlines()]
+    assert len(got) > 300
+    assert got == want

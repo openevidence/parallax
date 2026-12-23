@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.16.1] - 2026-12-23
+
+### Fixed
+- **macOS `arm64` Wheel Test Portability:** Updated `_hwm_mb()` in `tests/test_griewank_traceback_and_genespan.py` to fall back cleanly to `resource.getrusage(resource.RUSAGE_SELF).ru_maxrss` on macOS (`darwin`) where `/proc/self/status` does not exist, fixing `cibuildwheel` pytest on `macos-15 / arm64`. Zero algorithm, kernel, or output changes vs. v0.16.0.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added

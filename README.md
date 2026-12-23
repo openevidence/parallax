@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.16.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.16.0)
+[![Release](https://img.shields.io/badge/release-v0.16.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.16.1)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,11 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.16.0
+## What's New in v0.16.1 (macOS Wheel Packaging Fix over v0.16.0)
+
+- **macOS `arm64` Wheel Test Portability Fix:** Replaced Linux-only `/proc/self/status` peak-RSS reading in `test_e013_traceback_vmhwm_sublinear_regression` with a cross-platform Linux `/proc` + macOS `resource.getrusage(RUSAGE_SELF).ru_maxrss` helper so macOS `arm64` wheel builds pass every test cleanly. Zero library algorithm or output changes vs. v0.16.0 (100% SHA-256 bit-exact across all modes).
+
+### Highlights from v0.16.0
 
 - **Universal PQ-64 Fold-Manifold Whitening & 3-Channel Harmonic Corroboration:** Adds a zero-retraining Fisher-Rao midpoint whitener (`univ_pq_fr_v12.npz`) and a third corroborated E-value channel (`min(E_evo, E_J_local, E_J_corrob)`, Bonferroni M=3 in `libparallax_arrays` ABI v2) with zero `.pxdb` format changes. Remote superfamily AUC1 jumps to 0.5908 on CATH40 `blastp` (+3.95 pp), 0.5531 on CATH40 `blastx` (+3.39 pp), 0.3930 on 300 bp (+2.69 pp), and 0.6244 on SCOPe40 2.08 (+3.39 pp vs. v0.15.1 0.5905, +4.11 pp over Foldseek-ProstT5).
 - **Held-Out Fold & Viral-Fossil Gains With Tight Null Control:** Held-out Blind-1 jumps to 0.7172 (`blastp`, +2.68 pp) and 0.6655 (`blastx`, +1.23 pp); Dev EVE trims false positives from 5 to 4 (0.7018 to 0.5614 FP/Mb) at 74/75 recall (vs. 75/75), and Blind-2 EVE holds 21/25 recall (0.9115 AUPRC / 0.00 FP/Mb). Every null stays at or below v0.15.1 at E ≤ 0.1 (`RS_bp` 95, `RS_bx` 86, long queries ≥1,000 AA 39 vs. 42, tiny 100-target DB 50 vs. 76, 5,000q adversarial 25 vs. 38, all 10 standard nulls 0 at E ≤ 1e-5).
@@ -205,7 +209,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.16.0},
+  version = {0.16.1},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

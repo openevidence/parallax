@@ -372,9 +372,14 @@ def test_e013_traceback_vmhwm_sublinear_regression():
 import numpy as np
 from parallax import dp, tables
 def _hwm_mb():
-    for ln in open('/proc/self/status'):
-        if ln.startswith('VmHWM:'): return float(ln.split()[1]) / 1024.0
-    return 0.0
+    import os, resource, sys
+    if os.path.isfile('/proc/self/status'):
+        with open('/proc/self/status') as fh:
+            for ln in fh:
+                if ln.startswith('VmHWM:'):
+                    return float(ln.split()[1]) / 1024.0
+    ru = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return ru / (1024.0 * 1024.0) if sys.platform == 'darwin' else ru / 1024.0
 Lq, Lt = 22575, 7500
 q_aa = np.zeros(Lq, dtype=np.uint8); t_aa = np.zeros(Lt, dtype=np.uint8)
 q_3d = np.zeros(Lq, dtype=np.uint8); t_3d = np.zeros(Lt, dtype=np.uint8)

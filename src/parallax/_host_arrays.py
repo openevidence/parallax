@@ -13,14 +13,14 @@ try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
     _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
     if _abi_fn is None:
-        raise AttributeError("stale libparallax_arrays ABI < 2")
+        raise AttributeError("stale libparallax_arrays ABI < 3")
     _abi_fn.restype = _I
-    if int(_abi_fn()) < 2:
-        raise AttributeError("stale libparallax_arrays ABI < 2")
+    if int(_abi_fn()) < 3:
+        raise AttributeError("stale libparallax_arrays ABI < 3")
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
         ("comp_bias_batch", [_L] + [_P] * 4 + [_L, _D, _I, _I, _P]),
-        ("tau_batch", [_L] + [_P] * 5 + [_I, _D, _I, _P]),
+        ("tau_batch", [_L] + [_P] * 5 + [_I, _I, _P]),
         ("area_batch", [_L] + [_P] * 4 + [_D, _L, _D, _D, _I, _P]),
         ("survivors_v11", [_L] + [_P] * 14 + [_I, _I, _D, _D, _P, _P, _P]),
         ("set_rvq_conf_lut_cpp", [_P]),
@@ -111,7 +111,7 @@ def compute_tau_batch_cpu(o, a, is_protein=False):
     if lib is None or not array(a, "u1") or not offsets_ok(o, len(a)):
         return e.compute_tau_batch_cpu(o, a, is_protein)
     out = np.empty(len(o) - 1, "f4")
-    lib.tau_batch(len(out), ptr(o), ptr(a), 0, 0, 0, 1 if is_protein else 3, e._BG_COLLISION_PROB, 8, ptr(out))
+    lib.tau_batch(len(out), ptr(o), ptr(a), 0, 0, 0, 1 if is_protein else 3, e._AA_CARDINALITY, ptr(out))
     return out
 
 
@@ -126,7 +126,7 @@ def compute_tau_pairs_cpu(q, u, l, o, a, is_protein=False):
     ):
         return e.compute_tau_pairs_cpu(q, u, l, o, a, is_protein)
     out = np.empty(len(q), "f4")
-    lib.tau_batch(len(out), ptr(o), ptr(a), ptr(q), ptr(u), ptr(l), 1 if is_protein else 3, e._BG_COLLISION_PROB, 8, ptr(out))
+    lib.tau_batch(len(out), ptr(o), ptr(a), ptr(q), ptr(u), ptr(l), 1 if is_protein else 3, e._AA_CARDINALITY, ptr(out))
     return out
 
 
@@ -170,3 +170,127 @@ def score_survivors_batch_numba(nom, q, t_idx, w, o, fe, fj, re, rj, tau, y, y3,
     buf = (nom, t_idx, w, o, fe, fj, re, rj, tau, y, y3, ae, aj, cal)
     lib.survivors_v11(len(nom), *map(ptr, buf), int(joint), int(protein), m_eff, float(e._EXP_UNDERFLOW), *map(ptr, out))
     return out
+
+
+_TNAMES_BYTES_CACHE: list[tuple[list[str], bytes, np.ndarray]] = []
+
+
+def _encode_names_cached(nl: list[str], cache_it: bool = False) -> tuple[bytes, np.ndarray]:
+    if cache_it:
+        for obj, buf_c, off_c in _TNAMES_BYTES_CACHE:
+            if obj is nl and len(off_c) == len(nl) + 1:
+                return buf_c, off_c
+    enc = [s.encode("utf-8") for s in nl]
+    buf = b"".join(enc)
+    off = np.zeros(len(enc) + 1, dtype=np.int64)
+    if enc:
+        np.cumsum([len(s) for s in enc], out=off[1:])
+    if cache_it:
+        if len(_TNAMES_BYTES_CACHE) >= 8:
+            _TNAMES_BYTES_CACHE.pop(0)
+        _TNAMES_BYTES_CACHE.append((nl, buf, off))
+    return buf, off
+
+
+def write_blastp_def12_tsv_fast(
+    out_path: str, append_mode: bool,
+    q_idx: np.ndarray, b_idx: np.ndarray | None, t_idx: np.ndarray,
+    tb9: np.ndarray, ev_arr: np.ndarray, bits_arr: np.ndarray,
+    q_names: list[str], all_t_names: tuple[list[str], ...],
+) -> bool:
+    if lib is None or not hasattr(lib, "write_blastp_def12_tsv"):
+        return False
+    fn = lib.write_blastp_def12_tsv
+    if fn.argtypes is None:
+        fn.argtypes = [
+            C.c_char_p, C.c_int32, C.c_int64,
+            C.c_void_p, C.c_void_p, C.c_void_p,
+            C.c_void_p, C.c_void_p, C.c_void_p,
+            C.c_char_p, C.c_void_p,
+            C.c_char_p, C.c_void_p, C.c_void_p,
+        ]
+        fn.restype = C.c_int32
+    q_buf, q_off = _encode_names_cached(q_names, cache_it=False)
+    blk_base = np.zeros(len(all_t_names), dtype=np.int64)
+    if len(all_t_names) == 1:
+        t_buf, t_off = _encode_names_cached(all_t_names[0], cache_it=True)
+    else:
+        bufs = []; offs = []; cur_t = 0; cur_b = 0
+        for bi, nl in enumerate(all_t_names):
+            blk_base[bi] = cur_t
+            tb, to = _encode_names_cached(nl, cache_it=True)
+            bufs.append(tb)
+            offs.append(to[:-1] + cur_b)
+            cur_t += len(nl); cur_b += len(tb)
+        t_buf = b"".join(bufs)
+        t_off = np.concatenate(offs + [np.array([cur_b], dtype=np.int64)])
+    q_i = np.ascontiguousarray(q_idx, dtype=np.int32)
+    b_i = np.ascontiguousarray(b_idx, dtype=np.int32) if b_idx is not None else None
+    t_i = np.ascontiguousarray(t_idx, dtype=np.int32)
+    tb_c = np.ascontiguousarray(tb9, dtype=np.int32)
+    ev_c = np.ascontiguousarray(ev_arr, dtype=np.float64)
+    bs_c = np.ascontiguousarray(bits_arr, dtype=np.float64)
+    rc = int(fn(
+        out_path.encode("utf-8"), 1 if append_mode else 0, int(len(q_i)),
+        q_i.ctypes.data, b_i.ctypes.data if b_i is not None else 0, t_i.ctypes.data,
+        tb_c.ctypes.data, ev_c.ctypes.data, bs_c.ctypes.data,
+        q_buf, q_off.ctypes.data, t_buf, t_off.ctypes.data, blk_base.ctypes.data,
+    ))
+    return rc == 0
+
+
+def rank_hits_topk_fast(
+    pass_i: np.ndarray, nom_idx: np.ndarray, pair_q: np.ndarray, group_shift: int,
+    ev_arr: np.ndarray, bits_arr: np.ndarray, max_k: int,
+) -> np.ndarray | None:
+    if lib is None or not hasattr(lib, "rank_hits_topk_cpp") or len(pass_i) < 16384:
+        return None
+    fn = lib.rank_hits_topk_cpp
+    if fn.argtypes is None:
+        fn.argtypes = [
+            C.c_int64, C.c_int32, C.c_int32,
+            C.c_void_p, C.c_void_p, C.c_void_p, C.c_int32,
+            C.c_void_p, C.c_void_p, C.c_void_p,
+        ]
+        fn.restype = C.c_int64
+    pi_c = np.ascontiguousarray(pass_i, dtype=np.int64)
+    ni_c = np.ascontiguousarray(nom_idx, dtype=np.int64)
+    pq_c = np.ascontiguousarray(pair_q, dtype=np.int32)
+    ev_c = np.ascontiguousarray(ev_arr, dtype=np.float64)
+    bs_c = np.ascontiguousarray(bits_arr, dtype=np.float64)
+    n_groups = int(pq_c[ni_c[pi_c]].max() >> group_shift) + 1
+    out = np.empty(len(pi_c), dtype=np.int64)
+    n_out = int(fn(
+        int(len(pi_c)), n_groups, int(max_k),
+        pi_c.ctypes.data, ni_c.ctypes.data, pq_c.ctypes.data, int(group_shift),
+        ev_c.ctypes.data, bs_c.ctypes.data, out.ctypes.data,
+    ))
+    return out[:n_out]
+
+
+def fast_unique_int32_inverse(arr: np.ndarray, max_val_hint: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """O(P + V) sorted unique + int64 inverse for non-negative int32 arrays (100% identical to np.unique)."""
+    n = len(arr)
+    if n == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int64)
+    if lib is not None and hasattr(lib, "unique_int32_inverse_cpp") and n >= 32768:
+        a = np.ascontiguousarray(arr, dtype=np.int32)
+        if max_val_hint is None:
+            mn = int(a.min())
+            mx = int(a.max()) + 1
+        else:
+            mn = 0
+            mx = int(max_val_hint)
+            if mx <= 0 or int(a.min()) < 0 or int(a.max()) >= mx:
+                mn = -1
+        if mn >= 0 and mx <= 4_000_000:
+            fn = lib.unique_int32_inverse_cpp
+            if fn.argtypes is None:
+                fn.argtypes = [C.c_int64, C.c_int32, C.c_void_p, C.c_void_p, C.c_void_p]
+                fn.restype = C.c_int64
+            out_u = np.empty(min(n, mx), dtype=np.int32)
+            out_inv = np.empty(n, dtype=np.int64)
+            nu = int(fn(int(n), int(mx), a.ctypes.data, out_u.ctypes.data, out_inv.ctypes.data))
+            return out_u[:nu].copy(), out_inv
+    u, inv = np.unique(arr, return_inverse=True)
+    return u.astype(np.int32, copy=False), inv.astype(np.int64, copy=False)

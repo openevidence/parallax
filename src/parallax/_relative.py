@@ -233,6 +233,92 @@ class _Block(nn.Module):
         return x + up.wo(h.to(up.wo.weight.dtype))
 
 
+
+
+_TRITON_VARLEN_KERNEL = None
+_TRITON_IMPORT_TRIED = False
+
+
+def _get_triton_varlen_kernel():
+    global _TRITON_VARLEN_KERNEL, _TRITON_IMPORT_TRIED
+    if _TRITON_IMPORT_TRIED:
+        return _TRITON_VARLEN_KERNEL
+    _TRITON_IMPORT_TRIED = True
+    try:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _t5_varlen_flash_fwd(
+            QKV_ptr,
+            Bias1d_ptr,
+            CuSeq_ptr,
+            SeqLen_ptr,
+            Out_ptr,
+            stride_qkv_t,
+            stride_out_t,
+            stride_bias_h,
+            L_max,
+            N_HEADS: tl.constexpr,
+            D_KV: tl.constexpr,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+        ):
+            pid_m = tl.program_id(0)
+            pid_bh = tl.program_id(1)
+            b = pid_bh // N_HEADS
+            h = pid_bh % N_HEADS
+
+            seqlen = tl.load(SeqLen_ptr + b)
+            start_m = pid_m * BLOCK_M
+            if start_m >= seqlen:
+                return
+            bos = tl.load(CuSeq_ptr + b)
+
+            offs_m = start_m + tl.arange(0, BLOCK_M)
+            offs_d = tl.arange(0, D_KV)
+            mask_m = offs_m < seqlen
+
+            z_dim = N_HEADS * D_KV
+            q_ptrs = QKV_ptr + (bos + offs_m[:, None]) * stride_qkv_t + (h * D_KV + offs_d[None, :])
+            q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
+
+            m_i = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
+            l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+            acc = tl.zeros([BLOCK_M, D_KV], dtype=tl.float32)
+
+            bias_base = Bias1d_ptr + h * stride_bias_h
+            for start_n in range(0, seqlen, BLOCK_N):
+                offs_n = start_n + tl.arange(0, BLOCK_N)
+                mask_n = offs_n < seqlen
+                k_ptrs = QKV_ptr + (bos + offs_n[:, None]) * stride_qkv_t + (z_dim + h * D_KV + offs_d[None, :])
+                v_ptrs = QKV_ptr + (bos + offs_n[:, None]) * stride_qkv_t + (2 * z_dim + h * D_KV + offs_d[None, :])
+                k = tl.load(k_ptrs, mask=mask_n[:, None], other=0.0)
+                v = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
+
+                qk = tl.dot(q, tl.trans(k))
+                rel_idx = (offs_n[None, :] - offs_m[:, None]) + L_max
+                b_val = tl.load(bias_base + rel_idx, mask=(mask_m[:, None] & mask_n[None, :]), other=0.0)
+                qk = qk + b_val
+                qk = tl.where(mask_n[None, :], qk, -1.0e30)
+
+                m_ij = tl.maximum(m_i, tl.max(qk, 1))
+                p = tl.exp(qk - m_ij[:, None])
+                alpha = tl.exp(m_i - m_ij)
+                l_i = l_i * alpha + tl.sum(p, 1)
+                acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
+                m_i = m_ij
+
+            out = (acc / tl.maximum(l_i[:, None], 1.0e-20)).to(q.dtype)
+            out_ptrs = Out_ptr + (bos + offs_m[:, None]) * stride_out_t + (h * D_KV + offs_d[None, :])
+            tl.store(out_ptrs, out, mask=mask_m[:, None])
+
+        _TRITON_VARLEN_KERNEL = _t5_varlen_flash_fwd
+    except Exception:
+        _TRITON_VARLEN_KERNEL = None
+    return _TRITON_VARLEN_KERNEL
+
+
 class RelativeEncoder(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -264,18 +350,29 @@ class RelativeEncoder(nn.Module):
 
     def _bias(self, mask, dtype, where=None, all_real=None):
         c = self.config
-        ar = torch.arange(mask.shape[1], device=mask.device, dtype=torch.long)
-        rel = ar[None, :] - ar[:, None]
-        half = c.relative_attention_num_buckets // 2
-        sign_offset = (rel > 0).long() * half
-        dist = rel.abs()
-        exact = half // 2
-        far = exact + (
-            torch.log(dist.float() / exact)
-            / math.log(c.relative_attention_max_distance / exact)
-            * (half - exact)
-        ).long()
-        b = sign_offset + torch.where(dist < exact, dist, torch.minimum(far, torch.full_like(far, half - 1)))
+        L_seq = int(mask.shape[1])
+        b_cache = getattr(self, "_bucket_cache", None)
+        if b_cache is None:
+            b_cache = {}
+            self._bucket_cache = b_cache
+        ck = (L_seq, mask.device)
+        b = b_cache.get(ck)
+        if b is None:
+            ar = torch.arange(L_seq, device=mask.device, dtype=torch.long)
+            rel = ar[None, :] - ar[:, None]
+            half = c.relative_attention_num_buckets // 2
+            sign_offset = (rel > 0).long() * half
+            dist = rel.abs()
+            exact = half // 2
+            far = exact + (
+                torch.log(dist.float() / exact)
+                / math.log(c.relative_attention_max_distance / exact)
+                * (half - exact)
+            ).long()
+            b = sign_offset + torch.where(dist < exact, dist, torch.minimum(far, torch.full_like(far, half - 1)))
+            if len(b_cache) > 64:
+                b_cache.clear()
+            b_cache[ck] = b
         values = self.encoder.block[0].layer[0].SelfAttention.relative_attention_bias(b)
         bias = values.permute(2, 0, 1).unsqueeze(0)
         if where is None:
@@ -311,6 +408,226 @@ class RelativeEncoder(nn.Module):
             x = block(x, bias, scratch)
         return SimpleNamespace(last_hidden_state=self.encoder.final_layer_norm(x))
 
+    def prepare_turbo(self) -> bool:
+        """Prepare zero-dependency pure-BF16 fused-QKV + cuDNN SM90 SDPA + addmm epilogue runner (no Triton/Python.h needed!)."""
+        import os as _os
+        self._turbo_err = ""
+        if _os.environ.get("PARALLAX_DISABLE_VARLEN_TURBO", "").strip().lower() in ("1", "true", "yes"):
+            self._turbo_ready = False
+            self._turbo_padded_ready = False
+            self._turbo_err = "disabled_by_env"
+            return False
+        param = self.encoder.embed_tokens.weight
+        dev = param.device
+        if dev.type != "cuda" or param.dtype != torch.bfloat16:
+            self._turbo_ready = False
+            self._turbo_padded_ready = False
+            self._turbo_err = f"bad_dev_dtype={dev}/{param.dtype}"
+            return False
+
+        for blk in self.encoder.block:
+            att, ff = blk.layer
+            p, up = att.SelfAttention, ff.DenseReluDense
+            w_qkv = torch.cat([p.q.weight.data, p.k.weight.data, p.v.weight.data], dim=0)
+            blk._w_qkv_t = w_qkv.t().contiguous()
+            blk._w_o_t = p.o.weight.data.t()
+            blk._w_wi_t = up.wi.weight.data.t()
+            blk._w_wo_t = up.wo.weight.data.t()
+
+        # Multi-case deterministic battery using a local per-device torch.Generator
+        # (zero mutation of global or multi-GPU RNG state; tests varied lengths and padding ratios).
+        self._turbo_padded_ready = False
+        self._turbo_ready = False
+        _battery = ([17, 64, 113], [32, 32, 32], [12, 96, 192], [64, 256, 384])
+        c = self.config
+        vocab_hi = min(23, c.vocab_size)
+        try:
+            gen_p = torch.Generator(device=dev).manual_seed(2026)
+            ok_pad = True
+            min_pad_cos = 1.0
+            with torch.no_grad():
+                for ls in _battery:
+                    L_pad = max(ls); B = len(ls)
+                    ids_t = torch.zeros((B, L_pad), dtype=torch.long, device=dev)
+                    am_t = torch.zeros((B, L_pad), dtype=torch.long, device=dev)
+                    for bi, ln in enumerate(ls):
+                        ids_t[bi, :ln] = torch.randint(3, vocab_hi, (ln,), dtype=torch.long, device=dev, generator=gen_p)
+                        am_t[bi, :ln] = 1
+                    ref_h = self.forward(ids_t, am_t).last_hidden_state
+                    pad_h = self.forward_turbo_padded(ids_t, am_t).last_hidden_state
+                    for bi, ln in enumerate(ls):
+                        cos = F.cosine_similarity(ref_h[bi, :ln].float().reshape(1, -1), pad_h[bi, :ln].float().reshape(1, -1)).item()
+                        if cos < min_pad_cos: min_pad_cos = cos
+                        if cos < 0.9950:
+                            ok_pad = False; break
+                    if not ok_pad:
+                        break
+            self.release_turbo_scratch()
+            if ok_pad:
+                self._turbo_padded_ready = True
+            else:
+                self._turbo_err = f"low_padded_cos={min_pad_cos:.6f}"
+        except Exception as exc:
+            self._turbo_err = f"padded_exc={exc}"
+
+        kern = _get_triton_varlen_kernel()
+        if kern is not None and int(self.config.d_kv) in (16, 32, 64, 128):
+            try:
+                gen_v = torch.Generator(device=dev).manual_seed(2026)
+                ok_v = True
+                min_v_cos = 1.0
+                with torch.no_grad():
+                    for ls in _battery:
+                        L_pad = max(ls); B = len(ls)
+                        ids_pad = torch.zeros((B, L_pad), dtype=torch.long, device=dev)
+                        mask_pad = torch.zeros((B, L_pad), dtype=torch.long, device=dev)
+                        chunks = []; cu = [0]
+                        for bi, ln in enumerate(ls):
+                            seq_t = torch.randint(3, vocab_hi, (ln,), dtype=torch.long, device=dev, generator=gen_v)
+                            ids_pad[bi, :ln] = seq_t; mask_pad[bi, :ln] = 1; chunks.append(seq_t)
+                            if bi + 1 < B: cu.append(cu[-1] + ln)
+                        ref_h = self.forward(ids_pad, mask_pad).last_hidden_state
+                        pk_h = self.forward_packed(
+                            torch.cat(chunks, 0),
+                            torch.tensor(cu, dtype=torch.int32, device=dev),
+                            torch.tensor(ls, dtype=torch.int32, device=dev),
+                            L_pad,
+                        )
+                        off = 0
+                        for bi, ln in enumerate(ls):
+                            cos = F.cosine_similarity(ref_h[bi, :ln].float().reshape(1, -1), pk_h[off:off+ln].float().reshape(1, -1)).item()
+                            if cos < min_v_cos: min_v_cos = cos
+                            if cos < 0.9990:
+                                ok_v = False; break
+                            off += ln
+                        if not ok_v:
+                            break
+                self.release_turbo_scratch()
+                self._turbo_ready = ok_v
+                if not ok_v and not self._turbo_err:
+                    self._turbo_err = f"low_varlen_cos={min_v_cos:.6f}"
+            except Exception as exc:
+                self._turbo_ready = False
+                if not self._turbo_err:
+                    self._turbo_err = f"varlen_exc={exc}"
+        return bool(self._turbo_padded_ready or self._turbo_ready)
+
+    def release_turbo_scratch(self):
+        for attr in ("_pk_attn_buf", "_pk_big_buf"):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        self._pk_scratch_cap = 0
+
+    def forward_turbo_padded(self, input_ids: torch.Tensor, attention_mask: torch.Tensor):
+        """Zero-dependency pure-BF16 fused-QKV + cuDNN SM90 FlashAttention + fused addmm epilogue + shared scratch."""
+        if self.training:
+            raise RuntimeError("The inference-only T5 runner requires evaluation mode")
+        c = self.config
+        H = int(c.num_heads); D_KV = int(c.d_kv); Z = H * D_KV; D = int(c.d_model)
+        x = self.encoder.embed_tokens(input_ids).contiguous()
+        B, L, _ = x.shape
+        M = B * L
+        if M == 0:
+            return SimpleNamespace(last_hidden_state=x)
+        bias = self._bias(attention_mask, x.dtype)
+
+        big_cols = max(3 * Z, int(c.d_ff))
+        need_big = M * big_cols
+        big_buf = getattr(self, "_pk_big_buf", None)
+        if big_buf is None or big_buf.numel() < need_big or big_buf.device != x.device or big_buf.dtype != x.dtype:
+            self._pk_big_buf = torch.empty(need_big, dtype=x.dtype, device=x.device)
+        qkv = self._pk_big_buf[: M * 3 * Z].view(M, 3 * Z)
+        h_ff = self._pk_big_buf[: M * int(c.d_ff)].view(M, int(c.d_ff))
+        x_2d = x.view(M, D)
+
+        for blk in self.encoder.block:
+            att, ff = blk.layer
+            v = att.layer_norm(x).view(M, D)
+            torch.mm(v, blk._w_qkv_t, out=qkv)
+            qv = qkv.view(B, L, 3, H, D_KV)
+            h = F.scaled_dot_product_attention(
+                qv[:, :, 0].transpose(1, 2),
+                qv[:, :, 1].transpose(1, 2),
+                qv[:, :, 2].transpose(1, 2),
+                attn_mask=bias, dropout_p=0.0, scale=1.0, is_causal=False,
+            ).transpose(1, 2).contiguous().view(M, Z)
+            torch.addmm(x_2d, h, blk._w_o_t, out=x_2d)
+            v2 = ff.layer_norm(x).view(M, D)
+            torch.mm(v2, blk._w_wi_t, out=h_ff)
+            F.relu_(h_ff)
+            torch.addmm(x_2d, h_ff, blk._w_wo_t, out=x_2d)
+        return SimpleNamespace(last_hidden_state=self.encoder.final_layer_norm(x))
+
+    def _toeplitz_rel_bias_1d(self, max_len: int, device: torch.device) -> torch.Tensor:
+        cached = getattr(self, "_rel_bias_1d_cache", None)
+        if cached is not None and cached[0] >= max_len and cached[1] == device:
+            tbl, l_cached = cached[2], cached[0]
+            if l_cached == max_len:
+                return tbl
+            diff = l_cached - max_len
+            return tbl[:, diff : diff + 2 * max_len + 1].contiguous()
+        c = self.config
+        rel = torch.arange(-max_len, max_len + 1, device=device, dtype=torch.long)
+        half = c.relative_attention_num_buckets // 2
+        sign_offset = (rel > 0).long() * half
+        dist = rel.abs()
+        exact = half // 2
+        far = exact + (
+            torch.log(dist.clamp(min=1).float() / exact)
+            / math.log(c.relative_attention_max_distance / exact)
+            * (half - exact)
+        ).long()
+        b = sign_offset + torch.where(dist < exact, dist, torch.minimum(far, torch.full_like(far, half - 1)))
+        emb = self.encoder.block[0].layer[0].SelfAttention.relative_attention_bias(b)
+        tbl = emb.permute(1, 0).to(torch.float32).contiguous()
+        self._rel_bias_1d_cache = (max_len, device, tbl)
+        return tbl
+
+    def forward_packed(
+        self,
+        input_ids_packed: torch.Tensor,
+        cu_seqlens_i32: torch.Tensor,
+        seqlens_i32: torch.Tensor,
+        max_seqlen: int,
+    ) -> torch.Tensor:
+        if self.training:
+            raise RuntimeError("The inference-only T5 runner requires evaluation mode")
+        kern = _get_triton_varlen_kernel()
+        c = self.config
+        B = int(seqlens_i32.shape[0]); H = int(c.num_heads); D_KV = int(c.d_kv); Z = H * D_KV
+        x = self.encoder.embed_tokens(input_ids_packed)
+        N_tok = int(x.shape[0])
+        if N_tok == 0 or B == 0:
+            return x
+        bias_1d = self._toeplitz_rel_bias_1d(int(max_seqlen), x.device)
+        big_cols = max(3 * Z, int(c.d_ff))
+        need_big = N_tok * big_cols
+        attn_buf = getattr(self, "_pk_attn_buf", None)
+        if attn_buf is None or attn_buf.shape[0] < N_tok or attn_buf.shape[1] != Z or attn_buf.device != x.device or attn_buf.dtype != x.dtype:
+            self._pk_attn_buf = torch.empty((N_tok, Z), dtype=x.dtype, device=x.device)
+        big_buf = getattr(self, "_pk_big_buf", None)
+        if big_buf is None or big_buf.numel() < need_big or big_buf.device != x.device or big_buf.dtype != x.dtype:
+            self._pk_big_buf = torch.empty(need_big, dtype=x.dtype, device=x.device)
+        attn_out = self._pk_attn_buf[:N_tok]
+        qkv = self._pk_big_buf[: N_tok * 3 * Z].view(N_tok, 3 * Z)
+        h_ff = self._pk_big_buf[: N_tok * int(c.d_ff)].view(N_tok, int(c.d_ff))
+        blk_m = 64; blk_n = 64; n_warps = 8 if D_KV >= 128 else 4
+        grid = ((int(max_seqlen) + blk_m - 1) // blk_m, B * H)
+        for blk in self.encoder.block:
+            att, ff = blk.layer
+            v = att.layer_norm(x)
+            torch.mm(v, blk._w_qkv_t, out=qkv)
+            kern[grid](
+                qkv, bias_1d, cu_seqlens_i32, seqlens_i32, attn_out,
+                qkv.stride(0), attn_out.stride(0), bias_1d.stride(0), int(max_seqlen),
+                N_HEADS=H, D_KV=D_KV, BLOCK_M=blk_m, BLOCK_N=blk_n, num_warps=n_warps, num_stages=2,
+            )
+            torch.addmm(x, attn_out, blk._w_o_t, out=x)
+            v2 = ff.layer_norm(x)
+            torch.mm(v2, blk._w_wi_t, out=h_ff)
+            F.relu_(h_ff)
+            torch.addmm(x, h_ff, blk._w_wo_t, out=x)
+        return self.encoder.final_layer_norm(x)
 
 def _relative_cache_path(dev, n_buckets: int, max_dist: int, eps: float):
     import hashlib

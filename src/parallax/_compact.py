@@ -45,6 +45,12 @@ def _within(query, maximum):
 
 def rank_hits(survivors, passed, q, ev, bits, maximum, shift):
     """Preserve the reference stable sort on (E, -bits), including exact ties."""
+    if len(passed) == 0 or maximum <= 0:
+        return np.empty(0, dtype=np.int64)
+    from ._host_arrays import rank_hits_topk_fast
+    _fast_r = rank_hits_topk_fast(passed, survivors, q, int(shift), ev, bits, int(maximum))
+    if _fast_r is not None:
+        return _fast_r
     query = q[survivors[passed]] >> shift
     order = np.lexsort((-bits[passed], ev[passed], query))
     return passed[order[_within(query[order], maximum)]]

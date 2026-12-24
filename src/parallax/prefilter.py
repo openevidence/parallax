@@ -410,7 +410,7 @@ if _HAS_CUDA_CSR:
         _CUDA_LIB.parallax_cuda_prefilter_cache.restype = ctypes.c_int
 
 
-def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None) -> dict | None:
+def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None, ban_masks=None) -> dict | None:
     """Construct the exact transient CSR directly in device memory on the current stream."""
     import torch
     offsets = t_gpu["t_offsets"]
@@ -456,6 +456,13 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
             counts = launch(table)
             if max_df > 0:
                 counts.masked_fill_(counts > max_df, 0)
+            if ban_masks is not None and ban_masks[table] is not None:
+                bm_t = ban_masks[table]
+                if not isinstance(bm_t, torch.Tensor):
+                    bm_t = torch.from_numpy(bm_t).to(dev)
+                elif bm_t.device != dev:
+                    bm_t = bm_t.to(dev)
+                counts.masked_fill_(bm_t, 0)
             ind = torch.empty(nkeys[table] + 1, dtype=torch.int64, device=dev)
             ind[0] = 0
             torch.cumsum(counts, dim=0, dtype=torch.int64, out=ind[1:])
@@ -478,6 +485,7 @@ def build_block_seed_csr(
     t_offsets: np.ndarray, t_aa: np.ndarray, t_3di: np.ndarray,
     block_total_aa: int | None = None, stride: int = 1,
     seed_params: tuple[int, int, int, int, int] | None = None,
+    ban_masks=None,
 ) -> dict:
     """Build transient 6-table CSR seed index for a DB block in parallel C++ (~1.5 s for 207M AA) or Numba."""
     n_targets = len(t_offsets) - 1
@@ -519,6 +527,22 @@ def build_block_seed_csr(
                 to_c, ta_c, t3_c, m11_c, int(tbl_i), int(w_m11), int(n_m11_keys),
                 int(w_3di), int(n_3di_keys), int(stride), _M11_OFFS, _T3D_OFFS, int(max_df),
             )
+        if ban_masks is not None and ban_masks[tbl_i] is not None:
+            bm = ban_masks[tbl_i]
+            if isinstance(bm, np.ndarray) and bm.any():
+                lens = ind[1:] - ind[:-1]
+                drop_k = np.nonzero(bm & (lens > 0))[0]
+                if len(drop_k) > 0:
+                    keep_e = np.ones(len(pt), dtype=bool)
+                    for dk in drop_k:
+                        keep_e[int(ind[dk]) : int(ind[dk + 1])] = False
+                    lens = lens.copy()
+                    lens[drop_k] = 0
+                    ind = np.empty(n_keys + 1, dtype=np.int64)
+                    ind[0] = 0
+                    np.cumsum(lens, out=ind[1:])
+                    pt = np.ascontiguousarray(pt[keep_e], dtype=np.uint32)
+                    pp = np.ascontiguousarray(pp[keep_e], dtype=np.uint32)
         out[f"{nm}_ind"] = ind
         out[f"{nm}_t"] = pt
         out[f"{nm}_p"] = pp
@@ -573,13 +597,14 @@ def prefilter_unified_cuda(
     wo_t = torch.from_numpy(np.ascontiguousarray(win_q_off, dtype=np.int32)).to(dev, non_blocking=True)
     wl_t = torch.from_numpy(wl_np).to(dev, non_blocking=True)
 
-    # Keep per-window (s_b1 u64 + s_b2 u32) comfortably inside L2 cache (~1/6 of L2 size)
     free_b, _ = torch.cuda.mem_get_info(dev_idx)
     per_win_b = max(1, int(n_targets) * 12)
-    s_win_l2 = max(1, (l2_bytes // 6) // per_win_b)
+    # Fit s_b1+s_b2 inside 45% of GPU L2 cache (prevents L2 atomic thrashing at 558k-10M+ targets!)
+    s_win_l2 = max(1, int(l2_bytes * 0.45) // per_win_b)
     max_fin = 65536
     max_q_len = int(wl_np.max()) if W > 0 else 1
-    max_tpw = max(65536, max_q_len * 32)
+    # Size task buffer generously (max_q_len * 96) so multi-domain proteins never trigger full-batch rc<0 replay!
+    max_tpw = max(131072, max_q_len * 96)
     task_b_per_win = max_tpw * 16 + max_fin * 8 + 4 * 1024 * 1024
     s_win_mem = max(1, int((free_b // 4) // (per_win_b + task_b_per_win)))
     s_win = max(1, min(W, 64, s_win_l2, s_win_mem))
@@ -707,3 +732,41 @@ def prefilter_unified_fast(
         int(n_targets), int(top_k_out), int(max_df), float(min_u_score), bool(use_aa), bool(use_3di),
         int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride), _M11_OFFS, _T3D_OFFS,
     )
+
+
+def count_block_seed_df(
+    t_offsets: np.ndarray, t_aa: np.ndarray, t_3di: np.ndarray,
+    seed_params: tuple[int, int, int, int, int],
+    t_gpu: dict | None = None,
+) -> tuple[np.ndarray, ...]:
+    """Count exact per-key posting lengths across all 6 seed tables for a single block (for global max_df parity)."""
+    wm, nm, w3, n3, _ = seed_params
+    nkeys = (nm,) * 4 + (n3,) * 2
+    if t_gpu is not None and _HAS_CUDA_PREF:
+        import torch
+        offsets = t_gpu["t_offsets"]
+        n_targets = offsets.numel() - 1
+        n_aa = t_gpu["t_aa"].numel()
+        if n_targets >= 0 and n_aa < (1 << 31) and n_targets < (1 << 31):
+            dev = offsets.device
+            with torch.cuda.device(dev):
+                stream = torch.cuda.current_stream(dev).cuda_stream
+                aa2m11 = torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)
+                page_bits = min(31, (((1 << 32) - n_aa) // max(1, n_targets)).bit_length() - 1)
+                n_pages = n_targets + (n_aa >> page_bits)
+                pages = torch.empty((n_pages, 4), dtype=torch.int32, device=dev)
+                scratch = torch.empty(max(nkeys), dtype=torch.int32, device=dev)
+                out_c = []
+                for tbl in range(6):
+                    cur = scratch[:nkeys[tbl]].zero_()
+                    rc = _CUDA_LIB.parallax_cuda_build_seed_table_paged(
+                        n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                        aa2m11.data_ptr(), tbl, wm, nm, w3, n3, 1, cur.data_ptr(), 0, 0, pages.data_ptr(), page_bits, stream,
+                    )
+                    if rc:
+                        raise RuntimeError(f"CUDA count_block_seed_df failed with error {rc}")
+                    out_c.append(cur.cpu().numpy().astype(np.int64))
+                return tuple(out_c)
+    # CPU fallback using build_block_seed_csr with max_df=0 (no per-block drop!)
+    csr0 = build_block_seed_csr(t_offsets, t_aa, t_3di, seed_params=(wm, nm, w3, n3, 0))
+    return tuple((csr0[f"{nm_t}_ind"][1:] - csr0[f"{nm_t}_ind"][:-1]).astype(np.int64) for nm_t in ("m6", "m6s", "m6a", "m6b", "d5", "d5s"))

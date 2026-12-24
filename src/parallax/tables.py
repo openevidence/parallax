@@ -181,8 +181,19 @@ def dna_to_2strand_codons(dna_seq: str, genetic_code: int = 1):
     return _get_dna_2strand_nb()(arr, _BASE_MAP, _COMP_BASE, get_codon_table(genetic_code))
 
 
+_AA_ASCII_LUT = np.full(256, UNK_IDX, dtype=np.uint8)
+for _aa_ch, _aa_i in AA_TO_IDX.items():
+    _AA_ASCII_LUT[ord(_aa_ch)] = _aa_i
+    _AA_ASCII_LUT[ord(_aa_ch.lower())] = _aa_i
+_AA_ASCII_LUT[ord("*")] = STOP_IDX
+
+
 def protein_to_aa_idx(seq: str) -> np.ndarray:
     """Encode protein string to uint8 array (0..19 standard AA, 20 stop '*', 21 unknown)."""
+    if not seq:
+        return np.empty(0, dtype=np.uint8)
+    if seq.isascii():
+        return _AA_ASCII_LUT[np.frombuffer(seq.encode("ascii"), dtype=np.uint8)].copy()
     out = np.full(len(seq), UNK_IDX, dtype=np.uint8)
     for i, ch in enumerate(seq.upper()):
         if ch == "*":

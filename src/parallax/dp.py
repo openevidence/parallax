@@ -498,6 +498,9 @@ if _cand_cu is not None:
             ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         _CUDA_LIB.parallax_cuda_fsw3_dual.restype = ctypes.c_int
+        if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_transposed"):
+            _CUDA_LIB.parallax_cuda_fsw3_transposed.argtypes = _CUDA_LIB.parallax_cuda_fsw3_dual.argtypes + [ctypes.c_void_p]
+            _CUDA_LIB.parallax_cuda_fsw3_transposed.restype = ctypes.c_int
         if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
             _CUDA_LIB.parallax_cuda_fsw3_traceback.argtypes = [
                 ctypes.c_int32,
@@ -510,6 +513,10 @@ if _cand_cu is not None:
                 ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
             ]
             _CUDA_LIB.parallax_cuda_fsw3_traceback.restype = ctypes.c_int
+            if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_walk"):
+                _walk = _CUDA_LIB.parallax_cuda_fsw3_walk
+                _walk.argtypes = _CUDA_LIB.parallax_cuda_fsw3_traceback.argtypes + [ctypes.c_void_p]
+                _walk.restype = ctypes.c_int
             if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_intervals"):
                 _intervals = _CUDA_LIB.parallax_cuda_fsw3_traceback_intervals
                 _intervals.argtypes = _CUDA_LIB.parallax_cuda_fsw3_traceback.argtypes + [
@@ -775,21 +782,45 @@ def fsw3_dual_score_batch_cuda(
         Ps = len(idx_sub)
         if Ps == 0:
             continue
-        order = idx_sub[np.argsort(-cells[idx_sub], kind="mergesort")]
-        pq_s = torch.from_numpy(pq_np[order]).to(dev, non_blocking=True)
-        pt_s = torch.from_numpy(pt_np[order]).to(dev, non_blocking=True)
-        po_s = torch.from_numpy(po_np[order]).to(dev, non_blocking=True)
-        pl_s = torch.from_numpy(pl_np[order]).to(dev, non_blocking=True)
-        max_lq = max(16, int(pl_np[order].max()) + 4)
+        if Ps >= 65536:
+            idx_g = torch.from_numpy(idx_sub).to(dev, dtype=torch.int64, non_blocking=True)
+            ord_loc = torch.argsort(torch.from_numpy(cells[idx_sub]).to(dev, non_blocking=True), descending=True, stable=True)
+            ord_g = idx_g.index_select(0, ord_loc)
+            order = None
+            pq_s = torch.from_numpy(pq_np).to(dev, non_blocking=True).index_select(0, ord_g)
+            pt_s = torch.from_numpy(pt_np).to(dev, non_blocking=True).index_select(0, ord_g)
+            po_s = torch.from_numpy(po_np).to(dev, non_blocking=True).index_select(0, ord_g)
+            pl_s = torch.from_numpy(pl_np).to(dev, non_blocking=True).index_select(0, ord_g)
+            max_lq = max(16, int(pl_np[idx_sub].max()) + 4)
+        else:
+            ord_g = None
+            order = idx_sub[np.argsort(-cells[idx_sub], kind="mergesort")]
+            pq_s = torch.from_numpy(pq_np[order]).to(dev, non_blocking=True)
+            pt_s = torch.from_numpy(pt_np[order]).to(dev, non_blocking=True)
+            po_s = torch.from_numpy(po_np[order]).to(dev, non_blocking=True)
+            pl_s = torch.from_numpy(pl_np[order]).to(dev, non_blocking=True)
+            max_lq = max(16, int(pl_np[order].max()) + 4)
+        use_transpose = (not use_cta and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_transposed")
+                         and q_stride in (1, 3) and min(ge, g_ej, fs, f_sj) >= 0 and stop_pen <= 0 and qp_ptr % 4 == 0)
         if use_cta:
             n_blocks = min(sm_count * 2, Ps)
             bnd_buf = torch.empty((n_blocks, max_lq * 2, 2), dtype=torch.float32, device=dev)
         else:
             n_blocks = min(sm_count * 8, max(32, (Ps + 7) // 8))
+            if use_transpose:
+                # Only a wave that crosses a stripe needs persistent scratch.
+                # Each active worker owns one two-channel vector per target
+                # row for each live state. Limit the allocation to that of the
+                # original orientation; short inputs need no hand-off at all.
+                cross = (pl_np > 9 * 32) & ~cta_mask
+                need = (4 if q_stride != 1 else 1) * int(lt_np[cross].max(initial=1))
+                n_blocks = min(n_blocks, max(1, (max_lq * n_blocks) // need))
+                max_lq = need
             bnd_buf = torch.empty((n_blocks * 8, max_lq * 2, 2), dtype=torch.float32, device=dev)
         oe_g = torch.empty(Ps, dtype=torch.float32, device=dev)
         oj_g = torch.empty(Ps, dtype=torch.float32, device=dev) if compute_jnt else torch.empty(1, dtype=torch.float32, device=dev)
-        rc = _CUDA_LIB.parallax_cuda_fsw3_dual(
+        score = _CUDA_LIB.parallax_cuda_fsw3_transposed if use_transpose else _CUDA_LIB.parallax_cuda_fsw3_dual
+        rc = score(
             int(Ps), pq_s.data_ptr(), pt_s.data_ptr(), po_s.data_ptr(), pl_s.data_ptr(),
             q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
             q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
@@ -800,13 +831,24 @@ def fsw3_dual_score_batch_cuda(
             g_oj, g_ej, f_sj,
             1 if reverse_target else 0, 1 if compute_jnt else 0, int(q_stride),
             qp_ptr, oe_g.data_ptr(), oj_g.data_ptr(),
+            *((torch.cuda.current_stream(dev).cuda_stream,) if use_transpose else ()),
         )
         if rc != 0:
             raise RuntimeError(f"CUDA fsw3_dual kernel launch failed with error {rc}")
-        torch.cuda.synchronize(dev)
-        out_e[order] = oe_g.cpu().numpy()
-        if compute_jnt:
-            out_j[order] = oj_g.cpu().numpy()
+        if ord_g is not None and Ps == P:
+            oe_uns = torch.empty(P, dtype=torch.float32, device=dev)
+            oe_uns.scatter_(0, ord_g, oe_g)
+            out_e = oe_uns.cpu().numpy()
+            if compute_jnt:
+                oj_uns = torch.empty(P, dtype=torch.float32, device=dev)
+                oj_uns.scatter_(0, ord_g, oj_g)
+                out_j = oj_uns.cpu().numpy()
+        else:
+            if order is None:
+                order = ord_g.cpu().numpy()
+            out_e[order] = oe_g.cpu().numpy()
+            if compute_jnt:
+                out_j[order] = oj_g.cpu().numpy()
 
     if cpu_arrays is not None:
         sat = np.nonzero(~np.isfinite(out_e) | ~np.isfinite(out_j))[0]
@@ -927,23 +969,43 @@ def fsw3_traceback_batch_cuda(
     if not (go >= ge):
         raise ValueError(f"CUDA affine gap scan requires go >= ge (got ({go},{ge}))")
     cta_mask = lt_np > 4096
-    for use_cta in (False, True):
-        idx_sub = np.nonzero(cta_mask)[0] if use_cta else np.nonzero(~cta_mask)[0]
+    walk = getattr(_CUDA_LIB, "parallax_cuda_fsw3_walk", None)
+    # A unit-step local path fits the two-word summary if both spans are at
+    # most 4096. Other lengths and translated inputs retain the same tiled
+    # pointer walk. Both walk the exact tie-broken path, not a score proxy.
+    eligible = (walk is not None and q_stride == 1 and ge >= 0 and stop_pen <= 0 and qp_ptr % 4 == 0)
+    compact = (pl_np <= 4096) & ~cta_mask if eligible else np.zeros(P, dtype=bool)
+    for use_walk, use_cta, subset in ((True, False, compact), (False, False, ~compact & ~cta_mask), (False, True, cta_mask)):
+        idx_sub = np.flatnonzero(subset)
         Ps = len(idx_sub)
         if Ps == 0:
             continue
-        order = idx_sub[np.argsort(-cells[idx_sub], kind="mergesort")]
+        order = idx_sub[torch.argsort(torch.from_numpy(cells[idx_sub]).to(dev), descending=True, stable=True).cpu().numpy()] if Ps >= 65536 else idx_sub[np.argsort(-cells[idx_sub], kind="mergesort")]
         max_lq = max(16, int(pl_np[order].max()) + 4)
         max_lt = max(1, int(lt_np[order].max()))
 
-        if use_cta:
+        if use_walk:
+            max_lq = max_lt
+            s_chk_strips = max_ckpts = 0
+            # Two 12-byte path records per target coordinate in each warp.
+            work_bytes = 24 * max_lt
+            n_blocks = max(1, min(sm_count * 4, budget_b // (8 * work_bytes), (Ps + 7) // 8))
+        elif use_cta:
             s_chk_strips = 32
             max_ckpts = max(1, (max_lt - 1) // 1024)
             per_blk_b = max_lq * (max_ckpts * 8 + 1024)
             n_blocks = max(1, min(sm_count * 2, Ps, budget_b // max(1, per_blk_b)))
         else:
-            # Memory-optimal O(sqrt(Lt)) Griewank checkpoint stride (single pass when max_lt <= s_chk)
+            # Memory-optimal O(sqrt(Lt)) Griewank checkpoint stride; widen to single-pass (up to 32 strips = 1024 AA)
+            # when ample VRAM is free so 95%+ of Swiss-Prot targets avoid a 2nd recompute pass (100% bit-exact!).
             s_chk_strips = max(8, int(math.ceil(math.sqrt(max_lt * 8.0) / 32.0)))
+            s_one = min(32, max(s_chk_strips, (min(max_lt, 1024) + 31) // 32))
+            if s_one > s_chk_strips:
+                _s_chk_try = s_one * 32
+                _mc_try = max(1, (max_lt - 1) // _s_chk_try)
+                _pw_try = max_lq * (8 + _mc_try * 8 + _s_chk_try)
+                if budget_b // max(1, _pw_try * 8) >= sm_count * 4:
+                    s_chk_strips = s_one
             s_chk = s_chk_strips * 32
             max_ckpts = max(1, (max_lt - 1) // s_chk)
             per_warp_b = max_lq * (8 + max_ckpts * 8 + s_chk)
@@ -952,8 +1014,25 @@ def fsw3_traceback_batch_cuda(
 
         workers = n_blocks if use_cta else n_blocks * 8
         intervals = getattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback_intervals", None)
-        if intervals is not None:
-            order, starts = _trace_plan(order, pl_np, lt_np, workers, use_cta, s_chk_strips, 1 if q_stride == 1 else 3)
+        if use_walk:
+            scratch = torch.empty(workers * work_bytes, dtype=torch.uint8, device=dev)
+            offsets = None
+            buffers = (scratch.data_ptr(), 0, 0)
+            extra = (torch.cuda.current_stream(dev).cuda_stream,)
+            launch_trace = walk
+        elif intervals is not None:
+            # With per-pair interval scratch, widen to single-pass (up to 24 strips = 768 AA) whenever actual scratch fits budget_b!
+            if (not use_cta) and s_chk_strips < 24 and max_lt > s_chk_strips * 32:
+                s_try = min(24, max(s_chk_strips, (min(max_lt, 768) + 31) // 32))
+                ord_try, st_try = _trace_plan(order, pl_np, lt_np, workers, False, s_try, 1 if q_stride == 1 else 3)
+                if int(st_try[-1]) <= budget_b:
+                    s_chk_strips = s_try
+                    max_ckpts = max(1, (max_lt - 1) // (s_chk_strips * 32))
+                    order, starts = ord_try, st_try
+                else:
+                    order, starts = _trace_plan(order, pl_np, lt_np, workers, False, s_chk_strips, 1 if q_stride == 1 else 3)
+            else:
+                order, starts = _trace_plan(order, pl_np, lt_np, workers, use_cta, s_chk_strips, 1 if q_stride == 1 else 3)
             scratch = torch.empty(int(starts[-1]), dtype=torch.uint8, device=dev)
             offsets = torch.from_numpy(starts).to(dev, non_blocking=True)
             buffers = (0, 0, 0)
@@ -967,11 +1046,18 @@ def fsw3_traceback_batch_cuda(
             buffers = (bnd_buf.data_ptr(), ckpt_buf.data_ptr(), bt_buf.data_ptr())
             extra = ()
             launch_trace = _CUDA_LIB.parallax_cuda_fsw3_traceback
-        s_pq = pq_np[order]; s_pt = pt_np[order]; s_po = po_np[order]; s_pl = pl_np[order]
-        pq_g = torch.from_numpy(s_pq).to(dev, non_blocking=True)
-        pt_g = torch.from_numpy(s_pt).to(dev, non_blocking=True)
-        po_g = torch.from_numpy(s_po).to(dev, non_blocking=True)
-        pl_g = torch.from_numpy(s_pl).to(dev, non_blocking=True)
+        if Ps >= 65536:
+            ord_g = torch.from_numpy(order).to(dev, dtype=torch.int64, non_blocking=True)
+            pq_g = torch.from_numpy(pq_np).to(dev, non_blocking=True).index_select(0, ord_g)
+            pt_g = torch.from_numpy(pt_np).to(dev, non_blocking=True).index_select(0, ord_g)
+            po_g = torch.from_numpy(po_np).to(dev, non_blocking=True).index_select(0, ord_g)
+            pl_g = torch.from_numpy(pl_np).to(dev, non_blocking=True).index_select(0, ord_g)
+        else:
+            ord_g = None
+            pq_g = torch.from_numpy(pq_np[order]).to(dev, non_blocking=True)
+            pt_g = torch.from_numpy(pt_np[order]).to(dev, non_blocking=True)
+            po_g = torch.from_numpy(po_np[order]).to(dev, non_blocking=True)
+            pl_g = torch.from_numpy(pl_np[order]).to(dev, non_blocking=True)
         out_g = torch.empty((Ps, 9), dtype=torch.int32, device=dev)
         rc = launch_trace(
             int(Ps), pq_g.data_ptr(), pt_g.data_ptr(), po_g.data_ptr(), pl_g.data_ptr(),
@@ -987,13 +1073,24 @@ def fsw3_traceback_batch_cuda(
         )
         if rc != 0:
             raise RuntimeError(f"CUDA traceback kernel launch failed with error {rc}")
-        torch.cuda.synchronize(dev)
-        host = out_g.cpu().numpy()
-        if intervals is not None:
-            del scratch, offsets
-            if (host[:, 4] < 0).any():
-                raise RuntimeError("CUDA traceback scratch size mismatch")
+        if ord_g is not None and Ps == P:
+            if use_walk or intervals is not None:
+                if bool((out_g[:, 4] < 0).any().item()):
+                    del scratch, offsets
+                    raise RuntimeError("CUDA traceback scratch size mismatch")
+                del scratch, offsets
+            else:
+                del bnd_buf, ckpt_buf, bt_buf
+            out_uns = torch.empty((P, 9), dtype=torch.int32, device=dev)
+            out_uns.scatter_(0, ord_g.unsqueeze(1).expand(-1, 9), out_g)
+            out_tb = out_uns.cpu().numpy()
         else:
-            del bnd_buf, ckpt_buf, bt_buf
-        out_tb[order] = host
+            host = out_g.cpu().numpy()
+            if use_walk or intervals is not None:
+                del scratch, offsets
+                if (host[:, 4] < 0).any():
+                    raise RuntimeError("CUDA traceback scratch size mismatch")
+            else:
+                del bnd_buf, ckpt_buf, bt_buf
+            out_tb[order] = host
     return out_tb

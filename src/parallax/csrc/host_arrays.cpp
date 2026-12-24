@@ -1,3 +1,8 @@
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include <cstring>
+#include <cstdio>
 // Precompiled exact mirrors of host array & Layer-2 MGF kernels (-fno-fast-math -ffp-contract=off).
 #include <algorithm>
 #include <cmath>
@@ -12,7 +17,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 2; }
+extern "C" i32 parallax_arrays_abi_version() { return 3; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -74,55 +79,213 @@ extern "C" void comp_bias_batch(i64 n, const i64* offsets, const u8* aa, const u
     else comp_bias<false>(n, offsets, aa, states, mat, half, scale, step, result);
 }
 
-static inline double tau_aa_fn(const u8* aa, i64 length, int step, double p0, int max_lag) {
+static inline void fft_radix2_inplace_cpp(double* re, double* im, i64 n, bool invert) {
+    i64 j = 0;
+    for (i64 i = 1; i < n; ++i) {
+        i64 bit = n >> 1;
+        while (j & bit) {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    const double pi_c = 3.141592653589793238462643383279502884;
+    const double sign = invert ? 1.0 : -1.0;
+    for (i64 len = 2; len <= n; len <<= 1) {
+        const i64 half = len >> 1;
+        const double ang = sign * (2.0 * pi_c / double(len));
+        const double wlen_r = std::cos(ang);
+        const double wlen_i = std::sin(ang);
+        for (i64 i = 0; i < n; i += len) {
+            double wr = 1.0, wi = 0.0;
+            for (i64 k = 0; k < half; ++k) {
+                const i64 u_idx = i + k, v_idx = u_idx + half;
+                const double ur = re[u_idx], ui = im[u_idx];
+                const double vr = re[v_idx] * wr - im[v_idx] * wi;
+                const double vi = re[v_idx] * wi + im[v_idx] * wr;
+                re[u_idx] = ur + vr; im[u_idx] = ui + vi;
+                re[v_idx] = ur - vr; im[v_idx] = ui - vi;
+                const double nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+        }
+    }
+    if (invert) {
+        const double inv_n = 1.0 / double(n);
+        for (i64 i = 0; i < n; ++i) {
+            re[i] *= inv_n;
+            im[i] *= inv_n;
+        }
+    }
+}
+
+static inline double tau_aa_fn(const u8* aa, i64 length, int step, int n_alpha) {
     if (length < (step == 1 ? 4 : 9)) return 1.0;
-    const double inv = 1.0 / (1.0 - p0);
+    const double f_alpha = double(n_alpha > 1 ? n_alpha : 20);
+    const double p_u = 1.0 / f_alpha;
     double top = 1.0;
     for (int ph = 0; ph < step; ++ph) {
-        const i64 n = (length - ph + step - 1) / step;
-        if (n < 4) continue;
-        double counts[20] = {};
-        double nvalid = 0.0;
-        for (i64 i = 0; i < n; ++i) {
-            const int a = aa[ph + i * step];
-            if (a < 20) { counts[a] += 1.0; nvalid += 1.0; }
-        }
-        if (nvalid < 4.0) continue;
-        double H = 0.0, a_sum = 0.0;
-        for (int j = 0; j < 20; ++j) {
-            const double p = (counts[j] + 0.5) / (nvalid + 10.0);
-            H -= p * std::log(p);
-        }
-        for (i64 lag = 1; lag <= min(i64(max_lag), n / 2); ++lag) {
-            const double w = 1.0 - double(lag) / double(max_lag + 1);
-            i64 pairs = 0, matches = 0;
-            for (i64 i = 0; i < n - lag; ++i) {
-                const u8 a = aa[ph + i * step], b = aa[ph + (i + lag) * step];
-                if (a < 20 && b < 20) { ++pairs; matches += (a == b); }
-            }
-            if (pairs >= 2) {
-                const double p = double(pairs);
-                const double d = (double(matches) + 2.0 * p0) / (p + 2.0) - p0;
-                const double f = p / (p + 2.0);
-                const double v = (f * f) * p0 * (1.0 - p0) / p;
-                a_sum += w * ((d > 0.0 ? d * d : 0.0) - 0.5 * v);
+        const i64 n_tot = (step > 1) ? ((length - ph + step - 1) / step) : length;
+        if (n_tot < 4) continue;
+        double cnt[20] = {};
+        double n = 0.0;
+        for (i64 i = 0; i < n_tot; ++i) {
+            const u8 a = aa[ph + i * step];
+            if (a < 20) {
+                cnt[a] += 1.0;
+                n += 1.0;
             }
         }
-        const double excess = max(0.0, (2.05 - H) * 2.5);
-        const double rep = max(0.0, a_sum) * 14.0 * (inv * inv);
-        top = max(top, 1.0 + excess + rep);
+        if (n < 4.0) continue;
+
+        double pi_hat[20];
+        double s2_num = 0.0, sum_pi2 = 0.0, sum_pi3 = 0.0;
+        for (int a = 0; a < 20; ++a) {
+            const double ca = cnt[a];
+            s2_num += ca * (ca - 1.0);
+            const double pa = ca / n;
+            pi_hat[a] = pa;
+            const double pa2 = pa * pa;
+            sum_pi2 += pa2;
+            sum_pi3 += pa2 * pa;
+        }
+        const double s2_hat = s2_num / (n * (n - 1.0));
+        const double delta_c = (s2_hat > p_u) ? (s2_hat - p_u) : 0.0;
+        const double one_m_s2 = (s2_hat < 1.0) ? (1.0 - s2_hat) : 0.0;
+        const double var_c = (2.0 * p_u * (1.0 - p_u)) / (n * (n - 1.0)) + (4.0 * delta_c * one_m_s2) / n;
+        const double dc2 = delta_c * delta_c;
+        const double w_c = dc2 / (dc2 + var_c + 1e-30);
+        const double norm_dc = delta_c / (1.0 - p_u);
+        const double tau_comp = 1.0 + (f_alpha - 1.0) * w_c * (norm_dc * norm_dc);
+
+        const double s0 = 1.0 - sum_pi2;
+        if (s0 <= 1e-9) {
+            top = max(top, tau_comp);
+            continue;
+        }
+        const double gamma0 = n * s0;
+        double v_pair = sum_pi2 - 2.0 * sum_pi3 + sum_pi2 * sum_pi2;
+        if (v_pair < 1e-12) v_pair = 1e-12;
+
+        std::vector<double> C((size_t)n_tot, 0.0);
+        std::vector<double> P((size_t)n_tot, 0.0);
+        C[0] = gamma0;
+        P[0] = n;
+
+        if (n_tot <= 256) {
+            for (i64 k = 1; k < n_tot; ++k) {
+                double pairs = 0.0, ip_sum = 0.0;
+                for (i64 i = 0; i < n_tot - k; ++i) {
+                    const u8 a1 = aa[ph + i * step], a2 = aa[ph + (i + k) * step];
+                    if (a1 < 20 && a2 < 20) {
+                        pairs += 1.0;
+                        ip_sum += ((a1 == a2) ? 1.0 : 0.0) - pi_hat[a1] - pi_hat[a2] + sum_pi2;
+                    }
+                }
+                C[(size_t)k] = ip_sum;
+                P[(size_t)k] = pairs;
+            }
+        } else {
+            i64 n_fft = 1;
+            while (n_fft < 2 * n_tot) n_fft <<= 1;
+            std::vector<double> acc_re((size_t)n_fft, 0.0), acc_im((size_t)n_fft, 0.0);
+            std::vector<double> buf_re((size_t)n_fft, 0.0), buf_im((size_t)n_fft, 0.0);
+            for (int c = 0; c < 10; ++c) {
+                const int a_ev = 2 * c, a_od = 2 * c + 1;
+                const double p_ev = pi_hat[a_ev], p_od = pi_hat[a_od];
+                for (i64 i = 0; i < n_tot; ++i) {
+                    const u8 u = aa[ph + i * step];
+                    if (u < 20) {
+                        buf_re[(size_t)i] = ((u == a_ev) ? 1.0 : 0.0) - p_ev;
+                        buf_im[(size_t)i] = ((u == a_od) ? 1.0 : 0.0) - p_od;
+                    } else {
+                        buf_re[(size_t)i] = 0.0;
+                        buf_im[(size_t)i] = 0.0;
+                    }
+                }
+                std::fill(buf_re.begin() + n_tot, buf_re.end(), 0.0);
+                std::fill(buf_im.begin() + n_tot, buf_im.end(), 0.0);
+                fft_radix2_inplace_cpp(buf_re.data(), buf_im.data(), n_fft, false);
+                for (i64 f = 0; f < n_fft; ++f) {
+                    acc_re[(size_t)f] += buf_re[(size_t)f] * buf_re[(size_t)f] + buf_im[(size_t)f] * buf_im[(size_t)f];
+                }
+            }
+            fft_radix2_inplace_cpp(acc_re.data(), acc_im.data(), n_fft, true);
+            for (i64 k = 1; k < n_tot; ++k) C[(size_t)k] = acc_re[(size_t)k];
+
+            for (i64 i = 0; i < n_tot; ++i) {
+                buf_re[(size_t)i] = (aa[ph + i * step] < 20) ? 1.0 : 0.0;
+                buf_im[(size_t)i] = 0.0;
+            }
+            std::fill(buf_re.begin() + n_tot, buf_re.end(), 0.0);
+            std::fill(buf_im.begin() + n_tot, buf_im.end(), 0.0);
+            fft_radix2_inplace_cpp(buf_re.data(), buf_im.data(), n_fft, false);
+            for (i64 f = 0; f < n_fft; ++f) {
+                buf_re[(size_t)f] = buf_re[(size_t)f] * buf_re[(size_t)f] + buf_im[(size_t)f] * buf_im[(size_t)f];
+                buf_im[(size_t)f] = 0.0;
+            }
+            fft_radix2_inplace_cpp(buf_re.data(), buf_im.data(), n_fft, true);
+            for (i64 k = 1; k < n_tot; ++k) P[(size_t)k] = std::floor(buf_re[(size_t)k] + 0.5);
+        }
+
+        const double ev_mult = max(1.0, 2.0 * std::log(n));
+        double best_rep = 0.0;
+        for (i64 d = 1; d < n_tot - 1; ++d) {
+            const double pd = P[(size_t)d];
+            const double cd = C[(size_t)d];
+            if (pd < 2.0 || cd <= 0.0) continue;
+            const double n_sub = n / double(d);
+            if (n_sub < 2.0) break;
+            double rd = cd / (pd * s0);
+            if (rd > 1.0) rd = 1.0;
+            const double var_rd = ev_mult * v_pair / (pd * s0 * s0);
+            const double r2 = rd * rd;
+            const double rho_bound_d = n_sub / (n_sub + 1.0);
+            double rho_d = rd * r2 / (r2 + var_rd);
+            if (rho_d > rho_bound_d) rho_d = rho_bound_d;
+            const double om = 1.0 - rho_d * rho_d;
+            const double alpha_d = (4.0 * rho_d * rho_d) / (om * om);
+            const double max_m_real = double(n_tot - 1) / double(d);
+            const double B_d = min(max_m_real, std::cbrt(1.5 * n_sub * alpha_d));
+            if (B_d <= 1e-6) continue;
+            const i64 M_d = min((n_tot - 1) / d, (i64)B_d + 1);
+            double acc_g = 0.0, var_acc = 0.0;
+            for (i64 m_step = 1; m_step <= M_d; ++m_step) {
+                const double w = 1.0 - double(m_step) / (B_d + 1.0);
+                if (w > 0.0) {
+                    const i64 lag = m_step * d;
+                    const double pl = P[(size_t)lag];
+                    if (pl >= 1.0) {
+                        const double coef = 2.0 * w / gamma0;
+                        acc_g += coef * C[(size_t)lag];
+                        var_acc += (coef * coef) * pl * v_pair;
+                    }
+                }
+            }
+            if (acc_g > 0.0) {
+                const double var_eff = ev_mult * var_acc;
+                const double a2 = acc_g * acc_g;
+                const double rep_d = acc_g * a2 / (a2 + var_eff);
+                if (rep_d > best_rep) best_rep = rep_d;
+            }
+        }
+        top = max(top, tau_comp + best_rep);
     }
     return top;
 }
 
 extern "C" void tau_batch(i64 n, const i64* offsets, const u8* aa, const i32* si,
-                          const i32* off, const i32* length, int step, double p0,
-                          int max_lag, float* out) {
+                          const i32* off, const i32* length, int step, int n_alpha, float* out) {
     #pragma omp parallel for schedule(static)
     for (i64 i = 0; i < n; ++i) {
         const i64 begin = si ? offsets[si[i]] + off[i] : offsets[i];
         const i64 len = si ? length[i] : offsets[i + 1] - begin;
-        out[i] = (float)tau_aa_fn(aa + begin, len, step, p0, max_lag);
+        out[i] = (float)tau_aa_fn(aa + begin, len, step, n_alpha);
     }
 }
 
@@ -1185,4 +1348,162 @@ extern "C" void joint_mgf_target_solve_cpp(
         }
         out[k] = (float)max(0.15, lam_star / lam_ref);
     }
+}
+
+
+// Fast OpenMP-parallel native C++ writer for standard 12-column BLAST tabular output (100% byte-identical to Python format_hit_line!).
+extern "C" int32_t write_blastp_def12_tsv(
+    const char* out_path, int32_t append_mode,
+    int64_t n_rows,
+    const int32_t* q_idx, const int32_t* b_idx, const int32_t* t_idx,
+    const int32_t* tb9, const double* ev_arr, const double* bits_arr,
+    const char* q_names_buf, const int64_t* q_name_off,
+    const char* t_names_buf, const int64_t* t_name_off, const int64_t* blk_t_base
+) {
+    if (!out_path || n_rows <= 0) return 0;
+    FILE* fp = std::fopen(out_path, append_mode ? "ab" : "wb");
+    if (!fp) return -1;
+
+    int n_thr = 1;
+#ifdef _OPENMP
+    if (n_rows >= 32768) n_thr = std::min(16, omp_get_max_threads());
+#endif
+    // Process in bounded waves of 524,288 rows (~35 MB formatted) so peak RAM stays tiny even on 50M hits!
+    constexpr int64_t WAVE_ROWS = 524288;
+    std::vector<std::vector<char>> tbufs((size_t)n_thr);
+
+    for (int64_t w0 = 0; w0 < n_rows; w0 += WAVE_ROWS) {
+        const int64_t w1 = std::min(n_rows, w0 + WAVE_ROWS);
+        const int64_t wn = w1 - w0;
+        const int use_t = (wn >= 16384) ? n_thr : 1;
+
+        #pragma omp parallel num_threads(use_t)
+        {
+            int tid = 0;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+#endif
+            const int64_t r0 = w0 + (wn * tid) / use_t;
+            const int64_t r1 = w0 + (wn * (tid + 1)) / use_t;
+            auto& buf = tbufs[(size_t)tid];
+            buf.clear();
+            buf.reserve((size_t)std::max<int64_t>(4096, (r1 - r0) * 96));
+            char num_tmp[160];
+            for (int64_t r = r0; r < r1; ++r) {
+                const int32_t qi = q_idx[r];
+                const int32_t ti_loc = t_idx[r];
+                const int64_t ti = (b_idx && blk_t_base) ? (blk_t_base[b_idx[r]] + (int64_t)ti_loc) : (int64_t)ti_loc;
+                const int32_t* tb = tb9 + r * 9;
+                const int32_t al = tb[4];
+                if (al <= 0) continue;
+                const int32_t qs = tb[0] + 1, qe = tb[1] + 1, ts = tb[2] + 1, te = tb[3] + 1;
+                const int32_t nid = tb[5], mm = tb[6], go = tb[7];
+                const double pid = 100.0 * (double)nid / (double)al;
+                const int64_t q0 = q_name_off[qi], qlen = q_name_off[qi + 1] - q0;
+                const int64_t t0 = t_name_off[ti], tlen = t_name_off[ti + 1] - t0;
+                const int n_num = std::snprintf(
+                    num_tmp, sizeof(num_tmp),
+                    "\t%.2f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2e\t%.1f\n",
+                    pid, al, mm, go, qs, qe, ts, te, ev_arr[r], bits_arr[r]
+                );
+                const size_t old_sz = buf.size();
+                const size_t add_sz = (size_t)qlen + 1u + (size_t)tlen + (size_t)(n_num > 0 ? n_num : 0);
+                buf.resize(old_sz + add_sz);
+                char* dst = buf.data() + old_sz;
+                std::memcpy(dst, q_names_buf + q0, (size_t)qlen); dst += qlen;
+                *dst++ = '\t';
+                std::memcpy(dst, t_names_buf + t0, (size_t)tlen); dst += tlen;
+                if (n_num > 0) std::memcpy(dst, num_tmp, (size_t)n_num);
+            }
+        }
+        for (int t = 0; t < use_t; ++t) {
+            const auto& buf = tbufs[(size_t)t];
+            if (!buf.empty() && std::fwrite(buf.data(), 1, buf.size(), fp) != buf.size()) {
+                std::fclose(fp);
+                return -2;
+            }
+        }
+    }
+    std::fclose(fp);
+    return 0;
+}
+
+// Parallel OpenMP per-query top-K ranker (100% bit-exact stable tie-breaking vs _compact.rank_hits!).
+extern "C" int64_t rank_hits_topk_cpp(
+    int64_t n_pass, int32_t n_groups, int32_t max_k,
+    const int64_t* pass_i, const int64_t* nom_idx, const int32_t* pair_q, int32_t group_shift,
+    const double* ev_arr, const double* bits_arr,
+    int64_t* out_selected
+) {
+    if (n_pass <= 0 || n_groups <= 0 || max_k <= 0) return 0;
+    // Count items per group
+    std::vector<int64_t> cnt((size_t)n_groups, 0);
+    for (int64_t j = 0; j < n_pass; ++j) {
+        int32_t g = pair_q[nom_idx[pass_i[j]]] >> group_shift;
+        if (g >= 0 && g < n_groups) cnt[(size_t)g]++;
+    }
+    std::vector<int64_t> off((size_t)n_groups + 1, 0);
+    for (int32_t g = 0; g < n_groups; ++g) off[(size_t)g + 1] = off[(size_t)g] + cnt[(size_t)g];
+    std::vector<int64_t> cur(off.begin(), off.begin() + n_groups);
+    struct Item { int64_t pi; double ev; double bits; };
+    std::vector<Item> items((size_t)off[(size_t)n_groups]);
+    for (int64_t j = 0; j < n_pass; ++j) {
+        int64_t pi = pass_i[j];
+        int32_t g = pair_q[nom_idx[pi]] >> group_shift;
+        if (g >= 0 && g < n_groups) {
+            items[(size_t)(cur[(size_t)g]++)] = {pi, ev_arr[pi], bits_arr[pi]};
+        }
+    }
+    std::vector<int64_t> out_off((size_t)n_groups + 1, 0);
+    for (int32_t g = 0; g < n_groups; ++g) {
+        int64_t k = std::min<int64_t>(cnt[(size_t)g], (int64_t)max_k);
+        out_off[(size_t)g + 1] = out_off[(size_t)g] + k;
+    }
+    auto cmp_item = [](const Item& a, const Item& b) {
+        if (a.ev != b.ev) return a.ev < b.ev;
+        if (a.bits != b.bits) return a.bits > b.bits;
+        return a.pi < b.pi; // exact stable tie-break matching np.lexsort!
+    };
+    #pragma omp parallel for schedule(dynamic, 64)
+    for (int32_t g = 0; g < n_groups; ++g) {
+        int64_t s0 = off[(size_t)g], s1 = off[(size_t)g + 1];
+        int64_t n = s1 - s0;
+        if (n <= 0) continue;
+        int64_t k = std::min<int64_t>(n, (int64_t)max_k);
+        if (n > k) {
+            std::partial_sort(items.begin() + s0, items.begin() + s0 + k, items.begin() + s1, cmp_item);
+        } else {
+            std::sort(items.begin() + s0, items.begin() + s1, cmp_item);
+        }
+        int64_t d0 = out_off[(size_t)g];
+        for (int64_t i = 0; i < k; ++i) out_selected[d0 + i] = items[(size_t)(s0 + i)].pi;
+    }
+    return out_off[(size_t)n_groups];
+}
+
+
+// Fast O(P + V) direct-indexed sorted unique + inverse map for non-negative bounded int32 arrays (100% identical to np.unique(arr, return_inverse=True)!).
+extern "C" int64_t unique_int32_inverse_cpp(
+    int64_t n, int32_t max_val_excl, const int32_t* arr,
+    int32_t* out_uniq, int64_t* out_inv
+) {
+    if (n <= 0 || max_val_excl <= 0) return 0;
+    std::vector<int32_t> remap((size_t)max_val_excl, -1);
+    for (int64_t i = 0; i < n; ++i) {
+        int32_t v = arr[i];
+        if ((uint32_t)v < (uint32_t)max_val_excl) remap[(size_t)v] = 1;
+    }
+    int64_t nu = 0;
+    for (int32_t v = 0; v < max_val_excl; ++v) {
+        if (remap[(size_t)v] > 0) {
+            out_uniq[nu] = v;
+            remap[(size_t)v] = (int32_t)nu;
+            ++nu;
+        }
+    }
+    #pragma omp parallel for schedule(static) if (n >= 131072)
+    for (int64_t i = 0; i < n; ++i) {
+        out_inv[i] = (int64_t)remap[(size_t)arr[i]];
+    }
+    return nu;
 }

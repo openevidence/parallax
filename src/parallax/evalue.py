@@ -86,7 +86,6 @@ def _compute_analytical_joint_entropy(
 
 BLOSUM62_REL_ENTROPY_NATS: float = _compute_analytical_b62_entropy()
 JOINT_REL_ENTROPY_NATS: float = _compute_analytical_joint_entropy(CALIBRATED_W_3DI_MAX)
-_BG_COLLISION_PROB: float = float(np.sum(AA_BG_PROBS.astype(np.float64) ** 2))
 
 
 @njit(cache=True)
@@ -127,6 +126,28 @@ def edge_corrected_area(
     mean_t = N_db / float(n_t)
     N_eff = float(n_t) * _smooth_eff_len(mean_t, l_hsp)
     return L_eff * N_eff
+
+
+
+
+@njit(cache=True, parallel=True)
+def edge_corrected_area_batch_single(
+    q_lens: np.ndarray, t_lens: np.ndarray, K0: float, h_entropy: float, is_protein: bool
+) -> np.ndarray:
+    """Bit-exact vectorized batch of edge_corrected_area(q_len[i], t_len[i], 1, K0, h_entropy, is_protein)."""
+    n = len(q_lens)
+    out = np.empty(n, dtype=np.float64)
+    n_strands = 1.0 if is_protein else 2.0
+    inv_h = 1.0 / max(1e-6, h_entropy)
+    for i in prange(n):
+        L_frame = max(1.0, q_lens[i] if is_protein else (q_lens[i] / 3.0))
+        N_db = max(1.0, t_lens[i])
+        raw_prod = max(1.0, K0 * (n_strands * L_frame) * N_db)
+        l_hsp = max(0.0, math.log(raw_prod) * inv_h)
+        L_eff = n_strands * _smooth_eff_len(L_frame, l_hsp)
+        N_eff = _smooth_eff_len(N_db, l_hsp)
+        out[i] = L_eff * N_eff
+    return out
 
 
 @njit(cache=True)
@@ -175,93 +196,255 @@ def compute_pair_areas_batch_numba(
     return out
 
 
+_AA_CARDINALITY: int = len(AA_BG_PROBS)
+
+
 @njit(cache=True)
-def compute_query_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
-    """Continuous Bartlett repeat-excess variance factor tau_LR(Q) >= 1.0.
-    Uses Dirichlet-shrunk Shannon entropy (continuous for all lengths) and smooth quadratic
-    autocorrelation excess above the exact i.i.d. background collision probability (no step cliff!).
+def _cbrt_exact_nb(x: float) -> float:
+    """Exact IEEE-754 cube root matching C++ std::cbrt on all exact cubes via 1 Newton refinement step."""
+    if x <= 0.0:
+        return 0.0
+    y = x ** (1.0 / 3.0)
+    return (2.0 * y + x / (y * y)) / 3.0
+
+
+@njit(cache=True)
+def _fft_radix2_inplace_nb(re: np.ndarray, im: np.ndarray, invert: bool) -> None:
+    """In-place iterative Cooley-Tukey radix-2 complex FFT matching C++ host_arrays.cpp IEEE-754 float64."""
+    n = re.shape[0]
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j ^= bit
+        if i < j:
+            tr = re[i]; re[i] = re[j]; re[j] = tr
+            ti = im[i]; im[i] = im[j]; im[j] = ti
+    length = 2
+    sign = 1.0 if invert else -1.0
+    while length <= n:
+        half = length >> 1
+        ang = sign * (2.0 * math.pi / float(length))
+        wlen_r = math.cos(ang)
+        wlen_i = math.sin(ang)
+        i = 0
+        while i < n:
+            wr = 1.0
+            wi = 0.0
+            for k in range(half):
+                u_idx = i + k
+                v_idx = u_idx + half
+                ur = re[u_idx]; ui = im[u_idx]
+                vr = re[v_idx] * wr - im[v_idx] * wi
+                vi = re[v_idx] * wi + im[v_idx] * wr
+                re[u_idx] = ur + vr; im[u_idx] = ui + vi
+                re[v_idx] = ur - vr; im[v_idx] = ui - vi
+                nwr = wr * wlen_r - wi * wlen_i
+                wi = wr * wlen_i + wi * wlen_r
+                wr = nwr
+            i += length
+        length <<= 1
+    if invert:
+        inv_n = 1.0 / float(n)
+        for i in range(n):
+            re[i] *= inv_n
+            im[i] *= inv_n
+
+
+@njit(cache=True)
+def _andrews_sublattice_fejer_frame(q_aa: np.ndarray, ph: int, step: int, n_alpha: int) -> float:
+    """Orthogonal sample-mean-centered sublattice Andrews (1991, Eq. 6.2 & 6.4) Fejér-Bartlett tau_LR.
+
+    Decomposes sequence self-similarity orthogonally into:
+      1. Zero-lag Hilbert-Schmidt pair-collision concentration above uniform 1/|A| using the exact
+         unbiased multinomial U-statistic S2_hat = sum_a c_a(c_a - 1) / (n(n - 1)), ensuring exact
+         symmetry across all |A| = 20 homopolymers (tau = |A| = 20) while leaving skewed globular
+         domains near 1.0 (avoiding double-penalization with Layer-2 Yu-Altschul MGF).
+      2. Sample-mean-centered process u_t = e_{a_t} - pi_hat (so |r_k| <= 1.0 and i.i.d. sequences of
+         any composition have zero non-zero-lag expectation, preventing O(N) whole-contig leakage),
+         evaluated via O(N log N) packed complex radix-2 FFT for n_tot > 256 across every period
+         sublattice d*Z (1 <= d <= n_tot - 2) with Andrews plug-in bandwidth
+         B_d = min((n_tot - 1)/d, cbrt((3/2) * (n/d) * 4 * rho_d^2 / (1 - rho_d^2)^2))
+         and C^0-continuous Bochner-positive-definite support M_d = min((n_tot - 1)//d, int(B_d) + 1).
     """
     L = q_aa.shape[0]
-    if L < 9: return 1.0
-    max_tau = 1.0
-    p_iid = _BG_COLLISION_PROB
-    inv_one_minus_p = 1.0 / (1.0 - p_iid)
-    for ph in range(3):
-        n = (L - ph + 2) // 3
-        if n < 4: continue
-        cnt = np.zeros(20, dtype=np.float64)
-        valid_n = 0.0
-        for ii in range(n):
-            a = int(q_aa[ph + 3 * ii])
-            if a < 20: cnt[a] += 1.0; valid_n += 1.0
-        if valid_n < 4.0: continue
-        # Dirichlet-shrunk Shannon entropy (smoothly approaches ln(20)=2.996 as valid_n -> 0)
-        denom = valid_n + 10.0
-        H = 0.0
-        for a in range(20):
-            p = (cnt[a] + 0.5) / denom
-            H -= p * math.log(p)
-        ent_excess = max(0.0, (2.05 - H) * 2.5)
-        acc_q = 0.0
-        eff_lag = min(max_lag, n // 2)
-        for lag in range(1, eff_lag + 1):
-            w = 1.0 - float(lag) / float(max_lag + 1)
-            matches = 0.0; pairs = 0.0
-            for ii in range(n - lag):
-                a1 = int(q_aa[ph + 3 * ii]); a2 = int(q_aa[ph + 3 * (ii + lag)])
+    n_tot = ((L - ph + step - 1) // step) if step > 1 else L
+    if n_tot < 4:
+        return 1.0
+
+    cnt = np.zeros(20, dtype=np.float64)
+    n = 0.0
+    for ii in range(n_tot):
+        a = int(q_aa[ph + step * ii])
+        if a < 20:
+            cnt[a] += 1.0
+            n += 1.0
+    if n < 4.0:
+        return 1.0
+
+    f_alpha = float(n_alpha)
+    p_u = 1.0 / f_alpha
+    pi_hat = np.empty(20, dtype=np.float64)
+    s2_num = 0.0
+    sum_pi2 = 0.0
+    sum_pi3 = 0.0
+    for a in range(20):
+        ca = cnt[a]
+        s2_num += ca * (ca - 1.0)
+        pa = ca / n
+        pi_hat[a] = pa
+        pa2 = pa * pa
+        sum_pi2 += pa2
+        sum_pi3 += pa2 * pa
+
+    s2_hat = s2_num / (n * (n - 1.0))
+    delta_c = s2_hat - p_u if s2_hat > p_u else 0.0
+    one_m_s2 = 1.0 - s2_hat if s2_hat < 1.0 else 0.0
+    var_c = (2.0 * p_u * (1.0 - p_u)) / (n * (n - 1.0)) + (4.0 * delta_c * one_m_s2) / n
+    dc2 = delta_c * delta_c
+    w_c = dc2 / (dc2 + var_c + 1e-30)
+    norm_dc = delta_c / (1.0 - p_u)
+    tau_comp = 1.0 + (f_alpha - 1.0) * w_c * (norm_dc * norm_dc)
+
+    s0 = 1.0 - sum_pi2
+    if s0 <= 1e-9:
+        return tau_comp
+    gamma0 = n * s0
+    v_pair = sum_pi2 - 2.0 * sum_pi3 + sum_pi2 * sum_pi2
+    if v_pair < 1e-12:
+        v_pair = 1e-12
+
+    C = np.zeros(n_tot, dtype=np.float64)
+    P = np.zeros(n_tot, dtype=np.float64)
+    C[0] = gamma0
+    P[0] = n
+
+    if n_tot <= 256:
+        for k in range(1, n_tot):
+            pairs = 0.0
+            ip_sum = 0.0
+            for ii in range(n_tot - k):
+                a1 = int(q_aa[ph + step * ii])
+                a2 = int(q_aa[ph + step * (ii + k)])
                 if a1 < 20 and a2 < 20:
                     pairs += 1.0
-                    if a1 == a2: matches += 1.0
-            if pairs >= 2.0:
-                # Variance-debiased Dirichlet-shrunk lag-match excess (removes O(1/n) binomial bias)
-                p_match = (matches + 2.0 * p_iid) / (pairs + 2.0)
-                d = p_match - p_iid
-                s_fac = pairs / (pairs + 2.0)
-                v_null = (s_fac * s_fac) * p_iid * (1.0 - p_iid) / pairs
-                acc_q += w * ((d * d if d > 0.0 else 0.0) - 0.5 * v_null)
-        rep_excess = max(0.0, acc_q) * 14.0 * (inv_one_minus_p * inv_one_minus_p)
-        tau = 1.0 + ent_excess + rep_excess
-        if tau > max_tau: max_tau = tau
+                    m_ind = 1.0 if a1 == a2 else 0.0
+                    ip_sum += m_ind - pi_hat[a1] - pi_hat[a2] + sum_pi2
+            C[k] = ip_sum
+            P[k] = pairs
+    else:
+        n_fft = 1
+        while n_fft < 2 * n_tot:
+            n_fft <<= 1
+        acc_re = np.zeros(n_fft, dtype=np.float64)
+        acc_im = np.zeros(n_fft, dtype=np.float64)
+        buf_re = np.zeros(n_fft, dtype=np.float64)
+        buf_im = np.zeros(n_fft, dtype=np.float64)
+        for c in range(10):
+            a_ev = 2 * c
+            a_od = 2 * c + 1
+            p_ev = pi_hat[a_ev]
+            p_od = pi_hat[a_od]
+            for ii in range(n_tot):
+                aa = int(q_aa[ph + step * ii])
+                if aa < 20:
+                    buf_re[ii] = (1.0 if aa == a_ev else 0.0) - p_ev
+                    buf_im[ii] = (1.0 if aa == a_od else 0.0) - p_od
+                else:
+                    buf_re[ii] = 0.0
+                    buf_im[ii] = 0.0
+            for ii in range(n_tot, n_fft):
+                buf_re[ii] = 0.0
+                buf_im[ii] = 0.0
+            _fft_radix2_inplace_nb(buf_re, buf_im, False)
+            for f in range(n_fft):
+                acc_re[f] += buf_re[f] * buf_re[f] + buf_im[f] * buf_im[f]
+        _fft_radix2_inplace_nb(acc_re, acc_im, True)
+        for k in range(1, n_tot):
+            C[k] = acc_re[k]
+
+        for ii in range(n_tot):
+            buf_re[ii] = 1.0 if int(q_aa[ph + step * ii]) < 20 else 0.0
+            buf_im[ii] = 0.0
+        for ii in range(n_tot, n_fft):
+            buf_re[ii] = 0.0
+            buf_im[ii] = 0.0
+        _fft_radix2_inplace_nb(buf_re, buf_im, False)
+        for f in range(n_fft):
+            buf_re[f] = buf_re[f] * buf_re[f] + buf_im[f] * buf_im[f]
+            buf_im[f] = 0.0
+        _fft_radix2_inplace_nb(buf_re, buf_im, True)
+        for k in range(1, n_tot):
+            P[k] = math.floor(buf_re[k] + 0.5)
+
+    ev_mult = max(1.0, 2.0 * math.log(n))
+    best_rep = 0.0
+    for d in range(1, n_tot - 1):
+        pd = P[d]
+        cd = C[d]
+        if pd < 2.0 or cd <= 0.0:
+            continue
+        n_sub = n / float(d)
+        if n_sub < 2.0:
+            break
+        rd = cd / (pd * s0)
+        if rd > 1.0:
+            rd = 1.0
+        var_rd = ev_mult * v_pair / (pd * s0 * s0)
+        r2 = rd * rd
+        rho_bound_d = n_sub / (n_sub + 1.0)
+        rho_d = rd * r2 / (r2 + var_rd)
+        if rho_d > rho_bound_d:
+            rho_d = rho_bound_d
+        om = 1.0 - rho_d * rho_d
+        alpha_d = (4.0 * rho_d * rho_d) / (om * om)
+        max_m_real = float(n_tot - 1) / float(d)
+        B_d = min(max_m_real, _cbrt_exact_nb(1.5 * n_sub * alpha_d))
+        if B_d <= 1e-6:
+            continue
+        M_d = min((n_tot - 1) // d, int(B_d) + 1)
+        acc_g = 0.0
+        var_acc = 0.0
+        for m_step in range(1, M_d + 1):
+            w = 1.0 - float(m_step) / (B_d + 1.0)
+            if w > 0.0:
+                lag = m_step * d
+                pl = P[lag]
+                if pl >= 1.0:
+                    coef = 2.0 * w / gamma0
+                    acc_g += coef * C[lag]
+                    var_acc += (coef * coef) * pl * v_pair
+        if acc_g > 0.0:
+            var_eff = ev_mult * var_acc
+            a2 = acc_g * acc_g
+            rep_d = acc_g * a2 / (a2 + var_eff)
+            if rep_d > best_rep:
+                best_rep = rep_d
+
+    return tau_comp + best_rep
+
+
+@njit(cache=True)
+def compute_query_bartlett_tau(q_aa: np.ndarray) -> float:
+    """3-frame translated-DNA continuous sublattice Andrews Fejér-Bartlett variance factor tau_LR(Q) >= 1.0."""
+    if q_aa.shape[0] < 9:
+        return 1.0
+    max_tau = 1.0
+    for ph in range(3):
+        t = _andrews_sublattice_fejer_frame(q_aa, ph, 3, _AA_CARDINALITY)
+        if t > max_tau:
+            max_tau = t
     return max_tau
 
 
 @njit(cache=True)
-def compute_protein_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
-    """Stride-1 protein version of continuous Bartlett repeat-excess factor tau_LR(Q) >= 1.0."""
-    n = q_aa.shape[0]
-    if n < 4: return 1.0
-    p_iid = _BG_COLLISION_PROB
-    inv_one_minus_p = 1.0 / (1.0 - p_iid)
-    cnt = np.zeros(20, dtype=np.float64)
-    valid_n = 0.0
-    for ii in range(n):
-        a = int(q_aa[ii])
-        if a < 20: cnt[a] += 1.0; valid_n += 1.0
-    if valid_n < 4.0: return 1.0
-    denom = valid_n + 10.0
-    H = 0.0
-    for a in range(20):
-        p = (cnt[a] + 0.5) / denom
-        H -= p * math.log(p)
-    ent_excess = max(0.0, (2.05 - H) * 2.5)
-    acc_q = 0.0
-    eff_lag = min(max_lag, n // 2)
-    for lag in range(1, eff_lag + 1):
-        w = 1.0 - float(lag) / float(max_lag + 1)
-        matches = 0.0; pairs = 0.0
-        for ii in range(n - lag):
-            a1 = int(q_aa[ii]); a2 = int(q_aa[ii + lag])
-            if a1 < 20 and a2 < 20:
-                pairs += 1.0
-                if a1 == a2: matches += 1.0
-        if pairs >= 2.0:
-            p_match = (matches + 2.0 * p_iid) / (pairs + 2.0)
-            d = p_match - p_iid
-            s_fac = pairs / (pairs + 2.0)
-            v_null = (s_fac * s_fac) * p_iid * (1.0 - p_iid) / pairs
-            acc_q += w * ((d * d if d > 0.0 else 0.0) - 0.5 * v_null)
-    rep_excess = max(0.0, acc_q) * 14.0 * (inv_one_minus_p * inv_one_minus_p)
-    return 1.0 + ent_excess + rep_excess
+def compute_protein_bartlett_tau(q_aa: np.ndarray) -> float:
+    """Stride-1 protein continuous sublattice Andrews Fejér-Bartlett variance factor tau_LR(Q) >= 1.0."""
+    if q_aa.shape[0] < 4:
+        return 1.0
+    return _andrews_sublattice_fejer_frame(q_aa, 0, 1, _AA_CARDINALITY)
 
 
 @njit(parallel=True, cache=True)
@@ -1187,6 +1370,19 @@ def _solve_joint_two_sided_quad_factored(
 
 
 def _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len):
+    if len(pair_q_idx) >= 32768 and not np.any(pair_q_off):
+        from ._host_arrays import fast_unique_int32_inverse
+        uq_i, inv_q = fast_unique_int32_inverse(pair_q_idx)
+        # Verify each unique q_idx has a single length (always true in blastp!)
+        first_pos = np.empty(len(uq_i), dtype=np.int64)
+        first_pos[inv_q] = np.arange(len(pair_q_idx), dtype=np.int64)
+        if np.array_equal(pair_q_len, pair_q_len[first_pos[inv_q]]):
+            return (
+                np.ascontiguousarray(uq_i, dtype=np.int32),
+                np.zeros(len(uq_i), dtype=np.int32),
+                np.ascontiguousarray(pair_q_len[first_pos], dtype=np.int32),
+                np.ascontiguousarray(inv_q, dtype=np.int64),
+            )
     q_triples = np.ascontiguousarray(np.stack((
         pair_q_idx.astype(np.int64), pair_q_off.astype(np.int64), pair_q_len.astype(np.int64)
     ), axis=1))
@@ -1621,7 +1817,8 @@ def solve_yu_altschul_batch_cuda(
         PI_Q_d = torch.empty((UQ, 20), dtype=torch.float64, device=dev)
         Q_OK_d = torch.empty(UQ, dtype=torch.uint8, device=dev)
 
-        uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+        from ._host_arrays import fast_unique_int32_inverse
+        uniq_t, inv_t = fast_unique_int32_inverse(pair_t_idx)
         UT_all = len(uniq_t)
         UT_CHUNK = 16384
         out = np.empty(P, dtype=np.float32)
@@ -1722,7 +1919,8 @@ def solve_joint_product_mgf_ya_cuda(
     step = 1 if is_protein else 3
     q_nres = ((uq_len + step - 1) // step).astype(np.int32) if step > 1 else uq_len.astype(np.int32)
     q_starts = (q_offsets_cpu[uq_idx] + uq_off).astype(np.int64)
-    uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+    from ._host_arrays import fast_unique_int32_inverse
+    uniq_t, inv_t = fast_unique_int32_inverse(pair_t_idx)
     UT_all = len(uniq_t)
     t_lens_all = (t_offsets_cpu[uniq_t + 1] - t_offsets_cpu[uniq_t]).astype(np.int32)
     max_n = int(min(int(q_nres.max()) if UQ else 1, int(t_lens_all.max()) if UT_all else 1))

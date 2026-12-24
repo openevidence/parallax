@@ -382,16 +382,18 @@ class UniversalFoldManifold:
             wq = wq * fw.unsqueeze(-1)
         return wq, valid
 
-    def dense_topk_blastp(self, q_pooled_raw: np.ndarray, blk, top_k: int, device: str | torch.device = "cuda") -> np.ndarray:
+    def dense_topk_blastp(self, q_pooled_raw: np.ndarray, blk, top_k: int, device: str | torch.device = "cuda", return_scores: bool = False):
         res = self._get_blk(blk, device)
         if res is None or len(q_pooled_raw) == 0 or top_k <= 0:
-            return np.empty((len(q_pooled_raw), 0), dtype=np.int32)
+            e_i = np.empty((len(q_pooled_raw), 0), dtype=np.int32)
+            return (e_i, np.empty((len(q_pooled_raw), 0), dtype=np.float32)) if return_scores else e_i
         dev, dt, bg = res
         N = int(bg["tpq_u8"].shape[0])
         k_eff = min(N, int(top_k))
         wq, valid = self.whiten_queries(q_pooled_raw, dev)
         Nq = wq.shape[0]
         out_all = np.full((Nq, k_eff), -1, dtype=np.int32)
+        out_sc = np.full((Nq, k_eff), -1e9, dtype=np.float32) if return_scores else None
         Q_CHUNK = 2048
         T_CHUNK = 32768
         for qs in range(0, Nq, Q_CHUNK):
@@ -416,11 +418,14 @@ class UniversalFoldManifold:
                     mi = torch.cat([best_i, ci], dim=1)
                     best_s, pos = torch.topk(ms, k_eff, dim=1, largest=True, sorted=False)
                     best_i = torch.gather(mi, 1, pos)
-            _, ord_f = torch.sort(best_s, dim=1, descending=True)
+            best_s_ord, ord_f = torch.sort(best_s, dim=1, descending=True)
             best_i = torch.gather(best_i, 1, ord_f)
             best_i = torch.where(val_sub.unsqueeze(1), best_i, torch.full_like(best_i, -1))
             out_all[qs:qe] = best_i.cpu().numpy().astype(np.int32)
-        return out_all
+            if out_sc is not None:
+                best_s_ord = torch.where(val_sub.unsqueeze(1), best_s_ord, torch.full_like(best_s_ord, -1e9))
+                out_sc[qs:qe] = best_s_ord.cpu().numpy().astype(np.float32)
+        return (out_all, out_sc) if return_scores else out_all
 
     def compute_pair_b_nats_blastp(
         self, pair_q: np.ndarray, pair_t: np.ndarray, pair_q_aa_len: np.ndarray,
@@ -437,7 +442,8 @@ class UniversalFoldManifold:
             return np.zeros(P, dtype=np.float64)
         dev, dt, bg = res
         wq, valid = self.whiten_queries(q_pooled_raw, dev)
-        ut_np, inv_np = np.unique(pair_t, return_inverse=True)
+        from ._host_arrays import fast_unique_int32_inverse
+        ut_np, inv_np = fast_unique_int32_inverse(pair_t, max_val_hint=int(bg['tpq_u8'].shape[0]))
         ut = torch.from_numpy(ut_np).to(dev, dtype=torch.int64)
         Nu = len(ut_np)
         wt_u = torch.empty((Nu, self.dim), dtype=torch.float32, device=dev)
@@ -448,15 +454,15 @@ class UniversalFoldManifold:
             xb = bg["cb_flat"][(codes + bg["m_off"]).reshape(-1)].reshape(e - s, self.dim)
             wt_u[s:e] = self._apply_w_torch(xb, dt) / bg["r_T"].index_select(0, uts).unsqueeze(1)
 
-        cos_all = np.empty(P, dtype=np.float32)
-        P_CHUNK = 65536
+        cos_g = torch.empty(P, dtype=torch.float32, device=dev)
+        P_CHUNK = 262144
         for ps in range(0, P, P_CHUNK):
             pe = min(P, ps + P_CHUNK)
-            pq_t = torch.from_numpy(pair_q[ps:pe]).to(dev, dtype=torch.int64)
-            inv_t = torch.from_numpy(inv_np[ps:pe]).to(dev, dtype=torch.int64)
+            pq_t = torch.from_numpy(pair_q[ps:pe]).to(dev, dtype=torch.int64, non_blocking=True)
+            inv_t = torch.from_numpy(inv_np[ps:pe]).to(dev, dtype=torch.int64, non_blocking=True)
             cos = (wq.index_select(0, pq_t) * wt_u.index_select(0, inv_t)).sum(dim=1)
-            cos = torch.where(valid.index_select(0, pq_t), torch.clamp(cos, -1.0, 1.0), torch.zeros_like(cos))
-            cos_all[ps:pe] = cos.cpu().numpy()
+            cos_g[ps:pe] = torch.where(valid.index_select(0, pq_t), torch.clamp(cos, -1.0, 1.0), torch.zeros_like(cos))
+        cos_all = cos_g.cpu().numpy()
 
         ql = np.maximum(1.0, pair_q_aa_len.astype(np.float64))
         tl = np.maximum(1.0, (t_offsets[pair_t + 1] - t_offsets[pair_t]).astype(np.float64))
@@ -485,21 +491,19 @@ class UniversalFoldManifold:
                 counts = (q_ends[pair_q[idx_long]] - q_starts[pair_q[idx_long]]).astype(np.int64)
                 rep_p = np.repeat(idx_long, counts)
                 # Build flat sub_slot indices
-                sub_slots = np.empty(len(rep_p), dtype=np.int32)
-                cur = 0
-                for il, cnt in zip(idx_long.tolist(), counts.tolist()):
-                    s0_w = int(q_starts[pair_q[il]])
-                    sub_slots[cur : cur + cnt] = np.arange(s0_w, s0_w + cnt, dtype=np.int32)
-                    cur += cnt
-                cos_sw = np.empty(len(rep_p), dtype=np.float32)
+                base_s0 = q_starts[pair_q[idx_long]].astype(np.int32)
+                c_end = np.cumsum(counts, dtype=np.int64)
+                c_beg = c_end - counts
+                sub_slots = (np.repeat(base_s0, counts) + (np.arange(len(rep_p), dtype=np.int64) - np.repeat(c_beg, counts))).astype(np.int32)
+                cos_sw_g = torch.empty(len(rep_p), dtype=torch.float32, device=dev)
                 inv_rep = inv_np[rep_p]
                 for ps in range(0, len(rep_p), P_CHUNK):
                     pe = min(len(rep_p), ps + P_CHUNK)
-                    sw_t = torch.from_numpy(sub_slots[ps:pe]).to(dev, dtype=torch.int64)
-                    it_t = torch.from_numpy(inv_rep[ps:pe]).to(dev, dtype=torch.int64)
+                    sw_t = torch.from_numpy(sub_slots[ps:pe]).to(dev, dtype=torch.int64, non_blocking=True)
+                    it_t = torch.from_numpy(inv_rep[ps:pe]).to(dev, dtype=torch.int64, non_blocking=True)
                     c_v = (w_sub.index_select(0, sw_t) * wt_u.index_select(0, it_t)).sum(dim=1)
-                    c_v = torch.where(v_sub.index_select(0, sw_t), torch.clamp(c_v, -1.0, 1.0), torch.zeros_like(c_v))
-                    cos_sw[ps:pe] = c_v.cpu().numpy()
+                    cos_sw_g[ps:pe] = torch.where(v_sub.index_select(0, sw_t), torch.clamp(c_v, -1.0, 1.0), torch.zeros_like(c_v))
+                cos_sw = cos_sw_g.cpu().numpy()
                 wl = np.maximum(1.0, sub_len[sub_slots])
                 tl_rep = tl[rep_p]
                 rho_sw = np.sqrt(np.minimum(wl, tl_rep) / np.maximum(wl, tl_rep))
@@ -529,7 +533,8 @@ class UniversalFoldManifold:
         W = len(win_emb_raw)
         wq, valid = self.whiten_queries(win_emb_raw, dev, frame_weights=None)
 
-        ut_np, inv_np = np.unique(pair_t, return_inverse=True)
+        from ._host_arrays import fast_unique_int32_inverse
+        ut_np, inv_np = fast_unique_int32_inverse(pair_t, max_val_hint=int(bg['tpq_u8'].shape[0]))
         ut = torch.from_numpy(ut_np).to(dev, dtype=torch.int64)
         Nu = len(ut_np)
         wt_u = torch.empty((Nu, self.dim), dtype=torch.float32, device=dev)
@@ -604,10 +609,13 @@ def merge_corroborated_channel(
     s_tl = (t_offsets[s_pt + 1] - t_offsets[s_pt]).astype(np.float64)
     pwl = pair_win_len[nom_idx].astype(np.float64)
     log_ln2 = math.log(math.log(2.0))
-    mu_rj_arr = np.empty(len(nom_idx), dtype=np.float64)
-    for ii in range(len(nom_idx)):
-        aj_p = edge_corrected_area_fn(float(pwl[ii]), float(s_tl[ii]), 1, K_rj, h_j, is_protein)
-        mu_rj_arr[ii] = max(0.0, (math.log(max(1e-12, K_rj * aj_p)) - log_ln2) / lam_rj)
+    from .evalue import edge_corrected_area_batch_single
+    aj_v = edge_corrected_area_batch_single(
+        np.ascontiguousarray(pwl, dtype=np.float64),
+        np.ascontiguousarray(s_tl, dtype=np.float64),
+        float(K_rj), float(h_j), bool(is_protein),
+    )
+    mu_rj_arr = np.maximum(0.0, (np.log(np.maximum(1e-12, float(K_rj) * aj_v)) - log_ln2) / float(lam_rj))
 
     s_sc_j = sc_jnt[nom_idx].astype(np.float64)
     sc_j_c = np.maximum(0.0, s_sc_j - np.maximum(0.0, rev_jnt_s.astype(np.float64) - mu_rj_arr))

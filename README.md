@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.16.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.16.1)
+[![Release](https://img.shields.io/badge/release-v0.17.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.17.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,15 +22,20 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.16.1 (macOS Wheel Packaging Fix over v0.16.0)
+## What's New in v0.17.0
 
-- **macOS `arm64` Wheel Test Portability Fix:** Replaced Linux-only `/proc/self/status` peak-RSS reading in `test_e013_traceback_vmhwm_sublinear_regression` with a cross-platform Linux `/proc` + macOS `resource.getrusage(RUSAGE_SELF).ru_maxrss` helper so macOS `arm64` wheel builds pass every test cleanly. Zero library algorithm or output changes vs. v0.16.0 (100% SHA-256 bit-exact across all modes).
+- **1.87× Faster Large-Scale GPU Search (312.2 q/s on 10k × 558k Swiss-Prot):** Transposed-wavefront FP32 CUDA Gotoh, one-pass traceback, fused-QKV attention, L2-tiled prefiltering, and OpenMP TSV emission cut warm-cache 10,000-query wall time from 60.08 s to 32.06 s (3× alternating H100 medians vs. v0.16.1).
+- **~2× Faster Structural Search & 1.26 GB Lower Host RAM:** Warm H100 medians drop from 3.47 s to 1.74 s on SCOPe40 (1.99×), 3.08 s to 1.56 s on CATH40 `blastp` (1.97×), 21.71 s to 10.64 s on Dev EVE alignment (2.04×), and 10,785 MB to 9,523 MB peak host RAM (-11.7%); peak GPU VRAM rises to 15.62 GB (vs. 10.32 GB) on *Sulfolobus* vs. 558k, and *Synechocystis* 300 bp alignment shifts from 0.63 to 1.70 s (overall 7.93 to 8.00 s, 0.99×).
+- **Fejer-Bartlett `tau_LR` & Karlin-Altschul R11 Seeding (7 → 2 Open Empirical Constants):** Retires 5 empirical thresholds using an Andrews AR(1) plug-in bandwidth Fejer-Bartlett estimator and Karlin-Altschul zero-LLR seed bounds, cutting 558k tandem-repeat false hits from 265 to 1 (full-length, 187 to 0 at E ≤ 1e-5) and 19 to 0 (150 bp).
+- **Short-Read E-Value Calibration & CDS Hits:** Fejer-Bartlett `tau_LR` yields less conservative short-read E-values, raising fixed-cutoff CATH40 150 bp F1@1e-3 by +2.17 pp (0.5714 to 0.5931) and adding +13 hits at E ≤ 1e-5 across the 4-organism CDS panel (3,078 to 3,091), while 150 bp ranking (SF AUC1) shifts slightly (0.1473 to 0.1460) and loose E ≤ 0.1 75–150 nt null hits rise 1.5×–2.2× (staying conservative at ≤ 4.4% vs. 9.5% nominal, 0 at E ≤ 1e-5).
+- **Faster `--fast` Repeat Handling & 14.4% Less CPU RAM (`libparallax_seqcpu` ABI v7):** In 5× warm alternating 32-thread AVX-512 runs, lossless exact query deduplication speeds up poly-G repeats 4.36× (14.07 to 3.23 s), SCOPe40 1.08× (0.375 to 0.347 s), keeps 4-CDS mean (4.633 to 4.551 s, 1.02× within run-to-run noise) and CATH40 `blastp` (0.622 to 0.627 s) at parity, and cuts peak RAM from 812.5 MB to 695.1 MB.
+- **Global Multi-Block Merging & Adaptive Extension (`NATIVE_ABI_VERSION = 14`):** Shares global 3Di counts, seed frequency masks, deterministic tie-breaking, and global adaptive candidate extension up to `-k` across blocks (480/480 homologs and Jaccard 1.000000 across 1b vs. 4b; cuts re-indexed 45k-AA GPU block drifts 7.5×–9.3×, `blastp` Jaccard 1.000, multi-chunk `blastx` Jaccard 0.989).
 
 ### Highlights from v0.16.0
 
 - **Universal PQ-64 Fold-Manifold Whitening & 3-Channel Harmonic Corroboration:** Adds a zero-retraining Fisher-Rao midpoint whitener (`univ_pq_fr_v12.npz`) and a third corroborated E-value channel (`min(E_evo, E_J_local, E_J_corrob)`, Bonferroni M=3 in `libparallax_arrays` ABI v2) with zero `.pxdb` format changes. Remote superfamily AUC1 jumps to 0.5908 on CATH40 `blastp` (+3.95 pp), 0.5531 on CATH40 `blastx` (+3.39 pp), 0.3930 on 300 bp (+2.69 pp), and 0.6244 on SCOPe40 2.08 (+3.39 pp vs. v0.15.1 0.5905, +4.11 pp over Foldseek-ProstT5).
 - **Held-Out Fold & Viral-Fossil Gains With Tight Null Control:** Held-out Blind-1 jumps to 0.7172 (`blastp`, +2.68 pp) and 0.6655 (`blastx`, +1.23 pp); Dev EVE trims false positives from 5 to 4 (0.7018 to 0.5614 FP/Mb) at 74/75 recall (vs. 75/75), and Blind-2 EVE holds 21/25 recall (0.9115 AUPRC / 0.00 FP/Mb). Every null stays at or below v0.15.1 at E ≤ 0.1 (`RS_bp` 95, `RS_bx` 86, long queries ≥1,000 AA 39 vs. 42, tiny 100-target DB 50 vs. 76, 5,000q adversarial 25 vs. 38, all 10 standard nulls 0 at E ≤ 1e-5).
-- **Exact Multi-Block & Small-Database Invariance:** Bundles a universal PQ-64 codebook (`pq_centroids_univ`) inside `univ_pq_fr_v12.npz` so `makedb` skips per-database k-means and produces bit-identical results across 1-block vs. 4-block indexes and cross-block target shuffles (0 flips across 6,534 hits), while staying backward-compatible with prebuilt v0.13.0 Swiss-Prot `.pxdb` indexes.
+- **Universal PQ-64 Codebook (`pq_centroids_univ`):** Bundles a universal PQ-64 codebook inside `univ_pq_fr_v12.npz` so `makedb` skips per-database k-means while staying backward-compatible with prebuilt v0.13.0 Swiss-Prot `.pxdb` indexes (extended in v0.17.0 with global multi-block merging and adaptive extension).
 - **2-Level Sub-Linear Checkpoint Traceback & Exact Gotoh Gene-Span Bound:** Replaces the O(L_q × L_t) traceback matrix with a 2-level Griewank checkpoint pass (1-pass fast path for ≤2,048 query rows, 16 MiB shrink-back, 22× less memory on Titin-scale alignments, bit-exact across 168k+ pairs) and retires the hardcoded 15 kb `same_gene_span` constant via the exact RVQ-aware Gotoh positivity bound (single-alignment coverage on synthetic 7,096-AA and 18,000-AA coding sequences jumps from 27–33% to 100%).
 - **`--fast` CPU Mode (PR #27) & Bounded Structural Chunking:** Keeps `blastx`/`blastp --fast` (ABI v6) 100% SHA-256 bit-exact to v0.15.1 (5.66 s mean / 510.9 MB RAM at 32t) while incorporating PR #27's unrounded E-value rescaling and ranking in `tblastn`/`tblastx --fast`; 3 Mbp structural query chunking in both CLI (`parallax blastx`) and Python API keeps Dev EVE peak host RAM at 6.97 GB (vs. 6.99 GB in v0.15.1).
 
@@ -38,7 +43,28 @@ pip install parallax-align
 
 ![PARALLAX v0.16.0 Master Benchmarks](figures/fig_master_benchmarks_v0160.png)
 
-Default PARALLAX v0.16.0 ran on 1× NVIDIA H100 GPU + 16–32 CPU threads (paired in the same container against v0.15.1). `PARALLAX --fast`, **DIAMOND 2.2.9**, and **MMseqs2** ran head-to-head on one 32-core x86-64 AVX2 CPU host (10× interleaved medians for PARALLAX, 3× for incumbents, zero GPU); **Foldseek-ProstT5** ran on 1× H100. All values come from [scorecard.json](benchmarks/scorecard.json).
+Default PARALLAX v0.16.0 ran on 1× NVIDIA H100 GPU + 16–32 CPU threads (paired in the same container against v0.15.1). `PARALLAX --fast`, **DIAMOND 2.2.9**, and **MMseqs2** ran head-to-head on one 32-core x86-64 AVX2 CPU host (10× interleaved medians for PARALLAX, 3× for incumbents, zero GPU); **Foldseek-ProstT5** ran on 1× H100. Paired v0.16.1 vs. v0.17.0 results are recorded in [benchmarks/v0170_paired_summary.json](benchmarks/v0170_paired_summary.json) (prior v0.16.0 tables below are retained for historical comparison).
+
+### Default Structural Mode: Same-Container Warm Alternating H100 Comparison (v0.16.1 vs. v0.17.0)
+
+*3× alternating interleaved warm-cache medians (`old, new, new, old, old, new`) after explicit OS page-cache warmup of all index, model, and query files.*
+
+| Benchmark (1× NVIDIA H100 80GB, warm 3× median) | v0.16.1 Wall / VRAM | **v0.17.0 Wall / VRAM** | Speedup | v0.16.1 SF / F1@1e-3 (or Hits@1e-5) | **v0.17.0 SF / F1@1e-3 (or Hits@1e-5)** |
+|---|---:|---:|---:|---:|---:|
+| **10,000q `blastp` vs. 558k Swiss-Prot** | 60.08 s / 9.04 GB | **32.06 s / 11.95 GB** | **1.87×** | 168.9 q/s | **312.2 q/s** |
+| **SCOPe40 2.08 `blastp`** (1,000q → 22,422t) | 3.47 s / 3.52 GB | **1.74 s / 7.28 GB** | **1.99×** | 0.6244 / 0.9259 | **0.6241 / 0.9264** |
+| **CATH40 `blastp`** (1,000q → 68,706t) | 3.08 s / 3.60 GB | **1.56 s / 7.15 GB** | **1.97×** | 0.5908 / 0.9246 | **0.5904 / 0.9257** |
+| **CATH40 `blastx` Full** (1,000q) | 9.08 s / 4.60 GB | **7.83 s / 7.34 GB** | **1.16×** | 0.5531 / 0.9251 | **0.5533 / 0.9252** |
+| **CATH40 `blastx` 300 bp** (1,000q) | 5.33 s / 4.59 GB | **4.40 s / 5.21 GB** | **1.21×** | 0.3930 / 0.8594 | **0.3913 / 0.8608** |
+| **CATH40 `blastx` 150 bp** (1,000q) | 2.94 s / 4.67 GB | **2.35 s / 5.25 GB** | **1.26×** | 0.1473 / 0.5714 | **0.1460 / 0.5931** |
+| **CATH40 `blastx` ONT 5% fs** (500q) | 4.36 s / 3.78 GB | **3.69 s / 7.30 GB** | **1.18×** | 0.1977 / 0.6949 | **0.1985 / 0.6965** |
+| ***Sulfolobus* CDS vs. 558k** (2,317q) | 47.98 s / 10.32 GB | **43.44 s / 15.62 GB** | **1.10×** | 1,562 (0.6741) | **1,570 (0.6776)** |
+| ***Synechocystis* 300 bp vs. 558k** (1,000q) | 7.93 s / 9.54 GB | **8.00 s / 10.13 GB** | 0.99× | 542 (0.5420) | **546 (0.5460)** |
+| ***Synechocystis* 5% fs vs. 558k** (1,000q) | 22.33 s / 10.26 GB | **20.59 s / 15.48 GB** | **1.08×** | 543 (0.5430) | **541 (0.5410)** |
+| ***M. pneumoniae* Code 4 vs. 558k** (724q) | 18.97 s / 10.44 GB | **17.44 s / 12.31 GB** | **1.09×** | 431 (0.5953) | **434 (0.5994)** |
+| **Dev EVE Contigs** (1,500q → 4,542t) | 125.71 s / 4.01 GB | **116.60 s / 7.53 GB** | **1.08×** | DP 21.71 s | **DP 10.64 s (2.04×)** |
+| **5,000-Protein `makedb`** | 8.47 s / 3.49 GB | **7.67 s / 7.15 GB** | **1.10×** | 590 seq/s | **652 seq/s** |
+| **Peak Host RAM (`VmHWM`)** | 10,785.3 MB | **9,523.3 MB** | **-11.7%** | — | **-1,262.0 MB** |
 
 ### Fast CPU Mode (`--fast`) Matched 32-Thread CPU Shootout (558k Swiss-Prot, `-e 1e-3 -k 500`, `MALLOC_ARENA_MAX=4`, Zero GPU)
 
@@ -104,7 +130,7 @@ Default PARALLAX v0.16.0 ran on 1× NVIDIA H100 GPU + 16–32 CPU threads (paire
 | **Blind-2 Chr III Pure EVEs** | AUPRC / Rec@1e-5 / FP per Mb / Cov | DIAMOND `-F 15`: 0.8800 / 0.840 / 0.000 / 0.818 | 0.9154 / 0.8400 / 0.0000 / 0.9767 | **0.9115 / 0.8400 / 0.0000** / 0.9767 |
 | **Blind-3 *S. pombe*** (1,000 genes, excl. self) | Disc@1e-5 / `qcovhsp` | DIAMOND `-F 15`: 0.630 / 0.762 | 0.6380 / 0.7730 | **0.6370** / 0.7727 *(558k Swiss-Prot)* |
 | **Blind-4 Viral Genomes** (500 genomes) | Disc@1e-5 / `qcovhsp` | DIAMOND `-F 15`: 0.806 / 0.835 | 0.8160 / 0.8376 | **0.8120** / 0.8404 *(558k Swiss-Prot)* |
-| **10,000q Scale Throughput** (558k Swiss-Prot) | Queries / s | MMseqs2 `-s 7.5`: 232.9 | 121.4 *(82.4 s)* | **98.8** *(101.2 s)* |
+| **10,000q Scale Throughput** (558k Swiss-Prot) | Queries / s | MMseqs2 `-s 7.5`: 232.9 | 121.4 *(82.4 s)* | **98.8** *(101.2 s; v0.17.0: 1.87× warm speedup vs. v0.16.1 in table above)* |
 
 ### Null Calibration & Invariance Summary (v0.16.0)
 
@@ -120,7 +146,7 @@ Default PARALLAX v0.16.0 ran on 1× NVIDIA H100 GPU + 16–32 CPU threads (paire
 | **10 Matched Standard Nulls vs. Dev 11,676t** (E ≤ 0.1 min / max / 1e-5) | 10 / 32 / 0 *(0.11–0.34×)* | **9 / 30 / 0** *(0.09–0.32×)* |
 | **Human Intergenic DNA vs. 5k CATH40** (E ≤ 1e-3 / 1e-5) | 30 / 16 | **28 / 16** *(0.1: 58)* |
 | **Long Queries ≥1,000 AA (400q) & Tiny 100t DB (2,000q)** (E ≤ 0.1) | 42 / 76 | **39 / 50** *(0 at E ≤ 1e-5)* |
-| **Target-shuffle / Query-shuffle / RevComp / CPU-CUDA DP** (flips) | 0 / 0 / 0 / 0 | **0 / 0 / 0 / 0** *(plus 1b == 4b == 4b shuf: 0 / 6,534 flips!)* |
+| **Target-shuffle / Query-shuffle / RevComp / CPU-CUDA DP** (flips) | 0 / 0 / 0 / 0 | **0 / 0 / 0 / 0** *(v0.17.0 multi-block: 480/480 & Jaccard 1.0000 fixed-encoding; re-indexed 45k-AA GPU bp Jaccard 1.000 [3 drifts], bx_mc Jaccard 0.989 [4 drifts])* |
 
 ---
 
@@ -183,9 +209,9 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
 <details>
 <summary>Fixed Algorithmic Constants Audit (Open Empirical Constants)</summary>
 
-- **Default ProstT5 mode (3 open empirical constants; `same_gene_span` retired in v0.16.0):** AA Bartlett hinge (2.05 nats), repeat scale/lag (14.0 / 8), and 3Di comp-bias (−0.60 / 0.95 / 20). `same_gene_span` (15,000 nt) was replaced in v0.16.0 by the exact RVQ-aware Gotoh positivity bound (`gotoh_nt_per_target_aa`), and `univ_pq_fr_v12.npz` is calibration-derived (`dev_sprot50k`, zero-leakage filtered). Retrieval caps (live `blastx` dense cap `SPARSE_TOP_K = 128` [64/128/256 -> 0.5453/0.5531/0.5611, 0 decoy/null shift], `blastp` dense cap 256 [inactive at default `-k 500`], and sub-window budget `2 × SPARSE_TOP_K` with floor 8) are verified smooth across 0.5×–2× C3 sweeps (dead `DENSE_TOP_K = 48` removed). `c_cal = 0.6901` and `w_3di_max = 0.7212` are calibration-derived (`dev_sprot50k.faa`, `n_targets_sample = 2,000`).
-- **Fast CPU mode (`--fast`, 4 open sensitive prefilter knobs):** `FAST_N_SHAPES = 6`, `FAST_MIN_UNGAP = 28`, `S7_SINGLE = 26`, and `S7_WEAK = 18` (`FAST_DIAG_WIN = 48` is flat across 24–96); `alp_fast_b62.json` is calibration-derived via conditional Gumbel MLE (`h_entropy` 0.38, `K_rev` half of `K0` for 2-strand `blastx`).
-- **Fixed `--fast` constants:** BLOSUM62 (11, 1, F=15, stop -4), 6 spaced seeds (`FAST_N_SHAPES = 6`), two-hit diagonal window 48 AA (`FAST_DIAG_WIN = 48`, flat 24–96), seed score floors 18 / 26 (`S7_WEAK` / `S7_SINGLE`), min ungapped 28 (flat below), X-drop 16 (flat), base shortlist 128 (extended via Karlin–Altschul ungapped E-values to `-k`), half-band 48, DNA overlapping window 12,000 nt / stride 9,000 nt (proteins un-windowed), and Layer-2 pre-screen 1.25×.
+- **Default ProstT5 mode (1 open empirical constant; 2 retired in v0.17.0):** 3Di composition-bias floor (−0.60 / 0.95 / 20). The AA Bartlett hinge (2.05 nats) and repeat scale/lag (14.0 / 8) were replaced in v0.17.0 by the Andrews AR(1) plug-in bandwidth Fejer-Bartlett long-run variance (`tau_LR`), and `same_gene_span` (15,000 nt) was replaced in v0.16.0 by the RVQ-aware Gotoh positivity bound (`gotoh_nt_per_target_aa`). `univ_pq_fr_v12.npz`, `c_cal = 0.6901`, and `w_3di_max = 0.7212` are calibration-derived (`dev_sprot50k`, zero-leakage filtered). Surviving fixed default retrieval & prefilter budgets verified smooth across 0.5×–2× sweeps (extended adaptively up to `-k` on both 1-block and multi-block databases): `SPARSE_TOP_K = 128`, `blastp` dense cap 256, sub-window budget `2 × SPARSE_TOP_K` with floor 8, and ungapped prefilter minimum score `4.2` (`MIN_UNGAPPED_SCORE`). Additional fixed default prefilter constants not perturbed in the 0.5×–2× sweep: ungapped X-drop `5.5` (`engine.py`) and screening parameters `2.8`, `60`, `180`, `0.65` (`prefilter.py`).
+- **Fast CPU mode (`--fast`, 1 open sensitive prefilter knob; 3 retired in v0.17.0):** `FAST_N_SHAPES = 6`. In v0.17.0, `S7_WEAK`, `S7_SINGLE`, and `FAST_MIN_UNGAP` were retired and replaced by the Karlin-Altschul zero-log-odds R11 seed boundary (`derive_r11_zero_llr_seed_score`); `alp_fast_b62.json` is calibration-derived via conditional Gumbel MLE. Surviving flat/structural `--fast` constants: BLOSUM62 (11, 1, F=15, stop −4), two-hit diagonal window `FAST_DIAG_WIN = 48` AA (flat 24–96), X-drop 16 (flat), base shortlist 128 (extended via Karlin–Altschul ungapped E-values to `-k`), half-band 48, DNA overlapping windows 12,000 nt / 9,000 nt stride (proteins un-windowed), and Layer-2 pre-screen 1.25×.
+- **Total open empirical constants across all modes:** 2 (down from 7 in v0.16.1).
 
 </details>
 
@@ -209,7 +235,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.16.1},
+  version = {0.17.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

@@ -3,7 +3,7 @@
 - Imports strictly Python stdlib + numpy + ctypes (zero torch, transformers, or numba).
 - Reuses `t_aa.npy` directly from any full ProstT5 `.pxdb` index with zero rebuild, or builds
   lightweight `aa_only` `.pxdb` indexes (~1.08 B/res, ~220 MB for Swiss-Prot in seconds).
-- Portable C++/OpenMP native engine (`libparallax_seqcpu`, ABI v6): runtime CPUID AVX2 Farrar
+- Portable C++/OpenMP native engine (`libparallax_seqcpu`, ABI v7): runtime CPUID AVX2 Farrar
   16-wide striped SW on x86_64 with exact bit-identical scalar fallback on ARM64 / non-AVX2 hosts.
 - Bounded query-chunk streaming + overlapping windowing for long contigs/chromosomes.
 - Exact two-sided symmetric BLOSUM62 Layer-2 MGF (`libparallax_arrays`, `has_rvq=0`) plus
@@ -30,17 +30,42 @@ import numpy as np
 
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 6
+SEQCPU_ABI_VERSION = 7
 FAST_GO = 11
 FAST_GE = 1
 FAST_FS = 15
 FAST_STOP_PEN = -4
 HALFBIT_TO_NAT = math.log(2.0) / 2.0
+_FAST_SEED_WEIGHT = 7
+_AA_TO_R11_NP = np.array([6, 9, 3, 3, 1, 7, 10, 0, 2, 0, 0, 4, 8, 4, 2, 5, 5, 0, 1, 1], dtype=np.int32)
+
+
+def _derive_r11_zero_llr_seed_score() -> int:
+    """Exact Karlin-Altschul conditional zero-log-odds boundary for a single R11 weight-7 seed:
+    S_w^* = ceil((w / lambda_u) * ln(P_alt(R11_1) / P_null(R11_1))), zero empirical constants.
+    """
+    pi = AA_BG_PROBS.astype(np.float64)
+    pi = pi / float(np.sum(pi))
+    b62_hb = np.rint(BLOSUM62_NATS[:20, :20].astype(np.float64) / HALFBIT_TO_NAT)
+    lo, hi = 1e-4, 1.0
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        if float(np.sum((pi[:, None] * pi[None, :]) * np.exp(mid * b62_hb))) > 1.0:
+            hi = mid
+        else:
+            lo = mid
+    lam_u = 0.5 * (lo + hi)
+    p0 = pi[:, None] * pi[None, :]
+    same_cls = (_AA_TO_R11_NP[:, None] == _AA_TO_R11_NP[None, :])
+    p_nul = float(np.sum(p0[same_cls]))
+    p_alt = float(np.sum((p0 * np.exp(lam_u * b62_hb))[same_cls]))
+    return int(math.ceil((float(_FAST_SEED_WEIGHT) / lam_u) * math.log(p_alt / p_nul)))
+
 
 # Balanced R11 weight-7 spaced-seed parameters (single `--fast` operating point)
 FAST_N_SHAPES = 6
 FAST_DIAG_WIN = 48
-FAST_MIN_UNGAP = 28
+FAST_MIN_UNGAP = _derive_r11_zero_llr_seed_score()
 FAST_XDROP = 16
 FAST_TOP_K = 128
 FAST_HALF_BAND = 48
@@ -776,7 +801,6 @@ def _search_chunk(
         k_ev_l2 = ev_l2[keep2]
         k_bits_l2 = np.maximum(0.0, (ex_l2[keep2] - log_k0) * inv_ln2)
         del s_pq, s_pt, s_po, s_pl, s_sc, pqp, ptp, p_areas, nom_idx, lam_ratio, ex_l2, ev_l2
-        best_qt: dict[tuple[int, int], tuple[float, float, int]] = {}
 
         _ln2 = math.log(2.0)
         _hb_f32 = np.float32(0.34657359027997264)
@@ -788,13 +812,14 @@ def _search_chunk(
         k_scale = K0 * k_ar
         del k_q_lens, k_t_lens, k_lr, k_ar
 
-        def _compute_stop_scores(
+        def _compute_stop_scores_vec(
             w_idx: np.ndarray,
-            w_qi: np.ndarray,
-            w_pt: np.ndarray,
             mu_rev: np.ndarray,
             eff_lam: np.ndarray,
             scale_w: np.ndarray,
+            has_prev: np.ndarray | None,
+            prev_ev_a: np.ndarray | None,
+            prev_bs_a: np.ndarray | None,
         ) -> np.ndarray:
             sc_fwd_w = k_sc[w_idx]
             W = len(w_idx)
@@ -806,36 +831,26 @@ def _search_chunk(
                     np.minimum(700.0, np.log(np.maximum(1.0, scale_w / evalue))),
                     -1.0,
                 )
-            has_prev = np.zeros(W, dtype=np.bool_)
-            prev_ev_a = np.empty(W, dtype=np.float64)
-            prev_bs_a = np.empty(W, dtype=np.float64)
-            if best_qt:
-                for j in range(W):
-                    prev = best_qt.get((int(w_qi[j]), int(w_pt[j])))
-                    if prev is None:
-                        continue
-                    has_prev[j] = True
-                    pe, pb = prev[0], prev[1]
-                    prev_ev_a[j] = pe
-                    prev_bs_a[j] = pb
-                    sc_a = float(scale_w[j])
-                    if pe <= 0.0:
-                        rp = max(700.0, log_k0 + pb * _ln2)
-                    elif sc_a > pe:
-                        tp = math.log(sc_a / pe)
-                        rp = 700.0 if tp > 700.0 else tp
-                    elif sc_a == pe:
-                        rp = max(0.0, log_k0 + pb * _ln2)
-                    else:
-                        rp = -1.0
-                    if rp > req_ex[j]:
-                        req_ex[j] = rp
+            any_prev = (has_prev is not None) and bool(np.any(has_prev))
+            if any_prev:
+                hp = has_prev
+                pe = prev_ev_a[hp]; pb = prev_bs_a[hp]; sc_a = scale_w[hp]
+                rp = np.full(len(pe), -1.0, dtype=np.float64)
+                m_z = pe <= 0.0
+                if np.any(m_z):
+                    rp[m_z] = np.maximum(700.0, log_k0 + pb[m_z] * _ln2)
+                m_gt = (~m_z) & (sc_a > pe)
+                if np.any(m_gt):
+                    rp[m_gt] = np.minimum(700.0, np.log(sc_a[m_gt] / pe[m_gt]))
+                m_eq = (~m_z) & (~m_gt) & (sc_a == pe)
+                if np.any(m_eq):
+                    rp[m_eq] = np.maximum(0.0, log_k0 + pb[m_eq] * _ln2)
+                req_ex[hp] = np.maximum(req_ex[hp], rp)
             valid = (req_ex >= 0.0) & (eff_lam > 0.0)
             req_sc = np.where(valid, req_ex / np.maximum(eff_lam, 1e-30), 0.0)
             rev_lim = mu_rev + np.maximum(0.0, sc_fwd_w - req_sc)
             valid = valid & np.isfinite(rev_lim) & (rev_lim < 2.0e9 * HALFBIT_TO_NAT)
             s_stop = np.where(valid, np.maximum(1.0, np.ceil(rev_lim / HALFBIT_TO_NAT)), 0.0).astype(np.int32)
-            # Certify against exact float32->float64 pipeline so early stop never changes any output bit.
             chk = np.nonzero(s_stop > 0)[0]
             while len(chk) > 0:
                 sc_rev_c = (s_stop[chk].astype(np.float32) * _hb_f32).astype(np.float64)
@@ -843,7 +858,7 @@ def _search_chunk(
                 ex_c = eff_lam[chk] * sc_corr_c
                 ev_c = _clamped_exp_ev(scale_w[chk], ex_c)
                 still_wins = ev_c <= evalue
-                if best_qt:
+                if any_prev:
                     hp_c = has_prev[chk]
                     if np.any(hp_c):
                         bs_c = np.maximum(0.0, (ex_c - log_k0) * inv_ln2)
@@ -861,16 +876,15 @@ def _search_chunk(
                 chk = ok
             return np.ascontiguousarray(s_stop, dtype=np.int32)
 
-        def _eval_l3_wave(w_idx: np.ndarray) -> int:
+        def _run_l3_rev(w_idx: np.ndarray, has_prev=None, prev_ev_a=None, prev_bs_a=None):
             w_pq = np.ascontiguousarray(k_pq[w_idx], dtype=np.int32)
             w_pt = np.ascontiguousarray(k_pt[w_idx], dtype=np.int32)
             w_po = np.ascontiguousarray(k_po[w_idx], dtype=np.int32)
             w_pl = np.ascontiguousarray(k_pl[w_idx], dtype=np.int32)
-            w_qi = k_qi_all[w_idx]
             mu_rev = k_mu_rev[w_idx]
             eff_lam = k_eff_lam[w_idx]
             scale_w = k_scale[w_idx]
-            w_stop = _compute_stop_scores(w_idx, w_qi, w_pt, mu_rev, eff_lam, scale_w)
+            w_stop = _compute_stop_scores_vec(w_idx, mu_rev, eff_lam, scale_w, has_prev, prev_ev_a, prev_bs_a)
             sc_rev = np.empty(len(w_idx), dtype=np.float32)
             lib.fast_cpu_sw_b62_batch_stop(
                 len(w_idx), _ptr(w_pq), _ptr(w_pt), _ptr(w_po), _ptr(w_pl), _ptr(q_offsets), _ptr(q_aa_flat), q_stride,
@@ -881,65 +895,84 @@ def _search_chunk(
             sc_corr = np.maximum(0.0, k_sc[w_idx] - excess_rev)
             ev_f = _clamped_exp_ev(scale_w, eff_lam * sc_corr)
             bs_f = np.maximum(0.0, (eff_lam * sc_corr - log_k0) * inv_ln2)
-            pass_w = np.nonzero(ev_f <= evalue)[0]
-            for j in pass_w:
-                idx_p = int(w_idx[j])
-                qi = int(strand_to_q[k_pq[idx_p]])
-                ti = int(k_pt[idx_p])
-                ev_v = float(ev_f[j])
-                bs_v = float(bs_f[j])
-                key = (qi, ti)
-                prev = best_qt.get(key)
-                if prev is None or ev_v < prev[0] or (ev_v == prev[0] and bs_v > prev[1]):
-                    best_qt[key] = (ev_v, bs_v, idx_p)
-            return len(pass_w)
+            return ev_f, bs_f
 
         if is_prot or len(keep2) <= 1:
-            n_surv_total += _eval_l3_wave(np.arange(len(keep2), dtype=np.int64))
+            w_all = np.arange(len(keep2), dtype=np.int64)
+            ev_f, bs_f = _run_l3_rev(w_all)
+            pass_w = np.nonzero(ev_f <= evalue)[0]
+            n_surv_total += len(pass_w)
+            t_ev += time.perf_counter() - te0
+            if len(pass_w) == 0:
+                del t_aa
+                continue
+            tb0 = time.perf_counter()
+            if len(pass_w) > 1:
+                p_qi = k_qi_all[pass_w].astype(np.int64)
+                p_ti = k_pt[pass_w].astype(np.int64)
+                ord_p = np.lexsort((-bs_f[pass_w], ev_f[pass_w], p_ti, p_qi))
+                p_keys = (p_qi[ord_p] << 32) | p_ti[ord_p]
+                u_mask = np.empty(len(ord_p), dtype=bool); u_mask[0] = True
+                u_mask[1:] = p_keys[1:] != p_keys[:-1]
+                best_j = pass_w[ord_p[u_mask]]
+            else:
+                best_j = pass_w
+            f_qi = k_qi_all[best_j].astype(np.int32)
+            f_ti = k_pt[best_j].astype(np.int32)
+            f_ev = ev_f[best_j]
+            f_bits = bs_f[best_j]
+            f_k = best_j.astype(np.int64)
         else:
-            # Exact wave-batched branch-and-bound: since sc_corr <= k_sc, ev_final >= ev_l2 and bits_final <= bits_l2.
-            _k_qi = strand_to_q[k_pq].astype(np.int64)
+            # 100% vectorized wave-batched branch-and-bound (zero Python dict loops -> bit-exact!)
+            _k_qi = k_qi_all.astype(np.int64)
             _k_ti = k_pt.astype(np.int64)
             _ord = np.lexsort((-k_bits_l2, k_ev_l2, _k_ti, _k_qi))
             _keys = (_k_qi[_ord] << 32) | _k_ti[_ord]
             starts = np.concatenate(([0], np.nonzero(_keys[1:] != _keys[:-1])[0] + 1))
             ends = np.concatenate((starts[1:], [len(_ord)]))
+            G = len(starts)
+            g_has = np.zeros(G, dtype=np.bool_)
+            g_ev = np.full(G, np.inf, dtype=np.float64)
+            g_bs = np.full(G, -np.inf, dtype=np.float64)
+            g_idx = np.full(G, -1, dtype=np.int64)
             pos = starts.copy()
-            active = np.arange(len(starts), dtype=np.int64)
+            active = np.arange(G, dtype=np.int64)
             while len(active) > 0:
                 w_idx = _ord[pos[active]]
-                n_surv_total += _eval_l3_wave(w_idx)
+                ev_f, bs_f = _run_l3_rev(w_idx, g_has[active], g_ev[active], g_bs[active])
+                pass_m = ev_f <= evalue
+                n_surv_total += int(pass_m.sum())
+                if np.any(pass_m):
+                    pm_i = np.nonzero(pass_m)[0]
+                    ag = active[pm_i]
+                    ew = ev_f[pm_i]; bw = bs_f[pm_i]; iw = w_idx[pm_i]
+                    better = (~g_has[ag]) | (ew < g_ev[ag]) | ((ew == g_ev[ag]) & (bw > g_bs[ag]))
+                    if np.any(better):
+                        bg = ag[better]
+                        g_has[bg] = True
+                        g_ev[bg] = ew[better]
+                        g_bs[bg] = bw[better]
+                        g_idx[bg] = iw[better]
                 pos[active] += 1
-                next_active = []
-                for g in active.tolist():
-                    p_g = int(pos[g])
-                    if p_g >= int(ends[g]):
-                        continue
-                    c_idx = int(_ord[p_g])
-                    prev = best_qt.get((int(_k_qi[c_idx]), int(_k_ti[c_idx])))
-                    if prev is None or k_ev_l2[c_idx] < prev[0] or (k_ev_l2[c_idx] == prev[0] and k_bits_l2[c_idx] > prev[1]):
-                        next_active.append(g)
-                active = np.asarray(next_active, dtype=np.int64)
+                more = pos[active] < ends[active]
+                if not np.any(more):
+                    break
+                cand_g = active[more]
+                c_idx = _ord[pos[cand_g]]
+                keep_g = (~g_has[cand_g]) | (k_ev_l2[c_idx] < g_ev[cand_g]) | ((k_ev_l2[c_idx] == g_ev[cand_g]) & (k_bits_l2[c_idx] > g_bs[cand_g]))
+                active = cand_g[keep_g]
 
-        t_ev += time.perf_counter() - te0
-        if not best_qt:
-            del t_aa
-            continue
-
-        tb0 = time.perf_counter()
-        n_surv = len(best_qt)
-        f_qi = np.empty(n_surv, dtype=np.int32)
-        f_ti = np.empty(n_surv, dtype=np.int32)
-        f_ev = np.empty(n_surv, dtype=np.float64)
-        f_bits = np.empty(n_surv, dtype=np.float64)
-        f_k = np.empty(n_surv, dtype=np.int64)
-        for s_i, ((qi_v, ti_v), (ev_v, bs_v, idx_p)) in enumerate(best_qt.items()):
-            f_qi[s_i] = qi_v
-            f_ti[s_i] = ti_v
-            f_ev[s_i] = ev_v
-            f_bits[s_i] = bs_v
-            f_k[s_i] = idx_p
-        best_qt.clear()
+            t_ev += time.perf_counter() - te0
+            won = np.nonzero(g_has)[0]
+            if len(won) == 0:
+                del t_aa
+                continue
+            tb0 = time.perf_counter()
+            f_k = g_idx[won]
+            f_qi = k_qi_all[f_k].astype(np.int32)
+            f_ti = k_pt[f_k].astype(np.int32)
+            f_ev = g_ev[won]
+            f_bits = g_bs[won]
 
         cap_lim = max_target_seqs if not allow_multi_target_per_window else max(max_target_seqs, Nt)
         sel = _select_traceback_order(f_qi, f_ti, f_ev, f_bits, cap_lim)
@@ -1239,26 +1272,28 @@ def fast_tblastn(
         # A_tn uses (q=protein_aa,   t=subject_nt/3, db=S_tot_aa, N=N_subj).
         # Result: ev_tn = K0 * A_tn * exp(-eff_lam * sc_corr) — completely independent of unrelated query proteins!
         by_q: dict[str, list[tuple[float, float, str, str]]] = {}
-        for ln in raw_tsv.read_text().splitlines():
-            if not ln.strip():
-                continue
-            c = ln.split("\t")
-            ev_bx_s, bs_x, s_id, q_id, pid, alen, mm, go, ss, se, qs, qe, _, bs_s, slen_nt_s, qlen_aa_s, fr = c
-            q_aa = max(1.0, float(int(qlen_aa_s)))
-            s_aa = max(1.0, float(int(slen_nt_s) // 3))
-            a_bx = float(_pair_bonferroni_area_vec(np.array([s_aa]), np.array([q_aa]), float(q_tot_aa), n_q_prot, K0, h_ent, False)[0])
-            a_tn = float(_pair_bonferroni_area_vec(np.array([q_aa]), np.array([s_aa]), float(s_tot_aa), n_subj, K0, h_ent, False)[0])
-            ev_tn = float(ev_bx_s) * (a_tn / max(1e-30, a_bx))
-            if ev_tn > evalue:
-                continue
-            qcov = 100.0 * (abs(int(qe) - int(qs)) + 1) / max(1, int(qlen_aa_s))
-            rd = {
-                "qseqid": q_id, "sseqid": s_id, "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
-                "qstart": qs, "qend": qe, "sstart": ss, "send": se,
-                "evalue": f"{ev_tn:.2e}", "bitscore": bs_s,
-                "qlen": qlen_aa_s, "slen": slen_nt_s, "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": fr,
-            }
-            by_q.setdefault(q_id, []).append((ev_tn, -float(bs_x), s_id, _format_hit_row(cols, rd)))
+        with open(raw_tsv, "rt") as _raw_fh:
+            for ln in _raw_fh:
+                ln = ln.rstrip("\r\n")
+                if not ln.strip():
+                    continue
+                c = ln.split("\t")
+                ev_bx_s, bs_x, s_id, q_id, pid, alen, mm, go, ss, se, qs, qe, _, bs_s, slen_nt_s, qlen_aa_s, fr = c
+                q_aa = max(1.0, float(int(qlen_aa_s)))
+                s_aa = max(1.0, float(int(slen_nt_s) // 3))
+                a_bx = float(_pair_bonferroni_area_vec(np.array([s_aa]), np.array([q_aa]), float(q_tot_aa), n_q_prot, K0, h_ent, False)[0])
+                a_tn = float(_pair_bonferroni_area_vec(np.array([q_aa]), np.array([s_aa]), float(s_tot_aa), n_subj, K0, h_ent, False)[0])
+                ev_tn = float(ev_bx_s) * (a_tn / max(1e-30, a_bx))
+                if ev_tn > evalue:
+                    continue
+                qcov = 100.0 * (abs(int(qe) - int(qs)) + 1) / max(1, int(qlen_aa_s))
+                rd = {
+                    "qseqid": q_id, "sseqid": s_id, "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
+                    "qstart": qs, "qend": qe, "sstart": ss, "send": se,
+                    "evalue": f"{ev_tn:.2e}", "bitscore": bs_s,
+                    "qlen": qlen_aa_s, "slen": slen_nt_s, "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": fr,
+                }
+                by_q.setdefault(q_id, []).append((ev_tn, -float(bs_x), s_id, _format_hit_row(cols, rd)))
 
         fout, close = _open_text_out(out_tsv)
         n_rows = 0
@@ -1337,38 +1372,40 @@ def fast_tblastx(
             _exact_prefix=True,
         )
         best: dict[tuple[str, str], tuple[float, float, str]] = {}
-        for ln in raw_tsv.read_text().splitlines():
-            if not ln.strip():
-                continue
-            c = ln.split("\t")
-            ev_x, bs_x, q_id, syn_id, pid, alen, mm, go, qs, qe, ss_aa_s, se_aa_s, ev_s, bs_s, qlen_s, _, qfr = c
-            meta = frame_meta.get(syn_id)
-            if meta is None:
-                continue
-            orig_s, s_nt, s_rc, f_i = meta
-            ts0 = int(ss_aa_s) - 1
-            te0 = int(se_aa_s) - 1
-            if not s_rc:
-                sstart_nt = f_i + ts0 * 3 + 1
-                send_nt = min(s_nt, f_i + te0 * 3 + 3)
-                sfr = f"+{f_i + 1}"
-            else:
-                sstart_nt = s_nt - (f_i + ts0 * 3)
-                send_nt = max(1, s_nt - (f_i + te0 * 3 + 2))
-                sfr = f"-{f_i + 1}"
-            qlen_i = int(qlen_s)
-            qcov = 100.0 * (abs(int(qe) - int(qs)) + 1) / max(1, qlen_i)
-            ev = float(ev_x); bs = float(bs_x)
-            rd = {
-                "qseqid": q_id, "sseqid": orig_s, "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
-                "qstart": qs, "qend": qe, "sstart": sstart_nt, "send": send_nt,
-                "evalue": ev_s, "bitscore": bs_s, "qlen": qlen_s, "slen": s_nt,
-                "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": f"{qfr}/{sfr}",
-            }
-            key = (q_id, orig_s)
-            prev = best.get(key)
-            if prev is None or ev < prev[0] or (ev == prev[0] and bs > prev[1]):
-                best[key] = (ev, bs, _format_hit_row(cols, rd))
+        with open(raw_tsv, "rt") as _raw_fh:
+            for ln in _raw_fh:
+                ln = ln.rstrip("\r\n")
+                if not ln.strip():
+                    continue
+                c = ln.split("\t")
+                ev_x, bs_x, q_id, syn_id, pid, alen, mm, go, qs, qe, ss_aa_s, se_aa_s, ev_s, bs_s, qlen_s, _, qfr = c
+                meta = frame_meta.get(syn_id)
+                if meta is None:
+                    continue
+                orig_s, s_nt, s_rc, f_i = meta
+                ts0 = int(ss_aa_s) - 1
+                te0 = int(se_aa_s) - 1
+                if not s_rc:
+                    sstart_nt = f_i + ts0 * 3 + 1
+                    send_nt = min(s_nt, f_i + te0 * 3 + 3)
+                    sfr = f"+{f_i + 1}"
+                else:
+                    sstart_nt = s_nt - (f_i + ts0 * 3)
+                    send_nt = max(1, s_nt - (f_i + te0 * 3 + 2))
+                    sfr = f"-{f_i + 1}"
+                qlen_i = int(qlen_s)
+                qcov = 100.0 * (abs(int(qe) - int(qs)) + 1) / max(1, qlen_i)
+                ev = float(ev_x); bs = float(bs_x)
+                rd = {
+                    "qseqid": q_id, "sseqid": orig_s, "pident": pid, "length": alen, "mismatch": mm, "gapopen": go,
+                    "qstart": qs, "qend": qe, "sstart": sstart_nt, "send": send_nt,
+                    "evalue": ev_s, "bitscore": bs_s, "qlen": qlen_s, "slen": s_nt,
+                    "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": f"{qfr}/{sfr}",
+                }
+                key = (q_id, orig_s)
+                prev = best.get(key)
+                if prev is None or ev < prev[0] or (ev == prev[0] and bs > prev[1]):
+                    best[key] = (ev, bs, _format_hit_row(cols, rd))
 
         by_q: dict[str, list[tuple[float, float, str, str]]] = {}
         for (q_id, s_id), (ev, bs, line) in best.items():

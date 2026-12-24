@@ -710,7 +710,7 @@ def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
     from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 6
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 7
 
     # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
     ha = fc._load_host_arrays_lib()
@@ -970,7 +970,7 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 6
+    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 7
 
     # 1. AVX2 vs scalar bit-exactness with tight, exact, loose, and disabled (0) stop_scores
     rng = np.random.default_rng(202612)
@@ -1074,7 +1074,7 @@ def test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance(tmp_path):
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == 6
+    assert lib.parallax_seqcpu_abi_version() == 7
     assert fc.FAST_N_SHAPES == 6
     assert fc.FAST_DIAG_WIN == 48
 
@@ -1148,7 +1148,7 @@ def test_v0150_compact_address_regimes_spill_and_direct_c_guards():
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 6
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 7
     ptr = fc._ptr
 
     t_aa = np.array([7, 9, 10, 17, 4, 18, 19, 8, 14, 2, 3, 11, 13, 15, 16, 0, 5, 12, 1, 6], dtype=np.uint8)
@@ -1646,3 +1646,30 @@ def test_fast_translated_rescoring_uses_unrounded_evalues(tmp_path):
     got = [ln.split("\t")[1] for ln in tx.read_text().splitlines()]
     assert len(got) > 300
     assert got == want
+
+
+def test_pr27_fast_tblastn_unrounded_bitscore_tiebreak(monkeypatch, tmp_path):
+    """PR #27 follow-up: kill the m2_tblastn_rounded_bs mutant where two tblastn hits share identical
+    exact E-value and identical 1-decimal formatted bitscore ('50.0') but differ in unrounded bitscore."""
+    import parallax.fast_cpu as fc
+
+    q_fa = tmp_path / "q.faa"
+    q_fa.write_text(">p1\n" + "M" * 60 + "\n")
+    s_fa = tmp_path / "s.fna"
+    s_fa.write_text(">s_aaa\n" + "ATG" * 60 + "\n>s_zzz\n" + "ATG" * 60 + "\n")
+    out = tmp_path / "out.tsv"
+
+    def _fake_fast_search(subj_fa, idx_dir, out_tsv, **kwargs):
+        assert kwargs.get("_exact_prefix") is True
+        rows = [
+            f"{1e-6!r}\t{49.96!r}\ts_aaa\tp1\t90.00\t50\t5\t0\t1\t150\t1\t50\t1.00e-06\t50.0\t180\t60\t+1\n",
+            f"{1e-6!r}\t{50.04!r}\ts_zzz\tp1\t90.00\t50\t5\t0\t1\t150\t1\t50\t1.00e-06\t50.0\t180\t60\t+1\n",
+        ]
+        Path(out_tsv).write_text("".join(rows))
+        return {"n_rows": 2}
+
+    monkeypatch.setattr(fc, "fast_search", _fake_fast_search)
+    fc.fast_tblastn(q_fa, s_fa, out_tsv=out, evalue=10.0, max_target_seqs=1, quiet=True)
+    lines = [l for l in out.read_text().splitlines() if l.strip()]
+    assert len(lines) == 1
+    assert lines[0].split("\t")[1] == "s_zzz"

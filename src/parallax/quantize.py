@@ -7,7 +7,7 @@ import torch
 
 def fit_rvq_4x16(residuals: np.ndarray, n_iters: int = 25, seed: int = 42, device: str = "cuda") -> np.ndarray:
     """Fit 4-stage x 16-centroid Residual Vector Quantizer on (N, 20) float32 residuals."""
-    dev = torch.device(device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu")
+    dev = torch.device(device if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
     N = residuals.shape[0]
     rng = np.random.default_rng(seed)
     if N > 400_000:
@@ -36,7 +36,7 @@ def fit_rvq_4x16(residuals: np.ndarray, n_iters: int = 25, seed: int = 42, devic
 @torch.no_grad()
 def encode_rvq_4x16(residuals: np.ndarray, codebooks: np.ndarray, device: str = "cuda", batch: int = 131_072) -> np.ndarray:
     """Pack 4 x 4-bit RVQ codes into a single uint16 per residue (2 B/res)."""
-    dev = torch.device(device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu")
+    dev = torch.device(device if (str(device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
     cb_t = torch.from_numpy(np.ascontiguousarray(codebooks, dtype=np.float32)).to(dev)
     N = residuals.shape[0]
     out = np.empty(N, dtype=np.uint16)
@@ -105,7 +105,7 @@ def fit_pq60(
         return cb
     n_fit = min(N, 120_000)
     idx_sub = np.linspace(0, N - 1, n_fit, dtype=np.int64) if N > n_fit else np.arange(N, dtype=np.int64)
-    use_gpu = device.startswith("cuda") and torch.cuda.is_available()
+    use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device if use_gpu else "cpu")
     x_cpu = np.ascontiguousarray(emb_ord[idx_sub], dtype=np.float32).reshape(n_fit, M, ds)
     x_m_cpu = np.ascontiguousarray(x_cpu.transpose(1, 0, 2), dtype=np.float32)  # (M, n_fit, ds)
@@ -143,7 +143,7 @@ def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", 
     ds = D // M
     if N == 0:
         return np.empty((0, M), dtype=np.uint8)
-    use_gpu = device.startswith("cuda") and torch.cuda.is_available()
+    use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device if use_gpu else "cpu")
     c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
     c2 = (c_t * c_t).sum(dim=-1).unsqueeze(1)
@@ -214,7 +214,7 @@ def pq60_topk_cosine(
         return np.empty((Q, 0), dtype=np.int32), np.empty((Q, 0), dtype=np.float32)
     M = int(centroids.shape[0])
     ds = D // M
-    use_gpu = device.startswith("cuda") and torch.cuda.is_available()
+    use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device if use_gpu else "cpu")
     c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
 
@@ -261,22 +261,25 @@ def pq60_topk_windows_cosine(
     centroids: np.ndarray,
     top_k: int,
     device: str = "cuda",
-) -> np.ndarray:
+    return_scores: bool = False,
+):
     """Memory-bounded asymmetric PQ top-K per DNA window, taking max over 3 reading frames."""
     W, _, D = win_emb_c.shape
     N = t_codes_u8.shape[0]
     K = min(int(top_k), N)
     if W == 0 or K <= 0:
-        return np.empty((W, 0), dtype=np.int32)
+        e_i = np.empty((W, 0), dtype=np.int32)
+        return (e_i, np.empty((W, 0), dtype=np.float32)) if return_scores else e_i
     M = int(centroids.shape[0])
     ds = D // M
-    use_gpu = device.startswith("cuda") and torch.cuda.is_available()
+    use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device if use_gpu else "cpu")
     c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
 
     t_chunk = min(N, 262_144 if use_gpu else 65_536)
     w_chunk = max(1, min(W, (10_000_000 if use_gpu else 4_000_000) // max(1, t_chunk)))
     out_idx = np.empty((W, K), dtype=np.int32)
+    out_sc = np.empty((W, K), dtype=np.float32) if return_scores else None
     m_off = (torch.arange(M, device=dev, dtype=torch.int64) * PQ_K).unsqueeze(0)
 
     for ws in range(0, W, w_chunk):
@@ -305,4 +308,28 @@ def pq60_topk_windows_cosine(
                 best_val, pos = torch.topk(mv, k=K, dim=1)
                 best_idx = torch.gather(mi, 1, pos)
         out_idx[ws:we] = best_idx.cpu().numpy().astype(np.int32)
-    return out_idx
+        if out_sc is not None:
+            out_sc[ws:we] = best_val.cpu().numpy().astype(np.float32)
+    return (out_idx, out_sc) if return_scores else out_idx
+
+
+@torch.no_grad()
+def encode_rvq_4x16_tensor(residuals_gpu: torch.Tensor, cb_gpu: torch.Tensor, batch: int = 524_288) -> torch.Tensor:
+    """Zero-copy on-GPU RVQ 4x16 encoder returning int32 codes directly on GPU via addmm."""
+    N = int(residuals_gpu.shape[0])
+    dev = residuals_gpu.device
+    out_i32 = torch.empty(N, dtype=torch.int32, device=dev)
+    c_norm2 = (cb_gpu * cb_gpu).sum(dim=2)
+    cb_t = cb_gpu.transpose(1, 2).contiguous()
+    for s in range(0, N, batch):
+        e = min(N, s + batch)
+        rem = residuals_gpu[s:e].to(torch.float32)
+        packed = torch.zeros(e - s, dtype=torch.int32, device=dev)
+        for st in range(4):
+            scores = torch.addmm(c_norm2[st], rem, cb_t[st], beta=1.0, alpha=-2.0)
+            a = scores.argmin(dim=1)
+            packed |= (a.to(torch.int32) << (4 * st))
+            if st < 3:
+                rem = rem - cb_gpu[st][a]
+        out_i32[s:e] = packed
+    return out_i32

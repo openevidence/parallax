@@ -1,4 +1,4 @@
-// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v6)
+// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v7)
 // - Portable across Linux x86_64 (runtime CPUID AVX2 dispatch, zero global -mavx2!),
 //   Linux aarch64, and macOS Apple Silicon (exact bit-identical scalar fallback).
 // - Zero heuristics, exact NCBI BLOSUM62 half-bit arithmetic, deterministic tie-breaking.
@@ -118,6 +118,45 @@ static const int SHAPE7_OFF[MAX_SHAPES_W7][7] = {
     {0, 1, 3, 6, 7, 11, 14},
 };
 static const int SHAPE7_SPAN[MAX_SHAPES_W7] = {11, 12, 13, 14, 14, 15, 13, 15};
+static constexpr int SEED_WEIGHT_W7 = 7;
+
+// UniProtKB/Swiss-Prot empirical amino-acid background frequencies (float32-matched to tables.py AA_BG_PROBS)
+static const float AA_BG_20_F32[20] = {
+    0.0825f, 0.0138f, 0.0546f, 0.0672f, 0.0386f,
+    0.0707f, 0.0227f, 0.0591f, 0.0580f, 0.0965f,
+    0.0241f, 0.0406f, 0.0474f, 0.0393f, 0.0553f,
+    0.0665f, 0.0536f, 0.0686f, 0.0110f, 0.0292f
+};
+
+// Exact Karlin-Altschul conditional zero-log-odds boundary for a single R11 weight-7 seed:
+//   LLR(S_w | R11_w) >= 0  <=>  S_w >= ceil((w / lambda_u) * ln(P_alt(R11_1) / P_null(R11_1)))
+static inline int derive_r11_zero_llr_seed_score() {
+    double pi[20], s_pi = 0.0;
+    for (int a = 0; a < 20; ++a) s_pi += (double)AA_BG_20_F32[a];
+    for (int a = 0; a < 20; ++a) pi[a] = (double)AA_BG_20_F32[a] / s_pi;
+    double lo = 1e-4, hi = 1.0;
+    for (int it = 0; it < 64; ++it) {
+        const double mid = 0.5 * (lo + hi);
+        double mgf = 0.0;
+        for (int a = 0; a < 20; ++a)
+            for (int b = 0; b < 20; ++b)
+                mgf += pi[a] * pi[b] * std::exp(mid * (double)B62_I8[a][b]);
+        if (mgf > 1.0) hi = mid;
+        else lo = mid;
+    }
+    const double lam_u = 0.5 * (lo + hi);
+    double p_alt = 0.0, p_nul = 0.0;
+    for (int a = 0; a < 20; ++a) {
+        for (int b = 0; b < 20; ++b) {
+            if (AA_TO_R11_20[a] == AA_TO_R11_20[b]) {
+                const double p0 = pi[a] * pi[b];
+                p_nul += p0;
+                p_alt += p0 * std::exp(lam_u * (double)B62_I8[a][b]);
+            }
+        }
+    }
+    return (int)std::ceil(((double)SEED_WEIGHT_W7 / lam_u) * std::log(p_alt / p_nul));
+}
 
 
 static inline u32 mix_u32(u32 key) {
@@ -156,7 +195,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 6; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 7; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -176,62 +215,62 @@ static inline u64 pack_ords14_tag(u32 tag, u8 a0, u8 a1, u8 a2, u8 a3, u8 a4, u8
 static inline int ungapped_xdrop_s1_end(
     const u8* __restrict__ q, int qlen, int qp,
     const u8* __restrict__ t, int tlen, int tp,
-    int span, int xdrop, const int8_t b62_p22[22][22], int& out_end_tp
+    int span, int xdrop, const int8_t b62_32[1024], int& out_end_tp
 ) {
     if (span <= 0 || qp < 0 || tp < 0 || qp + span > qlen || tp + span > tlen) { out_end_tp = tp; return 0; }
     int cur = 0, best_f = 0;
-    int max_f = std::min(qlen - qp, tlen - tp);
+    const int max_f = std::min(qlen - qp, tlen - tp);
+    const u8* __restrict__ qf = q + qp;
+    const u8* __restrict__ tf = t + tp;
     int d = 0;
-    for (; d < max_f; ++d) {
-        u8 qa = q[qp + d], ta = t[tp + d];
-        cur += (int)b62_p22[qa < 22u ? qa : 21u][ta < 22u ? ta : 21u];
+    const int lim0 = std::min(span, max_f);
+    for (; d < lim0; ++d) {
+        cur += (int)b62_32[((int)qf[d] << 5) | (int)tf[d]];
         if (cur > best_f) best_f = cur;
-        else if (best_f - cur > xdrop && d >= span) { ++d; break; }
+    }
+    for (; d < max_f; ++d) {
+        cur += (int)b62_32[((int)qf[d] << 5) | (int)tf[d]];
+        if (cur > best_f) best_f = cur;
+        else if (best_f - cur > xdrop) { ++d; break; }
     }
     out_end_tp = tp + d;
     cur = 0;
     int best_b = 0;
-    int max_b = std::min(qp, tp);
+    const int max_b = std::min(qp, tp);
     for (int db = 1; db <= max_b; ++db) {
-        u8 qa = q[qp - db], ta = t[tp - db];
-        cur += (int)b62_p22[qa < 22u ? qa : 21u][ta < 22u ? ta : 21u];
+        cur += (int)b62_32[((int)qf[-db] << 5) | (int)tf[-db]];
         if (cur > best_b) best_b = cur;
         else if (best_b - cur > xdrop) break;
     }
     return best_f + best_b;
 }
 
-extern "C" void fast_cpu_prefilter_r11_w7(
+static void _fast_cpu_prefilter_r11_w7_core(
     i64 Nq, const i64* q_offsets, const u8* q_aa_flat, int q_stride,
     i64 Nt, const i64* t_offsets, const u8* t_aa_flat,
     int n_shapes, int min_ungap, int xdrop, int top_k, int diag_win,
     i32* out_t_idx, i16* out_scores, i32* out_qpos, i32* out_tpos, i32* out_counts
 ) {
-    if (Nq <= 0 || Nt <= 0 || top_k <= 0) {
-        if (out_counts && Nq > 0) std::memset(out_counts, 0, (size_t)Nq * sizeof(i32));
-        return;
-    }
-    if (n_shapes < 1) n_shapes = 1;
-    if (n_shapes > MAX_SHAPES_W7) n_shapes = MAX_SHAPES_W7;
-    if (diag_win < 1) diag_win = 48;
     int n_threads = 1;
 #ifdef _OPENMP
     n_threads = omp_get_max_threads();
 #endif
 
-    int8_t b62_p22[22][22];
-    for (int a = 0; a < 22; ++a)
-        for (int b = 0; b < 22; ++b)
-            b62_p22[a][b] = (a < 20 && b < 20) ? B62_I8[a][b] : ((a == 20 || b == 20) ? (int8_t)-4 : (int8_t)-1);
+    int8_t b62_32[1024];
+    for (int a = 0; a < 32; ++a) {
+        int aa = (a < 22) ? a : 21;
+        for (int b = 0; b < 32; ++b) {
+            int bb = (b < 22) ? b : 21;
+            b62_32[(a << 5) | b] = (aa < 20 && bb < 20) ? B62_I8[aa][bb] : ((aa == 20 || bb == 20) ? (int8_t)-4 : (int8_t)-1);
+        }
+    }
 
-    // Compact 80-byte same-R11-class BLOSUM62 LUT: b62_ord[ta][ord] == B62_I8[ta][R11_MEMBER_AA[class(ta)][ord]].
     int8_t b62_ord[20][4];
     for (int ta = 0; ta < 20; ++ta) {
         u8 cls = AA_TO_R11_20[ta];
         for (int o = 0; o < 4; ++o) b62_ord[ta][o] = B62_I8[ta][R11_MEMBER_AA[cls][o]];
     }
 
-    // 1. De-interleave query into contiguous stride-1 frames and track max_flen (for tight compact-address bit-width!).
     const int n_fr = (q_stride == 3) ? 3 : 1;
     const i64 Nf = Nq * n_fr;
     std::vector<i64> f_off((size_t)(Nf + 1), 0);
@@ -260,7 +299,7 @@ extern "C" void fast_cpu_prefilter_r11_w7(
             i64 d0 = f_off[(size_t)qi];
             for (int p = 0; p < qlen; ++p) {
                 u8 a = qa[p];
-                f_aa[(size_t)(d0 + p)] = a;
+                f_aa[(size_t)(d0 + p)] = (a < 22u) ? a : (u8)21u;
                 f_red[(size_t)(d0 + p)] = aa_to_r11(a);
             }
         } else {
@@ -269,16 +308,13 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                 int fl = (int)(f_off[(size_t)(qi * 3 + f + 1)] - d0);
                 for (int a = 0; a < fl; ++a) {
                     u8 c = qa[f + a * 3];
-                    f_aa[(size_t)(d0 + a)] = c;
+                    f_aa[(size_t)(d0 + a)] = (c < 22u) ? c : (u8)21u;
                     f_red[(size_t)(d0 + a)] = aa_to_r11(c);
                 }
             }
         }
     }
 
-    // 2. Adaptive L2-resident Bloom & single-shape compact-address 8-byte HotSeed layout:
-    //    [0..13]: 14-bit within-R11 ordinals | [14..14+tag_bits-1]: exact hash tag | [address_shift..63]: inline (fi, pos) address!
-    //    Bounded tightly by (Nf, max_flen) so normal & short-read batches stay zero-spill (0 bytes h_spill, 0 cold cache misses!).
     const u32 est_seeds = (tot_f_aa > 0x7FFFFFFFLL) ? 0x7FFFFFFFu : (u32)tot_f_aa;
     const u32 BB = (est_seeds < 180000u) ? 21u : ((est_seeds < 450000u) ? 22u : ((est_seeds < 1200000u) ? 23u : 24u));
     const u32 BM = (1u << BB) - 1u;
@@ -286,10 +322,10 @@ extern "C" void fast_cpu_prefilter_r11_w7(
     const u32 HS = 1u << HB, HM = HS - 1u;
 
     static constexpr u32 TAG_SHIFT = 14u;
-    const u32 tag_bits = 32u - HB; // 14, 13, or 11 bits
+    const u32 tag_bits = 32u - HB;
     const u64 packed_tag_mask = ((1ULL << tag_bits) - 1ULL) << TAG_SHIFT;
-    const u32 address_shift = TAG_SHIFT + tag_bits; // 28, 27, or 25
-    const u32 address_bits = 64u - address_shift;   // 36, 37, or 39 (>= 32!)
+    const u32 address_shift = TAG_SHIFT + tag_bits;
+    const u32 address_bits = 64u - address_shift;
     const u64 addr_lo_mask = (1ULL << address_bits) - 1ULL;
 
     const u32 row_bits = (Nf <= 1) ? 0u : bit_width_u32((u32)(Nf - 1));
@@ -297,16 +333,8 @@ extern "C" void fast_cpu_prefilter_r11_w7(
     const u64 pos_mask = (pos_bits == 0u) ? 0ULL : ((1ULL << pos_bits) - 1ULL);
     const bool use_spill = (row_bits + pos_bits) > address_bits;
 
-    std::vector<u32> h_off(HS + 1, 0u);
-    std::vector<u64> bloom(1u << (BB - 6), 0ULL);
-    std::vector<u64> h_hot;
-    std::vector<u32> h_spill;
-
-    // 3. Stream targets one shape at a time with exact monotone top-k pruning, 64-bin parallel merge,
-    //    collision-free linear-probing two-hit diagonal seeding (s7 >= 18 within diag_win OR s7 >= 26 single-hit),
-    //    and near-lossless same-diagonal last_end_tp deduplication (100% target/query/revcomp shuffle invariant!).
-    static constexpr int S7_WEAK = 18;
-    static constexpr int S7_SINGLE = 26;
+    static const int s7_single = derive_r11_zero_llr_seed_score();
+    if (min_ungap <= 0) min_ungap = s7_single;
     struct Cand { i32 t_idx; i16 score; i32 q_pos; i32 t_pos; };
     auto cmp_cand = [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
@@ -326,35 +354,34 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         struct HJ { int j; u32 hv; u32 s0, s1; };
         std::vector<HJ> hq;
         std::vector<DiagEntry> dtab;
-        u32 dmask = 2047u;
+        u32 dmask = 511u;
         u32 dused = 0u;
         std::vector<std::pair<u32, Cand>> bins[N_BINS];
 
         inline DiagEntry* lookup_or_insert(u64 key, i32 stamp, int cur_j, int diag_win, bool& found) {
             if ((dused + 1u) * 2u >= (dmask + 1u)) {
-                // Target position cur_j advances monotonically within each target: any entry with
-                // (cur_j - last_j > diag_win) && (end_tp < cur_j) can never trigger 2-hit or dedup
-                // any future position, so sweeping dead entries before doubling is 100% exact.
                 u32 live = 0u;
                 for (const auto& e : dtab) {
                     if (e.stamp == stamp && ((cur_j - e.last_j <= diag_win) || (e.end_tp >= cur_j))) ++live;
                 }
-                u32 cur_sz = dmask + 1u;
-                u32 new_sz = ((live + 1u) * 2u >= cur_sz) ? (cur_sz * 2u) : cur_sz;
-                u32 new_mask = new_sz - 1u;
-                std::vector<DiagEntry> nt(new_sz, {0ULL, -1000000, -1, -1});
+                u32 new_sz = (u32)dtab.size();
+                while ((live + 1u) * 2u >= new_sz) new_sz <<= 1;
+                std::vector<DiagEntry> nd(new_sz, {0ULL, -1000000, -1, -1});
+                u32 nm = new_sz - 1u;
+                u32 nu = 0u;
                 for (const auto& e : dtab) {
-                    if (e.stamp != stamp) continue;
-                    if ((cur_j - e.last_j > diag_win) && (e.end_tp < cur_j)) continue;
-                    u32 p = (u32)((e.key * 0x9E3779B97F4A7C15ULL) >> 32) & new_mask;
-                    while (nt[p].stamp == stamp) p = (p + 1u) & new_mask;
-                    nt[p] = e;
+                    if (e.stamp == stamp && ((cur_j - e.last_j <= diag_win) || (e.end_tp >= cur_j))) {
+                        u32 p = (u32)((e.key * 11400714819323198485ULL) >> 32) & nm;
+                        while (nd[p].stamp == stamp) p = (p + 1u) & nm;
+                        nd[p] = e;
+                        nu++;
+                    }
                 }
-                dtab.swap(nt);
-                dmask = new_mask;
-                dused = live;
+                dtab.swap(nd);
+                dmask = nm;
+                dused = nu;
             }
-            u32 p = (u32)((key * 0x9E3779B97F4A7C15ULL) >> 32) & dmask;
+            u32 p = (u32)((key * 11400714819323198485ULL) >> 32) & dmask;
             while (dtab[p].stamp == stamp) {
                 if (dtab[p].key == key) { found = true; return &dtab[p]; }
                 p = (p + 1u) & dmask;
@@ -373,28 +400,33 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         twork[t].best_tp.assign((size_t)Nq, 0);
         twork[t].touched.reserve(128);
         twork[t].hq.reserve(256);
-        twork[t].dtab.assign(2048u, {0ULL, -1000000, -1, -1});
-        twork[t].dmask = 2047u;
+        twork[t].dtab.assign(512u, {0ULL, -1000000, -1, -1});
+        twork[t].dmask = 511u;
     }
 
     constexpr i64 T_CHUNK = 32768;
     static constexpr int PB = 64;
     const u32 b_per_p = HS / (u32)PB;
-    // Compact 16-byte RawQSeed (-33% partition buffer RAM & traffic vs 24-byte struct!).
     struct RawQSeed { u64 hot; u32 hv; u32 hi; };
     static_assert(sizeof(RawQSeed) == 16, "RawQSeed must stay 16 bytes");
-    std::vector<u32> p_tot(PB, 0u);
-    std::vector<u32> p_base(PB + 1, 0u);
-    std::vector<std::vector<u8>> thr_tred(n_threads);
+    std::vector<std::vector<u8>> thr_tred(n_threads), thr_taa(n_threads);
     for (int t = 0; t < n_threads; ++t) thr_tred[t].reserve(2048);
 
-    // Outer loop over single shape: parallel 64-partition build into ONE reusable compact-address HotSeed + Bloom table!
-    for (int sh = 0; sh < n_shapes; ++sh) {
+    // Stream 1 shape at a time so each shape's 4 MB Bloom filter stays hot in L2 cache.
+    const int n_groups = n_shapes;
+
+    struct ShapeTable {
+        std::vector<u32> h_off;
+        std::vector<u64> bloom;
+        std::vector<u64> h_hot;
+        std::vector<u32> h_spill;
+    };
+
+    auto build_shape_table = [&](int sh, ShapeTable& st) {
         const int span = SHAPE7_SPAN[sh];
         const int* off = SHAPE7_OFF[sh];
-
-        std::fill(bloom.begin(), bloom.end(), 0ULL);
-
+        st.h_off.assign(HS + 1, 0u);
+        st.bloom.assign(1u << (BB - 6), 0ULL);
         std::vector<std::vector<std::vector<RawQSeed>>> thr_part(n_threads, std::vector<std::vector<RawQSeed>>(PB));
         #pragma omp parallel
         {
@@ -426,6 +458,7 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                 }
             }
         }
+        std::vector<u32> p_tot(PB, 0u), p_base(PB + 1, 0u);
         for (int p = 0; p < PB; ++p) {
             u32 s = 0;
             for (int t = 0; t < n_threads; ++t) s += (u32)thr_part[t][p].size();
@@ -434,10 +467,10 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         u32 tot = 0;
         for (int p = 0; p < PB; ++p) { p_base[p] = tot; tot += p_tot[p]; }
         p_base[PB] = tot;
-        h_hot.resize(tot);
-        if (use_spill) h_spill.resize(tot);
-        else h_spill.clear();
-        h_off[HS] = tot;
+        st.h_hot.resize(tot);
+        if (use_spill) st.h_spill.resize(tot);
+        else st.h_spill.clear();
+        st.h_off[HS] = tot;
 
         #pragma omp parallel for schedule(dynamic, 1)
         for (int p = 0; p < PB; ++p) {
@@ -446,15 +479,15 @@ extern "C" void fast_cpu_prefilter_r11_w7(
             for (int t = 0; t < n_threads; ++t)
                 for (const auto& s : thr_part[t][p]) lcnt[(s.hv & HM) - b0]++;
             u32 run = p_base[p];
-            for (u32 lb = 0; lb < b_per_p; ++lb) { h_off[b0 + lb] = run; run += lcnt[lb]; }
+            for (u32 lb = 0; lb < b_per_p; ++lb) { st.h_off[b0 + lb] = run; run += lcnt[lb]; }
             std::vector<u32> lcur(b_per_p);
-            for (u32 lb = 0; lb < b_per_p; ++lb) lcur[lb] = h_off[b0 + lb];
+            for (u32 lb = 0; lb < b_per_p; ++lb) lcur[lb] = st.h_off[b0 + lb];
             if (use_spill) {
                 for (int t = 0; t < n_threads; ++t) {
                     for (const auto& s : thr_part[t][p]) {
                         u32 ie = lcur[(s.hv & HM) - b0]++;
-                        h_hot[ie] = s.hot;
-                        h_spill[ie] = s.hi;
+                        st.h_hot[ie] = s.hot;
+                        st.h_spill[ie] = s.hi;
                     }
                     std::vector<RawQSeed>().swap(thr_part[t][p]);
                 }
@@ -462,28 +495,30 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                 for (int t = 0; t < n_threads; ++t) {
                     for (const auto& s : thr_part[t][p]) {
                         u32 ie = lcur[(s.hv & HM) - b0]++;
-                        h_hot[ie] = s.hot;
+                        st.h_hot[ie] = s.hot;
                     }
                     std::vector<RawQSeed>().swap(thr_part[t][p]);
                 }
             }
         }
-        // Populate Bloom in parallel: mask exact tag bits out of h_hot[e] and combine with bucket b!
         #pragma omp parallel for schedule(static)
         for (u32 b = 0; b < HS; ++b) {
-            u32 s0 = h_off[b], s1 = h_off[b + 1];
+            u32 s0 = st.h_off[b], s1 = st.h_off[b + 1];
             for (u32 e = s0; e < s1; ++e) {
-                u32 hv = ((u32)((h_hot[e] & packed_tag_mask) >> TAG_SHIFT) << HB) | b;
+                u32 hv = ((u32)((st.h_hot[e] & packed_tag_mask) >> TAG_SHIFT) << HB) | b;
                 u32 bb = hv & BM;
                 u64 bm = (1ULL << (bb & 63u)) | (1ULL << ((hv >> 24) & 63u));
-                __atomic_fetch_or(&bloom[bb >> 6], bm, __ATOMIC_RELAXED);
+                __atomic_fetch_or(&st.bloom[bb >> 6], bm, __ATOMIC_RELAXED);
             }
         }
+    };
 
-        const u32* off_arr = h_off.data();
-        const u64* hot_arr = h_hot.data();
-        const u32* spill_arr = use_spill ? h_spill.data() : nullptr;
-        const u64* bloom_arr = bloom.data();
+    for (int grp = 0; grp < n_groups; ++grp) {
+        int sh_lo = grp;
+        int sh_hi = grp + 1;
+        int n_sh = sh_hi - sh_lo;
+        std::vector<ShapeTable> tables((size_t)n_sh);
+        for (int s_i = 0; s_i < n_sh; ++s_i) build_shape_table(sh_lo + s_i, tables[(size_t)s_i]);
 
         for (i64 t_lo = 0; t_lo < Nt; t_lo += T_CHUNK) {
             i64 t_hi = std::min(Nt, t_lo + T_CHUNK);
@@ -498,7 +533,7 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                 tid = omp_get_thread_num();
 #endif
                 auto& tw = twork[tid];
-                auto& tred = thr_tred[tid];
+                auto& tred = thr_tred[tid]; auto& taa_buf = thr_taa[tid];
                 i32* seen_t = tw.seen_t.data();
                 i16* best_s = tw.best_s.data();
                 i32* best_qp = tw.best_qp.data();
@@ -510,104 +545,117 @@ extern "C" void fast_cpu_prefilter_r11_w7(
                 for (i64 ti = t_lo; ti < t_hi; ++ti) {
                     i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
                     int tlen = (int)(te - ts);
-                    int lim = tlen - span + 1;
-                    if (lim <= 0) continue;
+                    if (tlen < SHAPE7_SPAN[0]) continue;
                     const u8* tseq = t_aa_flat + ts;
-                    tred.resize((size_t)tlen);
-                    for (int k = 0; k < tlen; ++k) tred[(size_t)k] = aa_to_r11(tseq[k]);
+                    tred.resize((size_t)tlen); taa_buf.resize((size_t)tlen);
+                    for (int k = 0; k < tlen; ++k) { u8 c = tseq[k]; taa_buf[(size_t)k] = (c < 22u) ? c : (u8)21u; tred[(size_t)k] = aa_to_r11(c); }
+                    const u8* tseq_c = taa_buf.data();
                     const u8* trp = tred.data();
-                    hq.clear();
-                    touched.clear();
-                    tw.dused = 0u;
-                    const i32 stamp = (i32)ti * 16 + sh;
 
-                    for (int j = 0; j < lim; ++j) {
-                        u32 key;
-                        if (!extract_key_r11_w7(trp, j, sh, key)) continue;
-                        u32 hv = mix_u32(key);
-                        u32 bb = hv & BM;
-                        u64 bm = (1ULL << (bb & 63u)) | (1ULL << ((hv >> 24) & 63u));
-                        if ((bloom_arr[bb >> 6] & bm) != bm) continue;
-                        u32 b = hv & HM;
-                        __builtin_prefetch(off_arr + b, 0, 1);
-                        hq.push_back({j, hv, b, 0});
-                    }
-                    size_t n_hq = 0;
-                    for (size_t q = 0; q < hq.size(); ++q) {
-                        u32 b = hq[q].s0;
-                        u32 s0 = off_arr[b], s1 = off_arr[b + 1];
-                        if (s0 == s1) continue;
-                        __builtin_prefetch(hot_arr + s0, 0, 1);
-                        hq[n_hq++] = {hq[q].j, hq[q].hv, s0, s1};
-                    }
-                    for (size_t q = 0; q < n_hq; ++q) {
-                        if (q + 8 < n_hq) __builtin_prefetch(hot_arr + hq[q + 8].s0, 0, 1);
-                        int j = hq[q].j;
-                        u32 hv = hq[q].hv, s0 = hq[q].s0, s1 = hq[q].s1;
-                        u64 tag_s = (u64)(hv >> HB) << TAG_SHIFT;
-                        // All 7 positions passed extract_key_r11_w7 -> guaranteed tseq[j + off[k]] < 20!
-                        const int8_t* tb0 = b62_ord[tseq[j + off[0]]];
-                        const int8_t* tb1 = b62_ord[tseq[j + off[1]]];
-                        const int8_t* tb2 = b62_ord[tseq[j + off[2]]];
-                        const int8_t* tb3 = b62_ord[tseq[j + off[3]]];
-                        const int8_t* tb4 = b62_ord[tseq[j + off[4]]];
-                        const int8_t* tb5 = b62_ord[tseq[j + off[5]]];
-                        const int8_t* tb6 = b62_ord[tseq[j + off[6]]];
-                        for (u32 e = s0; e < s1; ++e) {
-                            u64 h = hot_arr[e];
-                            if ((h & packed_tag_mask) != tag_s) continue;
-                            int s7 = tb0[h & 3u] + tb1[(h >> 2) & 3u] + tb2[(h >> 4) & 3u]
-                                   + tb3[(h >> 6) & 3u] + tb4[(h >> 8) & 3u] + tb5[(h >> 10) & 3u]
-                                   + tb6[(h >> 12) & 3u];
-                            if (s7 < S7_WEAK) continue;
-                            u64 addr = h >> address_shift;
-                            if (spill_arr) addr |= ((u64)spill_arr[e] << address_bits);
-                            u32 fi = (u32)(addr >> pos_bits);
-                            int fp = (int)(addr & pos_mask);
-                            u64 fd = ((u64)fi << 32) | (u64)(u32)(fp - j + 0x40000000);
-                            bool found = false;
-                            DiagEntry* de = tw.lookup_or_insert(fd, stamp, j, diag_win, found);
-                            if (found && de->end_tp >= 0 && j <= de->end_tp) {
+                    for (int s_i = 0; s_i < n_sh; ++s_i) {
+                        const int sh = sh_lo + s_i;
+                        const int span = SHAPE7_SPAN[sh];
+                        const int* off = SHAPE7_OFF[sh];
+                        int lim = tlen - span + 1;
+                        if (lim <= 0) continue;
+                        const u32* off_arr = tables[(size_t)s_i].h_off.data();
+                        const u64* hot_arr = tables[(size_t)s_i].h_hot.data();
+                        const u32* spill_arr = use_spill ? tables[(size_t)s_i].h_spill.data() : nullptr;
+                        const u64* bloom_arr = tables[(size_t)s_i].bloom.data();
+
+                        hq.clear();
+                        touched.clear();
+                        tw.dused = 0u;
+                        const i32 stamp = (i32)ti * 16 + sh;
+
+                        for (int j = 0; j < lim; ++j) {
+                            u32 key;
+                            if (!extract_key_r11_w7(trp, j, sh, key)) continue;
+                            u32 hv = mix_u32(key);
+                            u32 bb = hv & BM;
+                            u64 bm = (1ULL << (bb & 63u)) | (1ULL << ((hv >> 24) & 63u));
+                            if ((bloom_arr[bb >> 6] & bm) != bm) continue;
+                            u32 b = hv & HM;
+                            __builtin_prefetch(off_arr + b, 0, 1);
+                            hq.push_back({j, hv, b, 0});
+                        }
+                        size_t n_hq = 0;
+                        for (size_t q = 0; q < hq.size(); ++q) {
+                            u32 b = hq[q].s0;
+                            u32 s0 = off_arr[b], s1 = off_arr[b + 1];
+                            if (s0 == s1) continue;
+                            __builtin_prefetch(hot_arr + s0, 0, 1);
+                            hq[n_hq++] = {hq[q].j, hq[q].hv, s0, s1};
+                        }
+                        for (size_t q = 0; q < n_hq; ++q) {
+                            if (q + 8 < n_hq) __builtin_prefetch(hot_arr + hq[q + 8].s0, 0, 1);
+                            int j = hq[q].j;
+                            u32 hv = hq[q].hv, s0 = hq[q].s0, s1 = hq[q].s1;
+                            u64 tag_s = (u64)(hv >> HB) << TAG_SHIFT;
+                            const int8_t* tb0 = b62_ord[tseq[j + off[0]]];
+                            const int8_t* tb1 = b62_ord[tseq[j + off[1]]];
+                            const int8_t* tb2 = b62_ord[tseq[j + off[2]]];
+                            const int8_t* tb3 = b62_ord[tseq[j + off[3]]];
+                            const int8_t* tb4 = b62_ord[tseq[j + off[4]]];
+                            const int8_t* tb5 = b62_ord[tseq[j + off[5]]];
+                            const int8_t* tb6 = b62_ord[tseq[j + off[6]]];
+                            for (u32 e = s0; e < s1; ++e) {
+                                u64 h = hot_arr[e];
+                                if ((h & packed_tag_mask) != tag_s) continue;
+                                u64 addr = h >> address_shift;
+                                if (spill_arr) addr |= ((u64)spill_arr[e] << address_bits);
+                                u32 fi = (u32)(addr >> pos_bits);
+                                int fp = (int)(addr & pos_mask);
+                                u64 fd = ((u64)fi << 32) | (u64)(u32)(fp - j + 0x40000000);
+                                bool found = false;
+                                DiagEntry* de = tw.lookup_or_insert(fd, stamp, j, diag_win, found);
+                                if (found && de->end_tp >= 0 && j <= de->end_tp) {
+                                    de->last_j = j;
+                                    continue;
+                                }
+                                bool two_hit = found && ((j - de->last_j) <= diag_win);
                                 de->last_j = j;
-                                continue;
-                            }
-                            bool trigger = (s7 >= S7_SINGLE) || (found && (j - de->last_j) <= diag_win);
-                            de->last_j = j;
-                            if (!trigger) continue;
+                                if (!two_hit) {
+                                    int s7 = tb0[h & 3u] + tb1[(h >> 2) & 3u] + tb2[(h >> 4) & 3u]
+                                           + tb3[(h >> 6) & 3u] + tb4[(h >> 8) & 3u] + tb5[(h >> 10) & 3u]
+                                           + tb6[(h >> 12) & 3u];
+                                    if (s7 < s7_single) continue;
+                                }
 
-                            u32 qi = (n_fr == 1) ? fi : (fi / 3u);
-                            i64 fs = f_off[(size_t)fi];
-                            int flen = (int)(f_off[(size_t)(fi + 1)] - fs);
-                            int end_tp = j;
-                            int sc = ungapped_xdrop_s1_end(
-                                f_aa.data() + fs, flen, fp,
-                                tseq, tlen, j, span, xdrop, b62_p22, end_tp
-                            );
-                            if (end_tp > de->end_tp) de->end_tp = end_tp;
-                            if (sc >= (int)kth_ptr[qi]) {
-                                i16 sc16 = (sc > 32767) ? (i16)32767 : (i16)sc;
-                                int orig_qp = (n_fr == 1) ? fp : ((int)(fi % 3u) + fp * 3);
-                                if (seen_t[qi] != stamp) {
-                                    seen_t[qi] = stamp;
-                                    best_s[qi] = sc16;
-                                    best_qp[qi] = orig_qp;
-                                    best_tp[qi] = j;
-                                    touched.push_back(qi);
-                                } else if (sc16 > best_s[qi]
-                                           || (sc16 == best_s[qi] && (orig_qp < best_qp[qi] || (orig_qp == best_qp[qi] && j < best_tp[qi])))) {
-                                    best_s[qi] = sc16;
-                                    best_qp[qi] = orig_qp;
-                                    best_tp[qi] = j;
+                                u32 qi = (n_fr == 1) ? fi : (fi / 3u);
+                                i64 fs = f_off[(size_t)fi];
+                                int flen = (int)(f_off[(size_t)(fi + 1)] - fs);
+                                int end_tp = j;
+                                int sc = ungapped_xdrop_s1_end(
+                                    f_aa.data() + fs, flen, fp,
+                                    tseq_c, tlen, j, span, xdrop, b62_32, end_tp
+                                );
+                                if (end_tp > de->end_tp) de->end_tp = end_tp;
+                                if (sc >= (int)kth_ptr[qi]) {
+                                    i16 sc16 = (sc > 32767) ? (i16)32767 : (i16)sc;
+                                    int orig_qp = (n_fr == 1) ? fp : ((int)(fi % 3u) + fp * 3);
+                                    if (seen_t[qi] != stamp) {
+                                        seen_t[qi] = stamp;
+                                        best_s[qi] = sc16;
+                                        best_qp[qi] = orig_qp;
+                                        best_tp[qi] = j;
+                                        touched.push_back(qi);
+                                    } else if (sc16 > best_s[qi]
+                                               || (sc16 == best_s[qi] && (orig_qp < best_qp[qi] || (orig_qp == best_qp[qi] && j < best_tp[qi])))) {
+                                        best_s[qi] = sc16;
+                                        best_qp[qi] = orig_qp;
+                                        best_tp[qi] = j;
+                                    }
                                 }
                             }
                         }
-                    }
-                    for (u32 qi : touched) {
-                        tw.bins[qi & (N_BINS - 1)].push_back({qi, {(i32)ti, best_s[qi], best_qp[qi], best_tp[qi]}});
+                        for (u32 qi : touched) {
+                            tw.bins[qi & (N_BINS - 1)].push_back({qi, {(i32)ti, best_s[qi], best_qp[qi], best_tp[qi]}});
+                        }
                     }
                     if (tw.dtab.size() > 65536u) {
-                        std::vector<DiagEntry>(2048u, {0ULL, -1000000, -1, -1}).swap(tw.dtab);
-                        tw.dmask = 2047u;
+                        std::vector<DiagEntry>(512u, {0ULL, -1000000, -1, -1}).swap(tw.dtab);
+                        tw.dmask = 511u;
                     }
                 }
             }
@@ -644,7 +692,6 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         }
     }
 
-    // Rows are written back to back (row qi starts at sum(out_counts[0..qi))), so only slots holding a candidate are touched.
     std::vector<i64> row_off((size_t)Nq + 1, 0);
     for (i64 qi = 0; qi < Nq; ++qi)
         row_off[(size_t)qi + 1] = row_off[(size_t)qi] + (i64)std::min(global_cands[(size_t)qi].size(), (size_t)top_k);
@@ -665,13 +712,127 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         i32* dst_p  = out_qpos   + row_off[(size_t)qi];
         i32* dst_tp = out_tpos   + row_off[(size_t)qi];
         for (int k = 0; k < cnt; ++k) {
-            dst_t[k]  = vec[k].t_idx;
-            dst_s[k]  = vec[k].score;
-            dst_p[k]  = vec[k].q_pos;
-            dst_tp[k] = vec[k].t_pos;
+            dst_t[k]  = vec[(size_t)k].t_idx;
+            dst_s[k]  = vec[(size_t)k].score;
+            dst_p[k]  = vec[(size_t)k].q_pos;
+            dst_tp[k] = vec[(size_t)k].t_pos;
         }
     }
 }
+
+extern "C" void fast_cpu_prefilter_r11_w7(
+    i64 Nq, const i64* q_offsets, const u8* q_aa_flat, int q_stride,
+    i64 Nt, const i64* t_offsets, const u8* t_aa_flat,
+    int n_shapes, int min_ungap, int xdrop, int top_k, int diag_win,
+    i32* out_t_idx, i16* out_scores, i32* out_qpos, i32* out_tpos, i32* out_counts
+) {
+    if (Nq <= 0 || Nt <= 0 || top_k <= 0) {
+        if (out_counts && Nq > 0) std::memset(out_counts, 0, (size_t)Nq * sizeof(i32));
+        return;
+    }
+    if (n_shapes < 1) n_shapes = 1;
+    if (n_shapes > MAX_SHAPES_W7) n_shapes = MAX_SHAPES_W7;
+    if (diag_win < 1) diag_win = 48;
+
+    // Exact lossless byte-for-byte query deduplication (zero heuristics, 100% bit-exact!).
+    // Collapses identical poly-G / adapter / duplicate reads into 1 canonical query before seeding!
+    std::vector<u64> q_hash((size_t)Nq);
+    #pragma omp parallel for schedule(static)
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        const u8* p = q_aa_flat + q_offsets[qi];
+        i64 len = q_offsets[qi + 1] - q_offsets[qi];
+        u64 h = 14695981039346656037ULL ^ (u64)len;
+        for (i64 k = 0; k < len; ++k) { h ^= (u64)p[k]; h *= 1099511628211ULL; }
+        q_hash[(size_t)qi] = h;
+    }
+    // Open-addressed table mapping exact sequence bytes -> canonical unique index!
+    size_t hcap = 16;
+    while (hcap < (size_t)Nq * 2u) hcap <<= 1;
+    size_t hmask = hcap - 1u;
+    std::vector<i64> htab(hcap, -1);
+    std::vector<i64> uniq_orig;
+    uniq_orig.reserve((size_t)Nq);
+    std::vector<i64> orig_to_uniq((size_t)Nq, 0);
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        u64 h = q_hash[(size_t)qi];
+        i64 qs = q_offsets[qi], ql = q_offsets[qi + 1] - qs;
+        size_t sl = (size_t)h & hmask;
+        i64 found_u = -1;
+        while (htab[sl] >= 0) {
+            i64 u_id = htab[sl];
+            i64 o_id = uniq_orig[(size_t)u_id];
+            if (q_hash[(size_t)o_id] == h) {
+                i64 os = q_offsets[o_id], ol = q_offsets[o_id + 1] - os;
+                if (ol == ql && (ql == 0 || std::memcmp(q_aa_flat + qs, q_aa_flat + os, (size_t)ql) == 0)) {
+                    found_u = u_id;
+                    break;
+                }
+            }
+            sl = (sl + 1u) & hmask;
+        }
+        if (found_u >= 0) {
+            orig_to_uniq[(size_t)qi] = found_u;
+        } else {
+            i64 u_id = (i64)uniq_orig.size();
+            uniq_orig.push_back(qi);
+            htab[sl] = u_id;
+            orig_to_uniq[(size_t)qi] = u_id;
+        }
+    }
+    const i64 Nq_u = (i64)uniq_orig.size();
+    if (Nq_u == Nq) {
+        _fast_cpu_prefilter_r11_w7_core(
+            Nq, q_offsets, q_aa_flat, q_stride,
+            Nt, t_offsets, t_aa_flat,
+            n_shapes, min_ungap, xdrop, top_k, diag_win,
+            out_t_idx, out_scores, out_qpos, out_tpos, out_counts
+        );
+        return;
+    }
+
+    // Build compact deduplicated query buffer, run exact core once, then scatter packed rows to all Nq queries!
+    std::vector<i64> u_off((size_t)Nq_u + 1, 0);
+    for (i64 ui = 0; ui < Nq_u; ++ui) {
+        i64 oi = uniq_orig[(size_t)ui];
+        u_off[(size_t)ui + 1] = u_off[(size_t)ui] + (q_offsets[oi + 1] - q_offsets[oi]);
+    }
+    std::vector<u8> u_aa((size_t)u_off[(size_t)Nq_u]);
+    for (i64 ui = 0; ui < Nq_u; ++ui) {
+        i64 oi = uniq_orig[(size_t)ui];
+        i64 ql = q_offsets[oi + 1] - q_offsets[oi];
+        if (ql > 0) std::memcpy(u_aa.data() + u_off[(size_t)ui], q_aa_flat + q_offsets[oi], (size_t)ql);
+    }
+    const size_t u_cap = (size_t)Nq_u * (size_t)top_k;
+    std::vector<i32> u_ti(u_cap), u_qp(u_cap), u_tp(u_cap), u_cnt((size_t)Nq_u, 0);
+    std::vector<i16> u_sc(u_cap);
+    _fast_cpu_prefilter_r11_w7_core(
+        Nq_u, u_off.data(), u_aa.data(), q_stride,
+        Nt, t_offsets, t_aa_flat,
+        n_shapes, min_ungap, xdrop, top_k, diag_win,
+        u_ti.data(), u_sc.data(), u_qp.data(), u_tp.data(), u_cnt.data()
+    );
+    std::vector<i64> u_row_off((size_t)Nq_u + 1, 0);
+    for (i64 ui = 0; ui < Nq_u; ++ui) u_row_off[(size_t)ui + 1] = u_row_off[(size_t)ui] + (i64)u_cnt[(size_t)ui];
+    std::vector<i64> o_row_off((size_t)Nq + 1, 0);
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        i32 c = u_cnt[(size_t)orig_to_uniq[(size_t)qi]];
+        out_counts[qi] = c;
+        o_row_off[(size_t)qi + 1] = o_row_off[(size_t)qi] + (i64)c;
+    }
+    #pragma omp parallel for schedule(static)
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        i64 ui = orig_to_uniq[(size_t)qi];
+        i32 c = u_cnt[(size_t)ui];
+        if (c > 0) {
+            i64 s_o = u_row_off[(size_t)ui], d_o = o_row_off[(size_t)qi];
+            std::memcpy(out_t_idx  + d_o, u_ti.data() + s_o, (size_t)c * sizeof(i32));
+            std::memcpy(out_scores + d_o, u_sc.data() + s_o, (size_t)c * sizeof(i16));
+            std::memcpy(out_qpos   + d_o, u_qp.data() + s_o, (size_t)c * sizeof(i32));
+            std::memcpy(out_tpos   + d_o, u_tp.data() + s_o, (size_t)c * sizeof(i32));
+        }
+    }
+}
+
 
 // =============================================================================
 // 3. Zero-Malloc Banded Diagonal Frameshift Gotoh SW & Banded Traceback

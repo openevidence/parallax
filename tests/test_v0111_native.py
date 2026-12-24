@@ -16,13 +16,13 @@ from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
 
 def test_native_abi_version_v12():
-    assert NATIVE_ABI_VERSION == 14
+    assert NATIVE_ABI_VERSION == 16
     cpu_lib = load_native_cpu_lib()
     if cpu_lib is not None:
-        assert int(cpu_lib.parallax_native_abi_version()) == 14
+        assert int(cpu_lib.parallax_native_abi_version()) == 16
     cu_lib = load_native_cuda_lib()
     if cu_lib is not None:
-        assert int(cu_lib.parallax_native_abi_version()) == 14
+        assert int(cu_lib.parallax_native_abi_version()) == 16
         for sym in (
             "parallax_cuda_evo_mgf",
             "parallax_cuda_joint_mgf_query",

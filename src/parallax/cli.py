@@ -175,6 +175,7 @@ def main(argv: list[str] | None = None):
     p_bx.add_argument("-k", "--max-target-seqs", type=int, default=500, help="Max target sequences per query")
     p_bx.add_argument("--max-hsps", type=int, default=1, help="Max non-overlapping HSPs per (query, target)")
     p_bx.add_argument("--genetic-code", type=int, default=1, help="NCBI genetic code table (default 1; e.g. 2, 4, 5, 6, 11)")
+    p_bx.add_argument("-n", "--num-iterations", type=int, choices=[1, 2], default=2, help="Number of aligned-footprint 3Di profile iterations: 1 (single-pass) or 2 (default)")
     p_bx.add_argument("--outfmt", default=None, help="Space-separated columns (default standard 12-col outfmt 6; optional qlen slen qcovhsp frames)")
     p_bx.add_argument("--chunk-nt", type=int, default=None, help="Streaming query chunk size in nt (default: 3,000,000 structural; 10,000,000 --fast)")
     p_bx.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
@@ -190,6 +191,7 @@ def main(argv: list[str] | None = None):
     p_bp.add_argument("-o", "--out", required=True)
     p_bp.add_argument("-e", "--evalue", type=float, default=10.0)
     p_bp.add_argument("-k", "--max-target-seqs", type=int, default=500)
+    p_bp.add_argument("-n", "--num-iterations", type=int, choices=[1, 2], default=2, help="Number of aligned-footprint 3Di profile iterations: 1 (single-pass) or 2 (default)")
     p_bp.add_argument("--outfmt", default=None)
     p_bp.add_argument("--chunk-aa", type=int, default=DEFAULT_CHUNK_NT // 3)
     p_bp.add_argument("--threads", type=_positive_int, default=None)
@@ -287,6 +289,7 @@ def main(argv: list[str] | None = None):
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
                 genetic_code=args.genetic_code, outfmt=args.outfmt,
                 chunk_nt=(args.chunk_nt if args.chunk_nt is not None else DEFAULT_STRUCTURAL_CHUNK_NT),
+                num_iterations=args.num_iterations,
                 return_hits=False, quiet=args.quiet,
             )
     elif args.cmd == "blastp":
@@ -301,7 +304,7 @@ def main(argv: list[str] | None = None):
             blastp(
                 args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
                 evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt,
-                chunk_aa=args.chunk_aa, return_hits=False, quiet=args.quiet,
+                chunk_aa=args.chunk_aa, num_iterations=args.num_iterations, return_hits=False, quiet=args.quiet,
             )
     elif args.cmd == "tblastn":
         if args.fast:

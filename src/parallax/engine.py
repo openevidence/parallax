@@ -39,7 +39,7 @@ import torch
 
 from ._defaults import DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT
 from .tables import (
-    rvq_conf_scale_lut,
+    STOP_IDX, rvq_conf_scale_lut,
     BLOSUM62_KL_NATS, PROF_3DI_SCALE,
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
     CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS,
@@ -1129,6 +1129,48 @@ def index(
     return ParallaxIndex(out)
 
 
+def _longest_orf_len(fa: np.ndarray) -> int:
+    """Length (in codons) of the longest uninterrupted stop-free open reading frame in `fa`."""
+    n = int(len(fa))
+    if n == 0:
+        return 0
+    stops = np.flatnonzero(fa == STOP_IDX)
+    if len(stops) == 0:
+        return n
+    best = int(stops[0])
+    if len(stops) > 1:
+        gaps = stops[1:] - stops[:-1] - 1
+        gmax = int(gaps.max())
+        if gmax > best:
+            best = gmax
+    tail = int(n - 1 - stops[-1])
+    return tail if tail > best else best
+
+
+def _active_shadow_frames_6(frames_6: list[np.ndarray], p_stop: float) -> list[bool]:
+    """Parameter-free intrinsic non-coding shadow-frame filter (100% whole-frame unsplit)."""
+    n_cod = max((len(fa) for fa in frames_6), default=0)
+    if n_cod < 4 or p_stop <= 0.0 or p_stop >= 1.0:
+        return [True] * len(frames_6)
+    uninterrupted = [len(fa) for fa in frames_6 if len(fa) >= 4 and not np.any(fa[:-1] == STOP_IDX)]
+    if not uninterrupted:
+        return [True] * len(frames_6)
+    l_star = max(uninterrupted)
+    neg_ln = -math.log(1.0 - p_stop)
+    if (float(l_star) * neg_ln) <= math.log(6.0 * float(n_cod)):
+        return [True] * len(frames_6)
+    shadow_max_ln = math.log(6.0 * (1.0 + 5.0 * float(n_cod) * p_stop))
+    keep = []
+    for fa in frames_6:
+        if len(fa) < 3:
+            keep.append(False)
+        elif not np.any(fa[:-1] == STOP_IDX):
+            keep.append(True)
+        else:
+            keep.append((float(_longest_orf_len(fa)) * neg_ln) > shadow_max_ln)
+    return keep if any(keep) else [True] * len(frames_6)
+
+
 def _encode_queries(
     recs: list[tuple[str, str]], models: ParallaxModels, genetic_code: int = 1,
     need_3di_prof: bool = True, need_pooled: bool = False,
@@ -1174,25 +1216,37 @@ def _encode_queries(
 
     W = len(wq_i)
     q_aa_flat = np.empty(tot, dtype=np.uint8)
-    q_3di_flat = np.zeros(tot, dtype=np.uint8)
+    q_3di_flat = np.full(tot, 20, dtype=np.uint8)
     q_conf_flat = np.zeros(tot, dtype=np.float32)
+    q_encoded_mask = np.zeros(tot, dtype=np.uint8)
     win_pooled = np.zeros((W, 3, models.runner.hidden_size), dtype=np.float32) if need_pooled else np.empty((0, 3, 1), dtype=np.float32)
 
+    codon_table = get_codon_table(genetic_code)
+    p_stop = float(np.sum(codon_table == STOP_IDX)) / 64.0
+    want_neural = bool(need_3di_prof or need_pooled)
+
     fr_aa = []; fr_meta = []; fr_spans = []
-    for si in range(Ns):
-        a = s_aa_list[si]; L = len(a)
-        if L == 0:
+    for qi in range(Nq):
+        frames_6 = []; meta_6 = []
+        for s_loc in (0, 1):
+            si = 2 * qi + s_loc
+            a = s_aa_list[si]; L = len(a)
+            s0 = int(s_offsets[si])
+            if L > 0:
+                q_aa_flat[s0 : s0 + L] = a
+            for ph in range(3):
+                fa = a[ph::3] if L > ph else np.empty(0, dtype=np.uint8)
+                frames_6.append(fa)
+                meta_6.append((si, s0, ph, fa))
+        if not want_neural:
             continue
-        s0 = int(s_offsets[si])
-        q_aa_flat[s0 : s0 + L] = a
-        w_list = win_by_si[si]
-        for ph in range(3):
-            fa = a[ph::3]
-            if len(fa) >= 3:
+        keep_6 = _active_shadow_frames_6(frames_6, p_stop)
+        for keep_f, (si, s0, ph, fa) in zip(keep_6, meta_6):
+            if keep_f and len(fa) >= 3:
                 fr_aa.append(fa)
                 fr_meta.append((s0, ph, len(fa)))
                 spans = []
-                for wi, w0, wl in w_list:
+                for wi, w0, wl in win_by_si[si]:
                     w1 = w0 + wl
                     a0 = max(0, (w0 - ph + 2) // 3)
                     a1 = max(a0, (w1 - ph + 2) // 3)
@@ -1201,7 +1255,8 @@ def _encode_queries(
                 fr_spans.append(spans)
 
     q_3di_prof_flat = np.zeros((tot, 20), dtype=np.int8) if need_3di_prof else None
-    if fr_aa:
+    win_frame_conf = np.zeros((W, 3), dtype=np.float32) if need_pooled else np.empty((0, 3), dtype=np.float32)
+    if fr_aa and want_neural:
         spans_arg = fr_spans if need_pooled else None
         nsub_arg = (W * 3) if need_pooled else 0
         if need_3di_prof:
@@ -1219,12 +1274,16 @@ def _encode_queries(
             prof_l = None
         for k, (s0, ph, fl) in enumerate(fr_meta):
             sl = slice(s0 + ph, s0 + ph + 3 * fl, 3)
+            q_encoded_mask[sl] = 1
             q_3di_flat[sl] = s3_t1[k]
             if need_3di_prof:
                 q_conf_flat[sl] = cf_l[k]
             if prof_l is not None and q_3di_prof_flat is not None:
                 q_3di_prof_flat[sl] = prof_l[k]
-        win_frame_conf = np.ones((W, 3), dtype=np.float32) if need_pooled else np.empty((0, 3), dtype=np.float32)
+        if need_pooled and not need_3di_prof:
+            for spans_k in fr_spans:
+                for sub_i, _, _ in spans_k:
+                    win_frame_conf.reshape(-1)[sub_i] = 1.0
         if need_pooled and sub_res is not None:
             _, sub_p, _ = sub_res
             win_pooled = sub_p.reshape(W, 3, models.runner.hidden_size)
@@ -1242,13 +1301,27 @@ def _encode_queries(
     return {
         "q_names": q_names, "q_nt_lens": q_nt_lens, "s_lens": s_lens,
         "s_offsets": s_offsets, "q_aa": q_aa_flat, "q_3di": q_3di_flat, "q_conf": q_conf_flat,
-        "q_3di_prof": q_3di_prof_flat,
+        "q_3di_prof": q_3di_prof_flat, "q_encoded_mask": q_encoded_mask,
         "win_q_idx": np.array(wq_i, dtype=np.int32),
         "win_q_off": np.array(wq_o, dtype=np.int32),
         "win_q_len": np.array(wq_l, dtype=np.int32),
         "win_pooled": win_pooled,
         "win_frame_conf": win_frame_conf,
     }
+
+
+def _filter_windows_evalue(h: _compact.Windows | None, max_ev: float) -> _compact.Windows | None:
+    if h is None:
+        return None
+    m = h.ev <= float(max_ev)
+    if np.all(m):
+        return h
+    if not np.any(m):
+        return None
+    return _compact.Windows(
+        block=h.block, si=h.si[m], target=h.target[m], off=h.off[m], span=h.span[m],
+        ev=h.ev[m], bits=h.bits[m], joint=h.joint[m], trace=h.trace[m],
+    )
 
 
 def _chain_and_emit_chunk(
@@ -1388,6 +1461,9 @@ def _search_chunk_against_block(
     q_gpu: dict | None, use_gpu: bool,
     t_accum: dict,
     preselected: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    prev_survivors: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    pass2_joint_only: bool = False,
+    skip_keys: np.ndarray | None = None,
 ) -> list[list[dict]]:
     """Run one encoded query chunk against one mmap DB block; returns per-query list of surviving window hits."""
     Nq = len(qdata["q_names"])
@@ -1412,6 +1488,14 @@ def _search_chunk_against_block(
     stored_ids = None
     if preselected is not None:
         pair_wid, pair_q, pair_t, pair_off, pair_len = preselected
+        if skip_keys is not None and len(skip_keys) > 0 and len(pair_q) > 0:
+            pk64 = (pair_q.astype(np.uint64) << np.uint64(32)) | pair_t.astype(np.uint64)
+            pos_s = np.searchsorted(skip_keys, pk64)
+            in_sk = (pos_s < len(skip_keys)) & (skip_keys[np.minimum(pos_s, len(skip_keys) - 1)] == pk64)
+            if np.any(in_sk):
+                keep_sk = ~in_sk
+                pair_wid = pair_wid[keep_sk]
+                pair_q = pair_q[keep_sk]; pair_t = pair_t[keep_sk]; pair_off = pair_off[keep_sk]; pair_len = pair_len[keep_sk]
         t_accum["t_prefilter_s"] += time.perf_counter() - t1
         if len(pair_q) == 0:
             return per_q_hits
@@ -1427,7 +1511,7 @@ def _search_chunk_against_block(
                     wq_i, wq_o, wq_l, q_gpu_pref, t_gpu, csr_gpu,
                     models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                     blk.n_targets, top_k, csr["max_df"], MIN_UNGAPPED_SCORE,
-                    True, use_joint_channel,
+                    (not pass2_joint_only), use_joint_channel,
                     csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 3,
                     keep_ids_on_device=store,
                 )
@@ -1444,7 +1528,7 @@ def _search_chunk_against_block(
                 csr["d5_ind"], csr["d5_t"], csr["d5_p"],
                 csr["d5s_ind"], csr["d5s_t"], csr["d5s_p"],
                 blk.n_targets, top_k, csr["max_df"], MIN_UNGAPPED_SCORE,
-                True, use_joint_channel,
+                (not pass2_joint_only), use_joint_channel,
                 csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 3,
             )
 
@@ -1471,7 +1555,7 @@ def _search_chunk_against_block(
             if w_has.any():
                 vw = np.nonzero(w_has)[0]
                 # Cap dense retrieval at SPARSE_TOP_K (128) and keep stock PQ cosine retrieval for blastx
-                # (whitened fold-manifold B is used for 3rd-channel corroboration scoring only).
+                # (full-protein whitened W_qtr amplifies pooling noise on 150-300 bp fragments; whitened B stays for 3rd-channel corroboration).
                 k_dense = min(blk.n_targets, SPARSE_TOP_K)
                 top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], k_dense, device=dev)
                 k_eff = top_idx.shape[1]
@@ -1487,6 +1571,18 @@ def _search_chunk_against_block(
                         pair_off = np.concatenate([pair_off, qdata["win_q_off"][d_wids].astype(np.int32)])
                         pair_len = np.concatenate([pair_len, qdata["win_q_len"][d_wids].astype(np.int32)])
 
+        if prev_survivors is not None and len(prev_survivors[0]) > 0:
+            ps_q, ps_t, ps_o, ps_l = prev_survivors
+            # Map (si, off) -> window id cleanly
+            _wmap = {(int(qdata["win_q_idx"][wi]), int(qdata["win_q_off"][wi])): wi for wi in range(W)}
+            ps_w = np.array([_wmap.get((int(q_i), int(o_i)), -1) for q_i, o_i in zip(ps_q.tolist(), ps_o.tolist())], dtype=np.int32)
+            ok_ps = ps_w >= 0
+            if np.any(ok_ps):
+                pair_wid = np.concatenate([pair_wid, ps_w[ok_ps]])
+                pair_q = np.concatenate([pair_q, ps_q[ok_ps].astype(np.int32)])
+                pair_t = np.concatenate([pair_t, ps_t[ok_ps].astype(np.int32)])
+                pair_off = np.concatenate([pair_off, ps_o[ok_ps].astype(np.int32)])
+                pair_len = np.concatenate([pair_len, ps_l[ok_ps].astype(np.int32)])
         if len(pair_q) > 0:
             ord_d = np.lexsort((pair_off, pair_t, pair_q))
             pair_wid = pair_wid[ord_d]
@@ -1496,9 +1592,17 @@ def _search_chunk_against_block(
             keep[1:] = (pair_q[1:] != pair_q[:-1]) | (pair_t[1:] != pair_t[:-1]) | (pair_off[1:] != pair_off[:-1])
             pair_wid = pair_wid[keep]
             pair_q = pair_q[keep]; pair_t = pair_t[keep]; pair_off = pair_off[keep]; pair_len = pair_len[keep]
+            if skip_keys is not None and len(skip_keys) > 0 and len(pair_q) > 0:
+                pk64 = (pair_q.astype(np.uint64) << np.uint64(32)) | pair_t.astype(np.uint64)
+                pos_s = np.searchsorted(skip_keys, pk64)
+                in_sk = (pos_s < len(skip_keys)) & (skip_keys[np.minimum(pos_s, len(skip_keys) - 1)] == pk64)
+                if np.any(in_sk):
+                    keep_sk = ~in_sk
+                    pair_wid = pair_wid[keep_sk]
+                    pair_q = pair_q[keep_sk]; pair_t = pair_t[keep_sk]; pair_off = pair_off[keep_sk]; pair_len = pair_len[keep_sk]
         t_accum["t_prefilter_s"] += time.perf_counter() - t1
 
-    if len(pair_q) == 0:
+    if len(pair_q) == 0 and not (preselected is None and k_cap > k_init and W > 0 and np.any(cand_t[:, k_init - 1] >= 0)):
         return per_q_hits
 
     # DP scoring (+ exact fp32 rescore for saturated pairs)
@@ -1557,14 +1661,25 @@ def _search_chunk_against_block(
             qry_k = np.empty(len(sat_w), dtype=pk_dt)
             qry_k["q"] = last_q; qry_k["t"] = last_t; qry_k["o"] = last_o
             l_pos = np.searchsorted(all_k, qry_k)
-            if (not use_gpu_blk) and _CPU_DP_IS_INT16:
-                l_se, l_sj = _score_pairs(
-                    pair_q[l_pos], pair_t[l_pos], pair_off[l_pos], pair_len[l_pos],
+            in_all = (l_pos < len(all_k)) & (all_k[np.minimum(l_pos, max(0, len(all_k) - 1))] == qry_k) if len(all_k) > 0 else np.zeros(len(qry_k), dtype=bool)
+            l_se = np.empty(len(qry_k), dtype=np.float32)
+            l_sj = np.empty(len(qry_k), dtype=np.float32)
+            if np.any(in_all):
+                ip = l_pos[in_all]
+                if (not use_gpu_blk) and _CPU_DP_IS_INT16:
+                    l_se[in_all], l_sj[in_all] = _score_pairs(
+                        pair_q[ip], pair_t[ip], pair_off[ip], pair_len[ip],
+                        False, force_fp32=True,
+                    )
+                else:
+                    l_se[in_all] = sc_evo[ip]; l_sj[in_all] = sc_jnt[ip]
+            if not np.all(in_all):
+                miss = ~in_all
+                mw = sat_w[miss]
+                l_se[miss], l_sj[miss] = _score_pairs(
+                    last_q[miss], last_t[miss], last_o[miss], qdata["win_q_len"][mw].astype(np.int32),
                     False, force_fp32=True,
                 )
-            else:
-                l_se = sc_evo[l_pos]
-                l_sj = sc_jnt[l_pos]
             l_tau = win_tau[sat_w]
             l_inv_sq = 1.0 / np.sqrt(np.maximum(1.0, l_tau))
             l_ae = compute_pair_areas_batch_numba(last_q, last_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
@@ -1591,6 +1706,15 @@ def _search_chunk_against_block(
                     w_orig = need_ext[ew]
                     epq = qdata["win_q_idx"][w_orig].astype(np.int32)
                     ept = ext_t_new[em].astype(np.int32)
+                    if skip_keys is not None and len(skip_keys) > 0 and len(epq) > 0:
+                        epk = (epq.astype(np.uint64) << np.uint64(32)) | ept.astype(np.uint64)
+                        eps = np.searchsorted(skip_keys, epk)
+                        esk = (eps < len(skip_keys)) & (skip_keys[np.minimum(eps, len(skip_keys) - 1)] == epk)
+                        if np.any(esk):
+                            w_orig = w_orig[~esk]; epq = epq[~esk]; ept = ept[~esk]
+                else:
+                    w_orig = np.empty(0, dtype=np.int32); epq = np.empty(0, dtype=np.int32); ept = np.empty(0, dtype=np.int32)
+                if len(epq) > 0:
                     epo = qdata["win_q_off"][w_orig].astype(np.int32)
                     epl = qdata["win_q_len"][w_orig].astype(np.int32)
                     ese, esj = _score_pairs(epq, ept, epo, epl, False)
@@ -1613,6 +1737,8 @@ def _search_chunk_against_block(
 
     del stored_ids
     t_accum["t_align_s"] += time.perf_counter() - t2
+    if len(pair_q) == 0:
+        return per_q_hits
 
     # Per-window Bartlett tau_LR + exact branch-and-bound nominal filter
     t3 = time.perf_counter()
@@ -1887,11 +2013,14 @@ def search(
     use_layer2_comp: bool = True,
     use_layer3_rev: bool = True,
     keep_nonoverlapping_hsps: bool = False,
+    num_iterations: int = 2,
     return_hits: bool = True,
     quiet: bool = False,
     return_stats: bool = False,
 ):
     """Streaming, block-sharded PARALLAX blastx search (zero tuning knobs, bounded RAM for 100M+ reads & nr!)."""
+    if isinstance(num_iterations, bool) or not isinstance(num_iterations, (int, np.integer)) or int(num_iterations) not in (1, 2):
+        raise ValueError(f"num_iterations must be 1 or 2 (got {num_iterations!r})")
     t0 = time.perf_counter()
     own_model = models is None
     if own_model:
@@ -1932,17 +2061,21 @@ def search(
         # marginalizes posterior uncertainty; avoids per-residue lambda(alpha_i) drift!)
         _w3 = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
         _cc = max(0.1, float(getattr(models, "c_cal", 0.6826)))
+        enc_f32 = qdata["q_encoded_mask"].astype(np.float32) if "q_encoded_mask" in qdata else 1.0
         q_alpha_joint = (
-            (((_w3 / _cc) * np.sqrt(np.clip(qdata["q_conf"], 0.0, 1.0))).astype(np.float32) if getattr(idx, "t_conf_packed", False) else np.full(len(qdata["q_aa"]), _w3, dtype=np.float32))
+            (enc_f32 * (((_w3 / _cc) * np.sqrt(np.clip(qdata["q_conf"], 0.0, 1.0))).astype(np.float32) if getattr(idx, "t_conf_packed", False) else np.full(len(qdata["q_aa"]), _w3, dtype=np.float32)))
             if use_joint_channel else np.zeros(len(qdata["q_aa"]), dtype=np.float32)
         )
         # Pinsker-scaled confidence weight for the hard-3Di prefilter (DP keeps constant 0.58 with soft-3Di)
         q_alpha_pref = (
-            (float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX)) * np.sqrt(np.clip(qdata["q_conf"], 0.0, 1.0))).astype(np.float32)
+            (enc_f32 * (float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX)) * np.sqrt(np.clip(qdata["q_conf"], 0.0, 1.0))).astype(np.float32))
             if use_joint_channel else np.zeros(len(qdata["q_aa"]), dtype=np.float32)
         )
         q_alpha_zero = np.zeros_like(q_alpha_joint)
-        q_bias = compute_3di_comp_bias_cpu(qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], MAT3DI_NATS, 20, 0.95, 3)
+        q_bias = (
+            (enc_f32 * compute_3di_comp_bias_cpu(qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], MAT3DI_NATS, 20, 0.95, 3))
+            if use_joint_channel else np.zeros(len(qdata["q_aa"]), dtype=np.float32)
+        )
         t_accum["t_encode_s"] += time.perf_counter() - te0
         return qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias
 
@@ -1963,7 +2096,23 @@ def search(
             qg["q_3di_prof"] = torch.from_numpy(qdata["q_3di_prof"]).to(dev)
         return qg
 
-    def _merge_chained(acc: list[list[dict]], new_ch: list[list[dict]]):
+    from ._iterative import (
+        build_blastx_round_profiles,
+        default_inclusion_evalue,
+        get_block_digests,
+    )
+
+    n_iters = int(num_iterations)
+    inc_ev_eff = default_inclusion_evalue(idx.total_aa, idx.n_targets)
+    # Strict -e / -k invariance: when n_iters > 1, Pass 1 & Pass 2 retain internal candidates at
+    # e_work = max(evalue, inc_ev_eff) and k_work = max(max_target_seqs, 500); user -e & -k apply ONLY on emission!
+    e_work = max(float(evalue), 1e-3, float(inc_ev_eff)) if (n_iters > 1 and use_joint_channel) else float(evalue)
+    k_work = max(int(max_target_seqs), 500) if (n_iters > 1 and use_joint_channel) else int(max_target_seqs)
+    blocks_by_id = {b.block_id: bi for bi, b in enumerate(idx.blocks)}
+    blk_digs = [get_block_digests(b) for b in idx.blocks] if (n_iters > 1 and use_joint_channel) else []
+
+    def _merge_chained(acc: list[list[dict]], new_ch: list[list[dict]], k_lim: int | None = None):
+        k_use = k_work if k_lim is None else int(k_lim)
         for qi, nh in enumerate(new_ch):
             if not nh:
                 continue
@@ -1972,21 +2121,372 @@ def search(
                 acc[qi] = list(nh)
                 continue
             cur.extend(nh)
-            # Keep top max_target_seqs targets ranked by best HSP (evalue, -bitscore)
             by_t: dict[int, list[dict]] = {}
             for h in cur:
                 by_t.setdefault(h["g_ti"], []).append(h)
-            if len(by_t) > max_target_seqs:
-                top_ts = sorted(by_t.items(), key=lambda kv: min((x["evalue"], -x["bitscore"]) for x in kv[1]))[:max_target_seqs]
+            if len(by_t) > k_use:
+                top_ts = sorted(by_t.items(), key=lambda kv: min((x["evalue"], -x["bitscore"], str(x["sseqid"])) for x in kv[1]))[:k_use]
                 cur = [h for _, hl in top_ts for h in hl]
             acc[qi] = cur
+
+    def _match_bx_locus(h_item: dict, q_loci: list[dict]) -> int:
+        sb_h = int(h_item.get("strand", 0))
+        sq0_h = int(h_item.get("s_qstart", 0))
+        sq1_h = int(h_item.get("s_qend", sq0_h + 1))
+        best_li = -1; best_ov = 0
+        for li_m, loc_m in enumerate(q_loci):
+            if loc_m["strand"] != sb_h:
+                continue
+            ov = min(sq1_h, int(loc_m["s_hi"])) - max(sq0_h, int(loc_m["s_lo"]))
+            if ov > best_ov:
+                best_ov = ov; best_li = li_m
+        return best_li
+
+    def _merge_bx_pass2_hits(
+        r1_hits_by_q: list[list[dict]],
+        merged_hits: list[list[dict]],
+        round_m: list[list[dict]],
+        ref_q: list[int],
+        loci_by_ai: list[list[dict]],
+        self_digs_by_ai: list[set[tuple[int, int]]],
+    ):
+        """Merge Pass-2 blastx hits with per-locus isolation, Bonferroni multiplicity charge, and zero unfloored li_n < 0 leaks."""
+        n_rd_f = float(n_iters)
+        for ai_u, qi_u in enumerate(ref_q):
+            q_loci = loci_by_ai[ai_u]
+            self_digs = self_digs_by_ai[ai_u]
+            cand_hsps: list[dict] = []
+
+            # 1. Pass-1 hits: seeds & exact self-frame keep E1 untouched; non-seeds inside updated loci pay Bonferroni n_rounds * E1;
+            #    hits outside updated loci keep E1 untouched!
+            for h_1 in r1_hits_by_q[qi_u]:
+                if "block_id" not in h_1:
+                    continue
+                li_1 = _match_bx_locus(h_1, q_loci)
+                if li_1 >= 0:
+                    bi_1 = blocks_by_id[int(h_1["block_id"])]
+                    ti_1 = int(h_1["loc_ti"])
+                    d_1 = (int(blk_digs[bi_1][0][ti_1]), int(blk_digs[bi_1][1][ti_1]))
+                    if d_1 in q_loci[li_1]["seed_digests"] or d_1 in self_digs:
+                        cand_hsps.append(h_1)
+                    else:
+                        ev1_adj = min(1e300, float(h_1["evalue"]) * n_rd_f)
+                        if ev1_adj <= e_work:
+                            h_c = dict(h_1); h_c["evalue"] = ev1_adj
+                            cand_hsps.append(h_c)
+                else:
+                    cand_hsps.append(h_1)
+
+            # 2. Pass-2 hits: ONLY inside updated loci (li_n >= 0 — closes unfloored active-window loophole!),
+            #    excluding seed digests & self-frame digests, charged max(n_rounds * E2, g_floor_locus)!
+            for h_n in round_m[ai_u]:
+                if "block_id" not in h_n:
+                    continue
+                li_n = _match_bx_locus(h_n, q_loci)
+                if li_n < 0:
+                    continue
+                loc_n = q_loci[li_n]
+                bi_n = blocks_by_id[int(h_n["block_id"])]
+                ti_n = int(h_n["loc_ti"])
+                d_n = (int(blk_digs[bi_n][0][ti_n]), int(blk_digs[bi_n][1][ti_n]))
+                if d_n in loc_n["seed_digests"] or d_n in self_digs:
+                    continue
+                ev_fl = max(min(1e300, float(h_n["evalue"]) * n_rd_f), float(loc_n["guarantor_floor"]))
+                if ev_fl <= e_work:
+                    h_c = dict(h_n); h_c["evalue"] = ev_fl
+                    cand_hsps.append(h_c)
+
+            by_g: dict[int, list[dict]] = {}
+            for h_x in cand_hsps:
+                by_g.setdefault(int(h_x["g_ti"]), []).append(h_x)
+            dedup_g: list[tuple[tuple[float, float, str], list[dict]]] = []
+            for g_id, hl_g in by_g.items():
+                hl_g.sort(key=lambda x: (x["evalue"], -x["bitscore"], str(x["sseqid"]), min(int(x["qstart"]), int(x["qend"]))))
+                kept_g = []
+                kept_ivs: list[tuple[int, int]] = []
+                for h_cand in hl_g:
+                    lo_c = min(int(h_cand["qstart"]), int(h_cand["qend"]))
+                    hi_c = max(int(h_cand["qstart"]), int(h_cand["qend"]))
+                    sp_c = max(1, hi_c - lo_c + 1)
+                    if any(2 * max(0, min(hi_c, b_iv) - max(lo_c, a_iv) + 1) >= min(sp_c, max(1, b_iv - a_iv + 1)) for a_iv, b_iv in kept_ivs):
+                        continue
+                    kept_ivs.append((lo_c, hi_c))
+                    kept_g.append(h_cand)
+                    if len(kept_g) >= eff_max_hsps:
+                        break
+                if kept_g:
+                    best_k = (float(kept_g[0]["evalue"]), -float(kept_g[0]["bitscore"]), str(kept_g[0]["sseqid"]))
+                    dedup_g.append((best_k, kept_g))
+            dedup_g.sort(key=lambda x: x[0])
+            merged_hits[qi_u] = [h_x for _, hl_k in dedup_g[:k_work] for h_x in hl_k]
+
+    _e_seed_cap = max(1e-3, float(inc_ev_eff))
+    def _run_bx_pass_chunk(qd_p, qa_j_p, qa_p_p, qa_z_p, qb_p, qg_p, prev_by_bi=None, pass2_joint_only: bool = False, skip_by_bi=None, seed_hits_out=None):
+        """Run one blastx search pass for a single chunk across 1 or N blocks."""
+        Nq_p = len(qd_p["q_names"])
+        if len(idx.blocks) == 1:
+            blk0 = idx.blocks[0]
+            ps0 = None
+            if prev_by_bi is not None and prev_by_bi.get(0):
+                pl0 = prev_by_bi[0]
+                ps0 = (
+                    np.array([x[0] for x in pl0], dtype=np.int32),
+                    np.array([x[1] for x in pl0], dtype=np.int32),
+                    np.array([x[2] for x in pl0], dtype=np.int32),
+                    np.array([x[3] for x in pl0], dtype=np.int32),
+                )
+            bh0 = _search_chunk_against_block(
+                qd_p, qa_j_p, qa_p_p, qa_z_p, qb_p,
+                blk0, idx, models, e_work, k_work,
+                use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev,
+                qg_p, use_gpu, t_accum, prev_survivors=ps0, pass2_joint_only=pass2_joint_only, skip_keys=(skip_by_bi.get(0) if skip_by_bi is not None else None),
+            )
+            if seed_hits_out is not None and e_work > _e_seed_cap:
+                bh0_s = _filter_windows_evalue(bh0, _e_seed_cap)
+                seed_hits_out.extend(list(_chain_and_emit_chunk(
+                    bh0_s, qd_p, qa_j_p, qa_z_p, qb_p,
+                    idx, models, qg_p, use_gpu, k_work, eff_max_hsps,
+                    release_multi_block=False,
+                )))
+            return list(_chain_and_emit_chunk(
+                bh0, qd_p, qa_j_p, qa_z_p, qb_p,
+                idx, models, qg_p, use_gpu, k_work, eff_max_hsps,
+                release_multi_block=False,
+            ))
+
+        t_mp0 = time.perf_counter()
+        W_ch = len(qd_p["win_q_idx"])
+        sp_ids_l, sp_sc_l = [], []
+        dn_ids_l, dn_sc_l = [], []
+        k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
+        k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work))
+        k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
+        _blk_offs = []
+        _acc_off = 0
+        for _b0 in idx.blocks:
+            _blk_offs.append(_acc_off); _acc_off += int(_b0.n_targets)
+        w_has = (np.linalg.norm(qd_p["win_pooled"], axis=2) > 1e-6).any(axis=1) if (use_dense_prefilter and use_joint_channel and W_ch > 0) else np.zeros(0, dtype=bool)
+        vw = np.nonzero(w_has)[0] if len(w_has) else np.empty(0, dtype=np.int64)
+        qg_pref = {**qg_p, "q_alpha": qg_p["q_alpha_pref"]} if (qg_p is not None and "q_alpha_pref" in qg_p) else qg_p
+        _sp_g = choose_block_seed_params(idx.total_aa)
+        _max_df_g = _sp_g[4]
+        _ban_g = idx.get_global_seed_ban_masks(dev if use_gpu else None)
+        for blk in idx.blocks:
+            ha_b = blk._target_views()
+            t_gpu_b = blk.get_gpu_dp(dev) if use_gpu else None
+            ugb = use_gpu and (t_gpu_b is not None) and (qg_p is not None)
+            csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g) if ugb else None
+            csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
+            if W_ch > 0 and blk.n_targets > 0:
+                if csr_g_b is not None:
+                    ct_b, cs_b = prefilter_unified_cuda(
+                        qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"],
+                        qg_pref, t_gpu_b, csr_g_b, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                        blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
+                        (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
+                    )
+                else:
+                    ct_b, cs_b = prefilter_unified_fast(
+                        qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"],
+                        qd_p["s_offsets"], qd_p["q_aa"], qd_p["q_3di"],
+                        qa_p_p if use_joint_channel else qa_z_p, qb_p,
+                        ha_b["t_offsets"], ha_b["t_aa"], ha_b["t_3di"], ha_b["t_bias"],
+                        BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
+                        csr_b["m6_ind"], csr_b["m6_t"], csr_b["m6_p"], csr_b["m6s_ind"], csr_b["m6s_t"], csr_b["m6s_p"],
+                        csr_b["m6a_ind"], csr_b["m6a_t"], csr_b["m6a_p"], csr_b["m6b_ind"], csr_b["m6b_t"], csr_b["m6b_p"],
+                        csr_b["d5_ind"], csr_b["d5_t"], csr_b["d5_p"], csr_b["d5s_ind"], csr_b["d5s_t"], csr_b["d5s_p"],
+                        blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
+                        (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
+                    )
+                sp_ids_l.append(ct_b); sp_sc_l.append(cs_b)
+            if len(vw) > 0 and blk.n_targets > 0:
+                di_b, ds_b = blk.dense_topk_windows(qd_p["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
+                dn_ids_l.append(di_b); dn_sc_l.append(ds_b)
+            blk.release_transient()
+        g_sp_b, g_sp_t = _merge_multiblock_topk(sp_ids_l, sp_sc_l, k_sp_g, blk_offsets=_blk_offs) if sp_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
+        g_dn_b, g_dn_t = _merge_multiblock_topk(dn_ids_l, dn_sc_l, k_dn_g, blk_offsets=_blk_offs) if dn_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
+        if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init:
+            _win_tau_g = compute_tau_pairs_cpu(qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"], qd_p["s_offsets"], qd_p["q_aa"], False)
+            _fm_r = getattr(models, "fold_manifold", None)
+            _has_fm_g = bool(use_joint_channel and use_dense_prefilter and _fm_r is not None and all(_fm_r.supports_block(_b0) for _b0 in idx.blocks))
+            _bonf_g = _fm_r.corrob_cal(False)[2] if _has_fm_g else max(1.0, min(2.0, float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0))
+            _ext_thr_g = min(e_work, 1e-3)
+            def _eval_sat_bx(sat_w, sat_b, sat_t):
+                out_n = np.zeros(len(sat_w), dtype=bool)
+                for _bi in np.unique(sat_b):
+                    _bi_i = int(_bi)
+                    if _bi_i < 0: continue
+                    _sel = np.nonzero(sat_b == _bi_i)[0]
+                    _w_s = sat_w[_sel]; _t_s = sat_t[_sel].astype(np.int32)
+                    _q_s = qd_p["win_q_idx"][_w_s].astype(np.int32)
+                    _o_s = qd_p["win_q_off"][_w_s].astype(np.int32)
+                    _l_s = qd_p["win_q_len"][_w_s].astype(np.int32)
+                    _blk_s = idx.blocks[_bi_i]
+                    _ha_s = _blk_s._target_views()
+                    _tg_s = _blk_s.get_gpu_dp(dev) if use_gpu else None
+                    if use_gpu and (_tg_s is not None) and (qg_p is not None):
+                        _se_s, _sj_s = fsw3_dual_score_batch_cuda(
+                            _q_s, _t_s, _o_s, _l_s, qg_p, _tg_s, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                            CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
+                            go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J,
+                        )
+                    else:
+                        _se_s, _sj_s = fsw3_dual_score_batch_cpu(
+                            _q_s, _t_s, _o_s, _l_s, qd_p["s_offsets"], qd_p["q_aa"], qd_p["q_3di"],
+                            qa_j_p if use_joint_channel else qa_z_p, qb_p,
+                            _ha_s["t_offsets"], _ha_s["t_aa"], _ha_s["t_3di"], _ha_s["t_rvq"], _ha_s["t_bias"],
+                            models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                            CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
+                            q_3di_prof_flat=qd_p["q_3di_prof"],
+                            go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J, force_fp32=True,
+                        )
+                    _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _win_tau_g[_w_s]))
+                    _ae_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_p["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+                    _ev_s = clamped_exp_evalue(_bonf_g * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
+                    if use_joint_channel:
+                        _aj_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_p["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
+                        _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bonf_g * cal_j.K0 * _aj_s, (cal_j.lam0 * _inv_s) * _sj_s))
+                    out_n[_sel] = _ev_s <= _ext_thr_g
+                    _blk_s.release_transient()
+                return out_n
+            g_sp_b, g_sp_t = _apply_multiblock_adaptive_extension(g_sp_b, g_sp_t, k_sp_init, _eval_sat_bx)
+        t_accum["t_prefilter_s"] += time.perf_counter() - t_mp0
+        _wmap_p = {(int(qd_p["win_q_idx"][wi]), int(qd_p["win_q_off"][wi])): wi for wi in range(W_ch)} if prev_by_bi is not None else None
+        merged_p: list[list[dict]] = [[] for _ in range(Nq_p)]
+        for bi, blk in enumerate(idx.blocks):
+            pw_l, pt_l = [], []
+            if g_sp_b.size > 0:
+                m_sp = (g_sp_b == bi) & (g_sp_t >= 0)
+                if m_sp.any():
+                    wi_s, _ = np.nonzero(m_sp)
+                    pw_l.append(wi_s.astype(np.int32)); pt_l.append(g_sp_t[m_sp].astype(np.int32))
+            if g_dn_b.size > 0:
+                m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
+                if m_dn.any():
+                    wi_d, _ = np.nonzero(m_dn)
+                    pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
+            if prev_by_bi is not None and prev_by_bi.get(bi):
+                pl_b = prev_by_bi[bi]
+                pw_ps = np.array([_wmap_p.get((x[0], x[2]), -1) for x in pl_b], dtype=np.int32)
+                pt_ps = np.array([x[1] for x in pl_b], dtype=np.int32)
+                ok_ps = pw_ps >= 0
+                if np.any(ok_ps):
+                    pw_l.append(pw_ps[ok_ps]); pt_l.append(pt_ps[ok_ps])
+            if not pw_l:
+                continue
+            pw = np.concatenate(pw_l); pt = np.concatenate(pt_l)
+            pq = qd_p["win_q_idx"][pw].astype(np.int32)
+            po = qd_p["win_q_off"][pw].astype(np.int32)
+            pl = qd_p["win_q_len"][pw].astype(np.int32)
+            ord_d = np.lexsort((po, pt, pq))
+            pw = pw[ord_d]; pq = pq[ord_d]; pt = pt[ord_d]; po = po[ord_d]; pl = pl[ord_d]
+            keep = np.empty(len(pq), dtype=bool); keep[0] = True
+            keep[1:] = (pq[1:] != pq[:-1]) | (pt[1:] != pt[:-1]) | (po[1:] != po[:-1])
+            bh = _search_chunk_against_block(
+                qd_p, qa_j_p, qa_p_p, qa_z_p, qb_p,
+                blk, idx, models, e_work, k_work,
+                use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev,
+                qg_p, use_gpu, t_accum,
+                preselected=(pw[keep], pq[keep], pt[keep], po[keep], pl[keep]),
+                pass2_joint_only=pass2_joint_only,
+                skip_keys=(skip_by_bi.get(bi) if skip_by_bi is not None else None),
+            )
+            if seed_hits_out is not None and e_work > _e_seed_cap:
+                if not seed_hits_out:
+                    seed_hits_out.extend([[] for _ in range(Nq_p)])
+                bh_s = _filter_windows_evalue(bh, _e_seed_cap)
+                ch_bs = _chain_and_emit_chunk(
+                    bh_s, qd_p, qa_j_p, qa_z_p, qb_p,
+                    idx, models, qg_p, use_gpu, k_work, eff_max_hsps,
+                    release_multi_block=False,
+                )
+                _merge_chained(seed_hits_out, ch_bs, k_lim=k_work)
+            ch_b = _chain_and_emit_chunk(
+                bh, qd_p, qa_j_p, qa_z_p, qb_p,
+                idx, models, qg_p, use_gpu, k_work, eff_max_hsps,
+                release_multi_block=False,
+            )
+            _merge_chained(merged_p, ch_b, k_lim=k_work)
+            blk.release_transient()
+        return merged_p
+
+    def _refine_bx_chunk(r1_hits: list[list[dict]], qdata_0: dict, qa_j_0: np.ndarray, qb_0: np.ndarray, q_gpu_0: dict | None = None, r1_seed_hits: list[list[dict]] | None = None):
+        """Run Pass 2..n_iters aligned-footprint 3Di profile refinement on a single blastx chunk."""
+        if n_iters <= 1 or not use_joint_channel or qdata_0.get("q_3di_prof") is None:
+            return r1_hits
+        Nq_c = len(qdata_0["q_names"])
+        r1_hits_by_q = [list(hl) for hl in r1_hits]
+        merged_hits = [list(hl) for hl in r1_hits_by_q]
+        q3_cur = qdata_0["q_3di"].copy()
+        qp_cur = qdata_0["q_3di_prof"].copy()
+        qb_cur = qb_0.copy()
+        qa_j_cur = qa_j_0.copy()
+        q_gpu_cur = q_gpu_0
+        seed_guar_by_q_locus: list[list[tuple]] = [[] for _ in range(Nq_c)]
+        prev_sigs = [b"" for _ in range(Nq_c)]
+        act_cand = list(range(Nq_c))
+        _w3 = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+        _cc = max(0.1, float(getattr(models, "c_cal", 0.6826)))
+
+        for _it in range(2, n_iters + 1):
+            _seed_src = (r1_seed_hits if (_it == 2 and r1_seed_hits is not None and len(r1_seed_hits) == Nq_c) else merged_hits)
+            pr = build_blastx_round_profiles(
+                act_cand, _seed_src, k_work, prev_sigs, qdata_0, qa_j_cur,
+                q3_cur, qp_cur, qb_cur, idx, models, inc_ev_eff, n_iters, seed_guar_by_q_locus,
+                q_gpu=q_gpu_cur, use_gpu=use_gpu,
+            )
+            if pr is None:
+                break
+            ref_q = pr["refined_q"]
+            qd_a = pr["qdata_act"]
+            enc_a = qd_a["q_encoded_mask"].astype(np.float32)
+            qa_j_a = enc_a * (((_w3 / _cc) * np.sqrt(np.clip(qd_a["q_conf"], 0.0, 1.0))).astype(np.float32) if getattr(idx, "t_conf_packed", False) else np.full(len(qd_a["q_aa"]), _w3, dtype=np.float32))
+            qa_p_a = enc_a * (_w3 * np.sqrt(np.clip(qd_a["q_conf"], 0.0, 1.0))).astype(np.float32)
+            qa_z_a = np.zeros_like(qa_j_a)
+            qb_a = enc_a * compute_3di_comp_bias_cpu(qd_a["s_offsets"], qd_a["q_aa"], qd_a["q_3di"], MAT3DI_NATS, 20, 0.95, 3)
+
+            for ai_u, qi_u in enumerate(ref_q):
+                for sb in (0, 1):
+                    os0, os1 = int(qdata_0["s_offsets"][(qi_u << 1) | sb]), int(qdata_0["s_offsets"][((qi_u << 1) | sb) + 1])
+                    as0, as1 = int(qd_a["s_offsets"][(ai_u << 1) | sb]), int(qd_a["s_offsets"][((ai_u << 1) | sb) + 1])
+                    q3_cur[os0:os1] = qd_a["q_3di"][as0:as1]
+                    qp_cur[os0:os1] = qd_a["q_3di_prof"][as0:as1]
+                    qb_cur[os0:os1] = qb_a[as0:as1]
+                    qa_j_cur[os0:os1] = qa_j_a[as0:as1]
+            if _it < n_iters and use_gpu and q_gpu_cur is not None:
+                q_gpu_cur = {
+                    **q_gpu_cur,
+                    "q_3di": torch.from_numpy(q3_cur).to(dev),
+                    "q_3di_prof": torch.from_numpy(qp_cur).to(dev),
+                    "q_alpha": torch.from_numpy(qa_j_cur).to(dev),
+                    "q_bias": torch.from_numpy(qb_cur).to(dev),
+                }
+
+            qg_a = _upload_q(qd_a, qa_j_a, qa_p_a, qb_a)
+            round_m = _run_bx_pass_chunk(qd_a, qa_j_a, qa_p_a, qa_z_a, qb_a, qg_a, prev_by_bi=pr["prev_surv_by_bi"], pass2_joint_only=True, skip_by_bi=pr.get("skip_keys_by_bi"))
+            del qg_a
+            _merge_bx_pass2_hits(r1_hits_by_q, merged_hits, round_m, ref_q, pr["loci_by_ai"], pr["self_digs_by_ai"])
+            act_cand = ref_q
+        return merged_hits
 
     def _emit_chunk(chained_all: list[list[dict]]):
         nonlocal n_hits_written
         for qh in chained_all:
             if not qh:
                 continue
-            qh.sort(key=lambda x: (x["evalue"], -x["bitscore"]))
+            # Apply user's -e and -k output filters ONLY on emission (strict -e / -k invariance!)
+            if float(evalue) < e_work:
+                qh = [h for h in qh if float(h["evalue"]) <= float(evalue)]
+                if not qh:
+                    continue
+            if int(max_target_seqs) < k_work:
+                by_t: dict[int, list[dict]] = {}
+                for h in qh:
+                    by_t.setdefault(int(h["g_ti"]), []).append(h)
+                if len(by_t) > int(max_target_seqs):
+                    top_ts = sorted(by_t.items(), key=lambda kv: min((x["evalue"], -x["bitscore"], str(x["sseqid"])) for x in kv[1]))[:int(max_target_seqs)]
+                    qh = [h for _, hl in top_ts for h in hl]
+            qh.sort(key=lambda x: (x["evalue"], -x["bitscore"], str(x["sseqid"])))
             for h in qh:
                 line = format_hit_line(h, cols)
                 n_hits_written += 1
@@ -2004,23 +2504,14 @@ def search(
                     n_queries_total += len(recs); continue
                 qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _prep_chunk(recs)
                 if own_model and exhausted:
-                    # The query arrays own all features. Scoring still needs
-                    # the codebooks and calibrators, but not the encoder.
                     models.runner = None
                 q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias)
-                bh = _search_chunk_against_block(
-                    qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
-                    blk, idx, models, evalue, max_target_seqs,
-                    use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev,
-                    q_gpu, use_gpu, t_accum,
-                )
-                chained_all = _chain_and_emit_chunk(
-                    bh, qdata, q_alpha_joint, q_alpha_zero, q_bias,
-                    idx, models, q_gpu, use_gpu, max_target_seqs, eff_max_hsps,
-                    release_multi_block=False,
-                )
+                r1_seed_c1 = [] if (n_iters > 1 and e_work > _e_seed_cap) else None
+                chained_r1 = _run_bx_pass_chunk(qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, q_gpu, seed_hits_out=r1_seed_c1)
+                chained_all = _refine_bx_chunk(chained_r1, qdata, q_alpha_joint, q_bias, q_gpu_0=q_gpu, r1_seed_hits=r1_seed_c1)
+                del q_gpu
                 _emit_chunk(chained_all)
-                del q_gpu, qdata, q_alpha_joint, q_alpha_zero, q_bias, bh, chained_all
+                del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, chained_r1, chained_all
         else:
             chunk_iter = iter_sequence_chunks(query_fasta, max_chunk_nt=chunk_nt)
             first_recs = next(chunk_iter, None)
@@ -2029,151 +2520,19 @@ def search(
             else:
                 second_recs = next(chunk_iter, None)
                 if second_recs is None:
-                    # Single chunk across multiple blocks: chain per-block before release (zero block reload!)
                     qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _prep_chunk(first_recs)
                     if own_model:
                         models.runner = None
                     q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias)
-                    # Exact global across-block top-K prefilter merge -> 100% 1-block == N-block determinism!
-                    t_mp0 = time.perf_counter()
-                    W_ch = len(qdata["win_q_idx"])
-                    sp_ids_l, sp_sc_l = [], []
-                    dn_ids_l, dn_sc_l = [], []
-                    k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
-                    k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, max_target_seqs))
-                    k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
-                    _blk_offs = []
-                    _acc_off = 0
-                    for _b0 in idx.blocks:
-                        _blk_offs.append(_acc_off); _acc_off += int(_b0.n_targets)
-                    w_has = (np.linalg.norm(qdata["win_pooled"], axis=2) > 1e-6).any(axis=1) if (use_dense_prefilter and use_joint_channel and W_ch > 0) else np.zeros(0, dtype=bool)
-                    vw = np.nonzero(w_has)[0] if len(w_has) else np.empty(0, dtype=np.int64)
-                    q_gpu_pref = {**q_gpu, "q_alpha": q_gpu["q_alpha_pref"]} if (q_gpu is not None and "q_alpha_pref" in q_gpu) else q_gpu
-                    _sp_g = choose_block_seed_params(idx.total_aa)
-                    _max_df_g = _sp_g[4]
-                    _ban_g = idx.get_global_seed_ban_masks(dev if use_gpu else None)
-                    for blk in idx.blocks:
-                        ha_b = blk._target_views()
-                        t_gpu_b = blk.get_gpu_dp(dev) if use_gpu else None
-                        ugb = use_gpu and (t_gpu_b is not None) and (q_gpu is not None)
-                        csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g) if ugb else None
-                        csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
-                        if W_ch > 0 and blk.n_targets > 0:
-                            if csr_g_b is not None:
-                                ct_b, cs_b = prefilter_unified_cuda(
-                                    qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"],
-                                    q_gpu_pref, t_gpu_b, csr_g_b, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                                    blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                                    True, use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
-                                )
-                            else:
-                                ct_b, cs_b = prefilter_unified_fast(
-                                    qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"],
-                                    qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
-                                    q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias,
-                                    ha_b["t_offsets"], ha_b["t_aa"], ha_b["t_3di"], ha_b["t_bias"],
-                                    BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
-                                    csr_b["m6_ind"], csr_b["m6_t"], csr_b["m6_p"], csr_b["m6s_ind"], csr_b["m6s_t"], csr_b["m6s_p"],
-                                    csr_b["m6a_ind"], csr_b["m6a_t"], csr_b["m6a_p"], csr_b["m6b_ind"], csr_b["m6b_t"], csr_b["m6b_p"],
-                                    csr_b["d5_ind"], csr_b["d5_t"], csr_b["d5_p"], csr_b["d5s_ind"], csr_b["d5s_t"], csr_b["d5s_p"],
-                                    blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                                    True, use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
-                                )
-                            sp_ids_l.append(ct_b); sp_sc_l.append(cs_b)
-                        if len(vw) > 0 and blk.n_targets > 0:
-                            di_b, ds_b = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
-                            dn_ids_l.append(di_b); dn_sc_l.append(ds_b)
-                        blk.release_transient()
-                    g_sp_b, g_sp_t = _merge_multiblock_topk(sp_ids_l, sp_sc_l, k_sp_g, blk_offsets=_blk_offs) if sp_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
-                    g_dn_b, g_dn_t = _merge_multiblock_topk(dn_ids_l, dn_sc_l, k_dn_g, blk_offsets=_blk_offs) if dn_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
-                    if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init:
-                        _win_tau_g = compute_tau_pairs_cpu(qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"], qdata["s_offsets"], qdata["q_aa"], False)
-                        _fm_r = getattr(models, "fold_manifold", None)
-                        _has_fm_g = bool(use_joint_channel and use_dense_prefilter and _fm_r is not None and all(_fm_r.supports_block(_b0) for _b0 in idx.blocks))
-                        _bonf_g = _fm_r.corrob_cal(False)[2] if _has_fm_g else max(1.0, min(2.0, float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0))
-                        _ext_thr_g = min(evalue, 1e-3)
-                        def _eval_sat_bx(sat_w, sat_b, sat_t):
-                            out_n = np.zeros(len(sat_w), dtype=bool)
-                            for _bi in np.unique(sat_b):
-                                _bi_i = int(_bi)
-                                if _bi_i < 0: continue
-                                _sel = np.nonzero(sat_b == _bi_i)[0]
-                                _w_s = sat_w[_sel]; _t_s = sat_t[_sel].astype(np.int32)
-                                _q_s = qdata["win_q_idx"][_w_s].astype(np.int32)
-                                _o_s = qdata["win_q_off"][_w_s].astype(np.int32)
-                                _l_s = qdata["win_q_len"][_w_s].astype(np.int32)
-                                _blk_s = idx.blocks[_bi_i]
-                                _ha_s = _blk_s._target_views()
-                                _tg_s = _blk_s.get_gpu_dp(dev) if use_gpu else None
-                                if use_gpu and (_tg_s is not None) and (q_gpu is not None):
-                                    _se_s, _sj_s = fsw3_dual_score_batch_cuda(
-                                        _q_s, _t_s, _o_s, _l_s, q_gpu, _tg_s, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                                        CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
-                                        go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J,
-                                    )
-                                else:
-                                    _se_s, _sj_s = fsw3_dual_score_batch_cpu(
-                                        _q_s, _t_s, _o_s, _l_s, qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
-                                        q_alpha_joint if use_joint_channel else q_alpha_zero, q_bias,
-                                        _ha_s["t_offsets"], _ha_s["t_aa"], _ha_s["t_3di"], _ha_s["t_rvq"], _ha_s["t_bias"],
-                                        models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                                        CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
-                                        q_3di_prof_flat=qdata["q_3di_prof"],
-                                        go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J, force_fp32=True,
-                                    )
-                                _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _win_tau_g[_w_s]))
-                                _ae_s = compute_pair_areas_batch_numba(_q_s, _t_s, qdata["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-                                _ev_s = clamped_exp_evalue(_bonf_g * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
-                                if use_joint_channel:
-                                    _aj_s = compute_pair_areas_batch_numba(_q_s, _t_s, qdata["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
-                                    _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bonf_g * cal_j.K0 * _aj_s, (cal_j.lam0 * _inv_s) * _sj_s))
-                                out_n[_sel] = _ev_s <= _ext_thr_g
-                                _blk_s.release_transient()
-                            return out_n
-                        g_sp_b, g_sp_t = _apply_multiblock_adaptive_extension(g_sp_b, g_sp_t, k_sp_init, _eval_sat_bx)
-                    t_accum["t_prefilter_s"] += time.perf_counter() - t_mp0
-                    merged: list[list[dict]] = [[] for _ in range(len(first_recs))]
-                    for bi, blk in enumerate(idx.blocks):
-                        pw_l, pt_l = [], []
-                        if g_sp_b.size > 0:
-                            m_sp = (g_sp_b == bi) & (g_sp_t >= 0)
-                            if m_sp.any():
-                                wi_s, _ = np.nonzero(m_sp)
-                                pw_l.append(wi_s.astype(np.int32)); pt_l.append(g_sp_t[m_sp].astype(np.int32))
-                        if g_dn_b.size > 0:
-                            m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
-                            if m_dn.any():
-                                wi_d, _ = np.nonzero(m_dn)
-                                pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
-                        if not pw_l:
-                            continue
-                        pw = np.concatenate(pw_l); pt = np.concatenate(pt_l)
-                        pq = qdata["win_q_idx"][pw].astype(np.int32)
-                        po = qdata["win_q_off"][pw].astype(np.int32)
-                        pl = qdata["win_q_len"][pw].astype(np.int32)
-                        ord_d = np.lexsort((po, pt, pq))
-                        pw = pw[ord_d]; pq = pq[ord_d]; pt = pt[ord_d]; po = po[ord_d]; pl = pl[ord_d]
-                        keep = np.empty(len(pq), dtype=bool); keep[0] = True
-                        keep[1:] = (pq[1:] != pq[:-1]) | (pt[1:] != pt[:-1]) | (po[1:] != po[:-1])
-                        bh = _search_chunk_against_block(
-                            qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
-                            blk, idx, models, evalue, max_target_seqs,
-                            use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev,
-                            q_gpu, use_gpu, t_accum,
-                            preselected=(pw[keep], pq[keep], pt[keep], po[keep], pl[keep]),
-                        )
-                        ch_b = _chain_and_emit_chunk(
-                            bh, qdata, q_alpha_joint, q_alpha_zero, q_bias,
-                            idx, models, q_gpu, use_gpu, max_target_seqs, eff_max_hsps,
-                            release_multi_block=False,
-                        )
-                        _merge_chained(merged, ch_b)
-                        blk.release_transient()
-                    _emit_chunk(merged)
-                    del q_gpu, qdata, q_alpha_joint, q_alpha_zero, q_bias, merged
+                    r1_seed_c2 = [] if (n_iters > 1 and e_work > _e_seed_cap) else None
+                    merged_r1 = _run_bx_pass_chunk(qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, q_gpu, seed_hits_out=r1_seed_c2)
+                    merged_all = _refine_bx_chunk(merged_r1, qdata, q_alpha_joint, q_bias, q_gpu_0=q_gpu, r1_seed_hits=r1_seed_c2)
+                    del q_gpu
+                    _emit_chunk(merged_all)
+                    del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, merged_r1, merged_all
                 else:
-                    # Multi-block AND multi-chunk: encode queries once to $TMPDIR, iterate `for blk: for chunk:`
-                    # so each DB block's transient CSR & GPU store is built EXACTLY ONCE across all chunks!
+                    # Multi-block AND multi-chunk: encode queries once to $TMPDIR, iterate block-outer
+                    # across ALL chunks for BOTH Pass 1 AND Pass 2 (each block loads once per stage).
                     def _all_chunks():
                         yield first_recs
                         yield second_recs
@@ -2187,7 +2546,8 @@ def search(
                             save_d = {
                                 "q_nt_lens": qdata["q_nt_lens"], "s_lens": qdata["s_lens"],
                                 "s_offsets": qdata["s_offsets"], "q_aa": qdata["q_aa"],
-                                "q_3di": qdata["q_3di"],
+                                "q_3di": qdata["q_3di"], "q_conf": qdata["q_conf"],
+                                "q_encoded_mask": qdata["q_encoded_mask"],
                                 "q_alpha_joint": q_alpha_joint, "q_alpha_pref": q_alpha_pref,
                                 "q_bias": q_bias, "win_q_idx": qdata["win_q_idx"],
                                 "win_q_off": qdata["win_q_off"], "win_q_len": qdata["win_q_len"],
@@ -2204,13 +2564,16 @@ def search(
                             del qdata, q_alpha_joint, q_alpha_zero, q_bias, save_d
                         if own_model:
                             models.runner = None
-                        def _load_chunk_npz(ci_i):
-                            with np.load(td / f"q_{ci_i:06d}.npz") as zf:
+
+                        def _load_chunk_npz(prefix: str, ci_i: int):
+                            with np.load(td / f"{prefix}_{ci_i:06d}.npz") as zf:
                                 qd = {
-                                    "q_names": json.loads((td / f"n_{ci_i:06d}.json").read_text()),
+                                    "q_names": json.loads((td / f"n_{prefix}_{ci_i:06d}.json").read_text()) if prefix != "q" else json.loads((td / f"n_{ci_i:06d}.json").read_text()),
                                     "q_nt_lens": zf["q_nt_lens"], "s_lens": zf["s_lens"],
                                     "s_offsets": zf["s_offsets"], "q_aa": zf["q_aa"],
                                     "q_3di": zf["q_3di"],
+                                    "q_conf": zf["q_conf"] if "q_conf" in zf.files else np.ones(len(zf["q_aa"]), dtype=np.float32),
+                                    "q_encoded_mask": zf["q_encoded_mask"] if "q_encoded_mask" in zf.files else np.ones(len(zf["q_aa"]), dtype=np.uint8),
                                     "q_3di_prof": zf["q_3di_prof"] if "q_3di_prof" in zf.files else None,
                                     "win_q_idx": zf["win_q_idx"], "win_q_off": zf["win_q_off"],
                                     "win_q_len": zf["win_q_len"],
@@ -2222,179 +2585,317 @@ def search(
                                 qbi = zf["q_bias"]
                             return qd, qaj, qap, np.zeros_like(qaj), qbi
 
-                        # Pass 1: exact global across-block prefilter with global max_df ban_masks (100% 1b==Nb parity!)
-                        t_mp0 = time.perf_counter()
-                        k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
-                        k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, max_target_seqs))
-                        k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
-                        _blk_offs_mc = []
-                        _acc_mc = 0
-                        for _b0 in idx.blocks:
-                            _blk_offs_mc.append(_acc_mc); _acc_mc += int(_b0.n_targets)
-                        _sp_g = choose_block_seed_params(idx.total_aa)
-                        _max_df_g = _sp_g[4]
-                        _ban_g = idx.get_global_seed_ban_masks(dev if use_gpu else None)
-                        chunk_vws: list[np.ndarray] = []
-                        for ci in range(n_chunks):
-                            with np.load(td / f"q_{ci:06d}.npz") as zf:
-                                wp = zf["win_pooled"] if "win_pooled" in zf.files else np.empty((0, 3, 1), dtype=np.float32)
-                                wh = (np.linalg.norm(wp, axis=2) > 1e-6).any(axis=1) if (use_dense_prefilter and use_joint_channel and len(wp) > 0) else np.zeros(0, dtype=bool)
-                                chunk_vws.append(np.nonzero(wh)[0] if len(wh) else np.empty(0, dtype=np.int64))
-                        for bi, blk in enumerate(idx.blocks):
-                            ha_b = blk._target_views()
-                            t_gpu_b = blk.get_gpu_dp(dev) if use_gpu else None
-                            csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g) if (use_gpu and t_gpu_b is not None) else None
-                            csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
-                            for ci in range(n_chunks):
-                                qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _load_chunk_npz(ci)
-                                W_ch = len(qdata["win_q_idx"])
-                                vw = chunk_vws[ci]
-                                pf_d = {}
-                                if W_ch > 0 and blk.n_targets > 0:
-                                    q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias) if csr_g_b is not None else None
-                                    if csr_g_b is not None and q_gpu is not None:
-                                        q_gpu_pref = {**q_gpu, "q_alpha": q_gpu["q_alpha_pref"]}
-                                        ct_b, cs_b = prefilter_unified_cuda(
-                                            qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"],
-                                            q_gpu_pref, t_gpu_b, csr_g_b, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                                            blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                                            True, use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
-                                        )
-                                    else:
-                                        ct_b, cs_b = prefilter_unified_fast(
-                                            qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"],
-                                            qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
-                                            q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias,
-                                            ha_b["t_offsets"], ha_b["t_aa"], ha_b["t_3di"], ha_b["t_bias"],
-                                            BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
-                                            csr_b["m6_ind"], csr_b["m6_t"], csr_b["m6_p"], csr_b["m6s_ind"], csr_b["m6s_t"], csr_b["m6s_p"],
-                                            csr_b["m6a_ind"], csr_b["m6a_t"], csr_b["m6a_p"], csr_b["m6b_ind"], csr_b["m6b_t"], csr_b["m6b_p"],
-                                            csr_b["d5_ind"], csr_b["d5_t"], csr_b["d5_p"], csr_b["d5s_ind"], csr_b["d5s_t"], csr_b["d5s_p"],
-                                            blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                                            True, use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
-                                        )
-                                    pf_d["ct"] = ct_b; pf_d["cs"] = cs_b
-                                    del q_gpu
-                                if len(vw) > 0 and blk.n_targets > 0:
-                                    di_b, ds_b = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
-                                    pf_d["di"] = di_b; pf_d["ds"] = ds_b
-                                np.savez(td / f"pf_{bi:04d}_{ci:06d}.npz", **pf_d)
-                                del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, pf_d
-                            blk.release_transient()
-                        # Merge per-chunk top-K globally across all blocks -> write per-(bi, ci) preselected pairs!
-                        for ci in range(n_chunks):
-                            sp_il, sp_sl, dn_il, dn_sl = [], [], [], []
-                            for bi in range(len(idx.blocks)):
-                                with np.load(td / f"pf_{bi:04d}_{ci:06d}.npz") as pz:
-                                    if "ct" in pz.files: sp_il.append(pz["ct"]); sp_sl.append(pz["cs"])
-                                    if "di" in pz.files: dn_il.append(pz["di"]); dn_sl.append(pz["ds"])
-                                (td / f"pf_{bi:04d}_{ci:06d}.npz").unlink(missing_ok=True)
-                            g_sp_b, g_sp_t = _merge_multiblock_topk(sp_il, sp_sl, k_sp_g, blk_offsets=_blk_offs_mc) if sp_il else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
-                            g_dn_b, g_dn_t = _merge_multiblock_topk(dn_il, dn_sl, k_dn_g, blk_offsets=_blk_offs_mc) if dn_il else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
-                            if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init and np.any(g_sp_t[:, k_sp_init - 1] >= 0):
-                                qd_mc, qaj_mc, qap_mc, qaz_mc, qbi_mc = _load_chunk_npz(ci)
-                                qg_mc = _upload_q(qd_mc, qaj_mc, qap_mc, qbi_mc) if use_gpu else None
-                                _wt_mc = compute_tau_pairs_cpu(qd_mc["win_q_idx"], qd_mc["win_q_off"], qd_mc["win_q_len"], qd_mc["s_offsets"], qd_mc["q_aa"], False)
-                                _fm_mc = getattr(models, "fold_manifold", None)
-                                _hfm_mc = bool(use_joint_channel and use_dense_prefilter and _fm_mc is not None and all(_fm_mc.supports_block(_b0) for _b0 in idx.blocks))
-                                _bnf_mc = _fm_mc.corrob_cal(False)[2] if _hfm_mc else max(1.0, min(2.0, float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0))
-                                _thr_mc = min(evalue, 1e-3)
-                                def _eval_sat_mc(sat_w, sat_b, sat_t):
-                                    out_n = np.zeros(len(sat_w), dtype=bool)
-                                    for _bi in np.unique(sat_b):
-                                        _bi_i = int(_bi)
-                                        if _bi_i < 0: continue
-                                        _sel = np.nonzero(sat_b == _bi_i)[0]
-                                        _w_s = sat_w[_sel]; _t_s = sat_t[_sel].astype(np.int32)
-                                        _q_s = qd_mc["win_q_idx"][_w_s].astype(np.int32)
-                                        _o_s = qd_mc["win_q_off"][_w_s].astype(np.int32)
-                                        _l_s = qd_mc["win_q_len"][_w_s].astype(np.int32)
-                                        _blk_s = idx.blocks[_bi_i]
-                                        _ha_s = _blk_s._target_views()
-                                        _tg_s = _blk_s.get_gpu_dp(dev) if use_gpu else None
-                                        if use_gpu and (_tg_s is not None) and (qg_mc is not None):
-                                            _se_s, _sj_s = fsw3_dual_score_batch_cuda(
-                                                _q_s, _t_s, _o_s, _l_s, qg_mc, _tg_s, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                                                CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
-                                                go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J,
+                        def _run_block_outer_pass(prefix: str, chunk_ids: list[int], out_h_prefix: str, prev_by_ci_bi=None, pass2_joint_only: bool = False, skip_by_ci_bi=None, out_seed_prefix: str | None = None):
+                            t_mp0 = time.perf_counter()
+                            k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
+                            k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work))
+                            k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
+                            _blk_offs_mc = []
+                            _acc_mc = 0
+                            for _b0 in idx.blocks:
+                                _blk_offs_mc.append(_acc_mc); _acc_mc += int(_b0.n_targets)
+                            _sp_g = choose_block_seed_params(idx.total_aa)
+                            _max_df_g = _sp_g[4]
+                            _ban_g = idx.get_global_seed_ban_masks(dev if use_gpu else None)
+                            chunk_vws: dict[int, np.ndarray] = {}
+                            for ci in chunk_ids:
+                                with np.load(td / f"{prefix}_{ci:06d}.npz") as zf:
+                                    wp = zf["win_pooled"] if "win_pooled" in zf.files else np.empty((0, 3, 1), dtype=np.float32)
+                                    wh = (np.linalg.norm(wp, axis=2) > 1e-6).any(axis=1) if (use_dense_prefilter and use_joint_channel and len(wp) > 0) else np.zeros(0, dtype=bool)
+                                    chunk_vws[ci] = np.nonzero(wh)[0] if len(wh) else np.empty(0, dtype=np.int64)
+                            # Stage 1 (block-outer): prefilter ALL chunks against each block once!
+                            for bi, blk in enumerate(idx.blocks):
+                                ha_b = blk._target_views()
+                                t_gpu_b = blk.get_gpu_dp(dev) if use_gpu else None
+                                csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g) if (use_gpu and t_gpu_b is not None) else None
+                                csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
+                                for ci in chunk_ids:
+                                    qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _load_chunk_npz(prefix, ci)
+                                    W_ch = len(qdata["win_q_idx"])
+                                    vw = chunk_vws[ci]
+                                    pf_d = {}
+                                    if W_ch > 0 and blk.n_targets > 0:
+                                        q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias) if csr_g_b is not None else None
+                                        if csr_g_b is not None and q_gpu is not None:
+                                            q_gpu_pref = {**q_gpu, "q_alpha": q_gpu["q_alpha_pref"]}
+                                            ct_b, cs_b = prefilter_unified_cuda(
+                                                qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"],
+                                                q_gpu_pref, t_gpu_b, csr_g_b, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                                                blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
+                                                (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
                                             )
                                         else:
-                                            _se_s, _sj_s = fsw3_dual_score_batch_cpu(
-                                                _q_s, _t_s, _o_s, _l_s, qd_mc["s_offsets"], qd_mc["q_aa"], qd_mc["q_3di"],
-                                                qaj_mc if use_joint_channel else qaz_mc, qbi_mc,
-                                                _ha_s["t_offsets"], _ha_s["t_aa"], _ha_s["t_3di"], _ha_s["t_rvq"], _ha_s["t_bias"],
-                                                models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                                                CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
-                                                q_3di_prof_flat=qd_mc["q_3di_prof"],
-                                                go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J, force_fp32=True,
+                                            ct_b, cs_b = prefilter_unified_fast(
+                                                qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"],
+                                                qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
+                                                q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias,
+                                                ha_b["t_offsets"], ha_b["t_aa"], ha_b["t_3di"], ha_b["t_bias"],
+                                                BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
+                                                csr_b["m6_ind"], csr_b["m6_t"], csr_b["m6_p"], csr_b["m6s_ind"], csr_b["m6s_t"], csr_b["m6s_p"],
+                                                csr_b["m6a_ind"], csr_b["m6a_t"], csr_b["m6a_p"], csr_b["m6b_ind"], csr_b["m6b_t"], csr_b["m6b_p"],
+                                                csr_b["d5_ind"], csr_b["d5_t"], csr_b["d5_p"], csr_b["d5s_ind"], csr_b["d5s_t"], csr_b["d5s_p"],
+                                                blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
+                                                (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
                                             )
-                                        _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _wt_mc[_w_s]))
-                                        _ae_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_mc["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-                                        _ev_s = clamped_exp_evalue(_bnf_mc * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
-                                        if use_joint_channel:
-                                            _aj_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_mc["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
-                                            _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bnf_mc * cal_j.K0 * _aj_s, (cal_j.lam0 * _inv_s) * _sj_s))
-                                        out_n[_sel] = _ev_s <= _thr_mc
-                                        _blk_s.release_transient()
-                                    return out_n
-                                g_sp_b, g_sp_t = _apply_multiblock_adaptive_extension(g_sp_b, g_sp_t, k_sp_init, _eval_sat_mc)
-                                del qd_mc, qaj_mc, qap_mc, qaz_mc, qbi_mc, qg_mc
-                            vw = chunk_vws[ci]
-                            for bi in range(len(idx.blocks)):
-                                pw_l, pt_l = [], []
-                                if g_sp_b.size > 0:
-                                    m_sp = (g_sp_b == bi) & (g_sp_t >= 0)
-                                    if m_sp.any():
-                                        wi_s, _ = np.nonzero(m_sp)
-                                        pw_l.append(wi_s.astype(np.int32)); pt_l.append(g_sp_t[m_sp].astype(np.int32))
-                                if g_dn_b.size > 0:
-                                    m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
-                                    if m_dn.any():
-                                        wi_d, _ = np.nonzero(m_dn)
-                                        pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
-                                if pw_l:
-                                    np.savez(td / f"ps_{bi:04d}_{ci:06d}.npz", pw=np.concatenate(pw_l), pt=np.concatenate(pt_l))
-                        t_accum["t_prefilter_s"] += time.perf_counter() - t_mp0
-                        # Pass 2: DP + Layer-2 + Layer-3 + Traceback ONLY on exact globally-selected survivors!
-                        for bi, blk in enumerate(idx.blocks):
-                            for ci in range(n_chunks):
-                                psp = td / f"ps_{bi:04d}_{ci:06d}.npz"
-                                if not psp.exists():
-                                    continue
-                                with np.load(psp) as pz:
-                                    pw, pt = pz["pw"], pz["pt"]
-                                psp.unlink(missing_ok=True)
-                                qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _load_chunk_npz(ci)
-                                pq = qdata["win_q_idx"][pw].astype(np.int32)
-                                po = qdata["win_q_off"][pw].astype(np.int32)
-                                pl = qdata["win_q_len"][pw].astype(np.int32)
-                                ord_d = np.lexsort((po, pt, pq))
-                                pw = pw[ord_d]; pq = pq[ord_d]; pt = pt[ord_d]; po = po[ord_d]; pl = pl[ord_d]
-                                keep = np.empty(len(pq), dtype=bool); keep[0] = True
-                                keep[1:] = (pq[1:] != pq[:-1]) | (pt[1:] != pt[:-1]) | (po[1:] != po[:-1])
-                                q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias)
-                                bh = _search_chunk_against_block(
-                                    qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
-                                    blk, idx, models, evalue, max_target_seqs,
-                                    use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev,
-                                    q_gpu, use_gpu, t_accum,
-                                    preselected=(pw[keep], pq[keep], pt[keep], po[keep], pl[keep]),
-                                )
-                                ch_b = _chain_and_emit_chunk(
-                                    bh, qdata, q_alpha_joint, q_alpha_zero, q_bias,
-                                    idx, models, q_gpu, use_gpu, max_target_seqs, eff_max_hsps,
-                                    release_multi_block=False,
-                                )
-                                hp = td / f"h_{ci:06d}.pkl"
-                                acc_h = pickle.loads(hp.read_bytes()) if hp.exists() else [[] for _ in range(chunk_nqs[ci])]
-                                _merge_chained(acc_h, ch_b)
-                                hp.write_bytes(pickle.dumps(acc_h, protocol=pickle.HIGHEST_PROTOCOL))
-                                del q_gpu, qdata, q_alpha_joint, q_alpha_zero, q_bias, bh, ch_b, acc_h
-                            blk.release_transient()
+                                        pf_d["ct"] = ct_b; pf_d["cs"] = cs_b
+                                        del q_gpu
+                                    if len(vw) > 0 and blk.n_targets > 0:
+                                        di_b, ds_b = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
+                                        pf_d["di"] = di_b; pf_d["ds"] = ds_b
+                                    np.savez(td / f"pf_{prefix}_{bi:04d}_{ci:06d}.npz", **pf_d)
+                                    del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, pf_d
+                                blk.release_transient()
+                            # Merge per-chunk global top-K + optional prev_surv!
+                            for ci in chunk_ids:
+                                sp_il, sp_sl, dn_il, dn_sl = [], [], [], []
+                                for bi in range(len(idx.blocks)):
+                                    pfp = td / f"pf_{prefix}_{bi:04d}_{ci:06d}.npz"
+                                    with np.load(pfp) as pz:
+                                        if "ct" in pz.files: sp_il.append(pz["ct"]); sp_sl.append(pz["cs"])
+                                        if "di" in pz.files: dn_il.append(pz["di"]); dn_sl.append(pz["ds"])
+                                    pfp.unlink(missing_ok=True)
+                                g_sp_b, g_sp_t = _merge_multiblock_topk(sp_il, sp_sl, k_sp_g, blk_offsets=_blk_offs_mc) if sp_il else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
+                                g_dn_b, g_dn_t = _merge_multiblock_topk(dn_il, dn_sl, k_dn_g, blk_offsets=_blk_offs_mc) if dn_il else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
+                                qd_mc = None
+                                if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init and np.any(g_sp_t[:, k_sp_init - 1] >= 0):
+                                    qd_mc, qaj_mc, qap_mc, qaz_mc, qbi_mc = _load_chunk_npz(prefix, ci)
+                                    qg_mc = _upload_q(qd_mc, qaj_mc, qap_mc, qbi_mc) if use_gpu else None
+                                    _wt_mc = compute_tau_pairs_cpu(qd_mc["win_q_idx"], qd_mc["win_q_off"], qd_mc["win_q_len"], qd_mc["s_offsets"], qd_mc["q_aa"], False)
+                                    _fm_mc = getattr(models, "fold_manifold", None)
+                                    _hfm_mc = bool(use_joint_channel and use_dense_prefilter and _fm_mc is not None and all(_fm_mc.supports_block(_b0) for _b0 in idx.blocks))
+                                    _bnf_mc = _fm_mc.corrob_cal(False)[2] if _hfm_mc else max(1.0, min(2.0, float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0))
+                                    _thr_mc = min(e_work, 1e-3)
+                                    def _eval_sat_mc(sat_w, sat_b, sat_t):
+                                        out_n = np.zeros(len(sat_w), dtype=bool)
+                                        for _bi in np.unique(sat_b):
+                                            _bi_i = int(_bi)
+                                            if _bi_i < 0: continue
+                                            _sel = np.nonzero(sat_b == _bi_i)[0]
+                                            _w_s = sat_w[_sel]; _t_s = sat_t[_sel].astype(np.int32)
+                                            _q_s = qd_mc["win_q_idx"][_w_s].astype(np.int32)
+                                            _o_s = qd_mc["win_q_off"][_w_s].astype(np.int32)
+                                            _l_s = qd_mc["win_q_len"][_w_s].astype(np.int32)
+                                            _blk_s = idx.blocks[_bi_i]
+                                            _ha_s = _blk_s._target_views()
+                                            _tg_s = _blk_s.get_gpu_dp(dev) if use_gpu else None
+                                            if use_gpu and (_tg_s is not None) and (qg_mc is not None):
+                                                _se_s, _sj_s = fsw3_dual_score_batch_cuda(
+                                                    _q_s, _t_s, _o_s, _l_s, qg_mc, _tg_s, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                                                    CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
+                                                    go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J,
+                                                )
+                                            else:
+                                                _se_s, _sj_s = fsw3_dual_score_batch_cpu(
+                                                    _q_s, _t_s, _o_s, _l_s, qd_mc["s_offsets"], qd_mc["q_aa"], qd_mc["q_3di"],
+                                                    qaj_mc if use_joint_channel else qaz_mc, qbi_mc,
+                                                    _ha_s["t_offsets"], _ha_s["t_aa"], _ha_s["t_3di"], _ha_s["t_rvq"], _ha_s["t_bias"],
+                                                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                                                    CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN, False, use_joint_channel,
+                                                    q_3di_prof_flat=qd_mc["q_3di_prof"],
+                                                    go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J, force_fp32=True,
+                                                )
+                                            _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _wt_mc[_w_s]))
+                                            _ae_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_mc["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+                                            _ev_s = clamped_exp_evalue(_bnf_mc * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
+                                            if use_joint_channel:
+                                                _aj_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_mc["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
+                                                _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bnf_mc * cal_j.K0 * _aj_s, (cal_j.lam0 * _inv_s) * _sj_s))
+                                            out_n[_sel] = _ev_s <= _thr_mc
+                                            _blk_s.release_transient()
+                                        return out_n
+                                    g_sp_b, g_sp_t = _apply_multiblock_adaptive_extension(g_sp_b, g_sp_t, k_sp_init, _eval_sat_mc)
+                                    del qaj_mc, qap_mc, qaz_mc, qbi_mc, qg_mc
+                                _wmap_ci = None
+                                if prev_by_ci_bi is not None and prev_by_ci_bi.get(ci):
+                                    if qd_mc is None:
+                                        qd_mc, _, _, _, _ = _load_chunk_npz(prefix, ci)
+                                    _wmap_ci = {(int(qd_mc["win_q_idx"][wi]), int(qd_mc["win_q_off"][wi])): wi for wi in range(len(qd_mc["win_q_idx"]))}
+                                vw = chunk_vws[ci]
+                                for bi in range(len(idx.blocks)):
+                                    pw_l, pt_l = [], []
+                                    if g_sp_b.size > 0:
+                                        m_sp = (g_sp_b == bi) & (g_sp_t >= 0)
+                                        if m_sp.any():
+                                            wi_s, _ = np.nonzero(m_sp)
+                                            pw_l.append(wi_s.astype(np.int32)); pt_l.append(g_sp_t[m_sp].astype(np.int32))
+                                    if g_dn_b.size > 0:
+                                        m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
+                                        if m_dn.any():
+                                            wi_d, _ = np.nonzero(m_dn)
+                                            pw_l.append(vw[wi_d].astype(np.int32)); pt_l.append(g_dn_t[m_dn].astype(np.int32))
+                                    if _wmap_ci is not None and prev_by_ci_bi[ci].get(bi):
+                                        pl_b = prev_by_ci_bi[ci][bi]
+                                        pw_ps = np.array([_wmap_ci.get((x[0], x[2]), -1) for x in pl_b], dtype=np.int32)
+                                        pt_ps = np.array([x[1] for x in pl_b], dtype=np.int32)
+                                        ok_ps = pw_ps >= 0
+                                        if np.any(ok_ps):
+                                            pw_l.append(pw_ps[ok_ps]); pt_l.append(pt_ps[ok_ps])
+                                    if pw_l:
+                                        np.savez(td / f"ps_{prefix}_{bi:04d}_{ci:06d}.npz", pw=np.concatenate(pw_l), pt=np.concatenate(pt_l))
+                                del qd_mc
+                            t_accum["t_prefilter_s"] += time.perf_counter() - t_mp0
+                            # Stage 2 (block-outer): DP + Layer-2 + Layer-3 + Traceback across ALL chunks per block once!
+                            for bi, blk in enumerate(idx.blocks):
+                                for ci in chunk_ids:
+                                    psp = td / f"ps_{prefix}_{bi:04d}_{ci:06d}.npz"
+                                    if not psp.exists():
+                                        continue
+                                    with np.load(psp) as pz:
+                                        pw, pt = pz["pw"], pz["pt"]
+                                    psp.unlink(missing_ok=True)
+                                    qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _load_chunk_npz(prefix, ci)
+                                    pq = qdata["win_q_idx"][pw].astype(np.int32)
+                                    po = qdata["win_q_off"][pw].astype(np.int32)
+                                    pl = qdata["win_q_len"][pw].astype(np.int32)
+                                    ord_d = np.lexsort((po, pt, pq))
+                                    pw = pw[ord_d]; pq = pq[ord_d]; pt = pt[ord_d]; po = po[ord_d]; pl = pl[ord_d]
+                                    keep = np.empty(len(pq), dtype=bool); keep[0] = True
+                                    keep[1:] = (pq[1:] != pq[:-1]) | (pt[1:] != pt[:-1]) | (po[1:] != po[:-1])
+                                    q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias)
+                                    sk_cb = skip_by_ci_bi.get(ci, {}).get(bi) if skip_by_ci_bi is not None else None
+                                    bh = _search_chunk_against_block(
+                                        qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
+                                        blk, idx, models, e_work, k_work,
+                                        use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev,
+                                        q_gpu, use_gpu, t_accum,
+                                        preselected=(pw[keep], pq[keep], pt[keep], po[keep], pl[keep]),
+                                        pass2_joint_only=pass2_joint_only,
+                                        skip_keys=sk_cb,
+                                    )
+                                    if out_seed_prefix is not None:
+                                        bh_s = _filter_windows_evalue(bh, _e_seed_cap)
+                                        ch_s = _chain_and_emit_chunk(
+                                            bh_s, qdata, q_alpha_joint, q_alpha_zero, q_bias,
+                                            idx, models, q_gpu, use_gpu, k_work, eff_max_hsps,
+                                            release_multi_block=False,
+                                        )
+                                        hsp = td / f"{out_seed_prefix}_{ci:06d}.pkl"
+                                        acc_s = pickle.loads(hsp.read_bytes()) if hsp.exists() else [[] for _ in range(len(qdata["q_names"]))]
+                                        _merge_chained(acc_s, ch_s, k_lim=k_work)
+                                        hsp.write_bytes(pickle.dumps(acc_s, protocol=pickle.HIGHEST_PROTOCOL))
+                                    ch_b = _chain_and_emit_chunk(
+                                        bh, qdata, q_alpha_joint, q_alpha_zero, q_bias,
+                                        idx, models, q_gpu, use_gpu, k_work, eff_max_hsps,
+                                        release_multi_block=False,
+                                    )
+                                    hp = td / f"{out_h_prefix}_{ci:06d}.pkl"
+                                    acc_h = pickle.loads(hp.read_bytes()) if hp.exists() else [[] for _ in range(len(qdata["q_names"]))]
+                                    _merge_chained(acc_h, ch_b, k_lim=k_work)
+                                    hp.write_bytes(pickle.dumps(acc_h, protocol=pickle.HIGHEST_PROTOCOL))
+                                    del q_gpu, qdata, q_alpha_joint, q_alpha_zero, q_bias, bh, ch_b, acc_h
+                                blk.release_transient()
+
+                        # Pass 1 (block-outer across all chunks -> each block loads ONCE!)
+                        _mc_seed_pfx = "hs1" if (n_iters > 1 and use_joint_channel and e_work > _e_seed_cap) else None
+                        _run_block_outer_pass("q", list(range(n_chunks)), "h1", out_seed_prefix=_mc_seed_pfx)
                         for ci in range(n_chunks):
-                            hp = td / f"h_{ci:06d}.pkl"
-                            if hp.exists():
-                                _emit_chunk(pickle.loads(hp.read_bytes()))
+                            hp1 = td / f"h1_{ci:06d}.pkl"
+                            if not hp1.exists():
+                                hp1.write_bytes(pickle.dumps([[] for _ in range(chunk_nqs[ci])], protocol=pickle.HIGHEST_PROTOCOL))
+                            (td / f"hm_{ci:06d}.pkl").write_bytes(hp1.read_bytes())
+                            if _mc_seed_pfx is not None:
+                                hsp1 = td / f"{_mc_seed_pfx}_{ci:06d}.pkl"
+                                if not hsp1.exists():
+                                    hsp1.write_bytes(pickle.dumps([[] for _ in range(chunk_nqs[ci])], protocol=pickle.HIGHEST_PROTOCOL))
+
+                        # Pass 2..n_iters (block-outer across all active chunks -> each block loads ONCE per stage!)
+                        if n_iters > 1 and use_joint_channel:
+                            _w3_mc = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+                            _cc_mc = max(0.1, float(getattr(models, "c_cal", 0.6826)))
+                            seed_guar_mc = [[[] for _ in range(chunk_nqs[ci])] for ci in range(n_chunks)]
+                            prev_sigs_mc = [[b"" for _ in range(chunk_nqs[ci])] for ci in range(n_chunks)]
+                            act_cand_mc = [list(range(chunk_nqs[ci])) for ci in range(n_chunks)]
+                            for _it in range(2, n_iters + 1):
+                                active_chunks: list[int] = []
+                                pr_meta_by_ci: dict[int, tuple] = {}
+                                prev_surv_mc: dict[int, dict] = {}
+                                skip_keys_mc: dict[int, dict] = {}
+                                pfx = f"q{_it}"
+                                hpfx = f"h{_it}"
+                                for ci in range(n_chunks):
+                                    if not act_cand_mc[ci]:
+                                        continue
+                                    qd0, qaj0, qap0, _, qb0 = _load_chunk_npz("q", ci)
+                                    if qd0.get("q_3di_prof") is None:
+                                        continue
+                                    qcur_p = td / f"qcur_{ci:06d}.npz"
+                                    if qcur_p.exists():
+                                        with np.load(qcur_p) as zc:
+                                            q3_c = zc["q_3di"].copy(); qp_c = zc["q_3di_prof"].copy()
+                                            qaj_c = zc["q_alpha_joint"].copy(); qb_c = zc["q_bias"].copy()
+                                    else:
+                                        q3_c = qd0["q_3di"].copy(); qp_c = qd0["q_3di_prof"].copy()
+                                        qaj_c = qaj0.copy(); qb_c = qb0.copy()
+                                    if _it == 2 and _mc_seed_pfx is not None:
+                                        seed_src_ci = pickle.loads((td / f"{_mc_seed_pfx}_{ci:06d}.pkl").read_bytes())
+                                    else:
+                                        seed_src_ci = pickle.loads((td / f"hm_{ci:06d}.pkl").read_bytes())
+                                    qg_ci = None
+                                    if use_gpu:
+                                        qd_cur_v = {**qd0, "q_3di": q3_c, "q_3di_prof": qp_c}
+                                        qg_ci = _upload_q(qd_cur_v, qaj_c, qap0, qb_c)
+                                    pr_ci = build_blastx_round_profiles(
+                                        act_cand_mc[ci], seed_src_ci, k_work, prev_sigs_mc[ci], qd0, qaj_c,
+                                        q3_c, qp_c, qb_c,
+                                        idx, models, inc_ev_eff, n_iters, seed_guar_mc[ci],
+                                        q_gpu=qg_ci, use_gpu=use_gpu,
+                                    )
+                                    del qg_ci
+                                    if pr_ci is None:
+                                        act_cand_mc[ci] = []
+                                        continue
+                                    ref_q_ci = pr_ci["refined_q"]
+                                    qd_a = pr_ci["qdata_act"]
+                                    enc_a = qd_a["q_encoded_mask"].astype(np.float32)
+                                    qa_j_a = enc_a * (((_w3_mc / _cc_mc) * np.sqrt(np.clip(qd_a["q_conf"], 0.0, 1.0))).astype(np.float32) if getattr(idx, "t_conf_packed", False) else np.full(len(qd_a["q_aa"]), _w3_mc, dtype=np.float32))
+                                    qa_p_a = enc_a * (_w3_mc * np.sqrt(np.clip(qd_a["q_conf"], 0.0, 1.0))).astype(np.float32)
+                                    qb_a = enc_a * compute_3di_comp_bias_cpu(qd_a["s_offsets"], qd_a["q_aa"], qd_a["q_3di"], MAT3DI_NATS, 20, 0.95, 3)
+                                    if _it < n_iters:
+                                        for ai_u, qi_u in enumerate(ref_q_ci):
+                                            for sb in (0, 1):
+                                                os0, os1 = int(qd0["s_offsets"][(qi_u << 1) | sb]), int(qd0["s_offsets"][((qi_u << 1) | sb) + 1])
+                                                as0, as1 = int(qd_a["s_offsets"][(ai_u << 1) | sb]), int(qd_a["s_offsets"][((ai_u << 1) | sb) + 1])
+                                                q3_c[os0:os1] = qd_a["q_3di"][as0:as1]
+                                                qp_c[os0:os1] = qd_a["q_3di_prof"][as0:as1]
+                                                qb_c[os0:os1] = qb_a[as0:as1]
+                                                qaj_c[os0:os1] = qa_j_a[as0:as1]
+                                        np.savez(qcur_p, q_3di=q3_c, q_3di_prof=qp_c, q_alpha_joint=qaj_c, q_bias=qb_c)
+                                    sd_a = {
+                                        "q_nt_lens": qd_a["q_nt_lens"], "s_lens": qd_a["s_lens"],
+                                        "s_offsets": qd_a["s_offsets"], "q_aa": qd_a["q_aa"],
+                                        "q_3di": qd_a["q_3di"], "q_conf": qd_a["q_conf"],
+                                        "q_encoded_mask": qd_a["q_encoded_mask"],
+                                        "q_alpha_joint": qa_j_a, "q_alpha_pref": qa_p_a,
+                                        "q_bias": qb_a, "win_q_idx": qd_a["win_q_idx"],
+                                        "win_q_off": qd_a["win_q_off"], "win_q_len": qd_a["win_q_len"],
+                                        "win_pooled": qd_a["win_pooled"], "win_frame_conf": qd_a["win_frame_conf"],
+                                        "q_3di_prof": qd_a["q_3di_prof"],
+                                    }
+                                    np.savez(td / f"{pfx}_{ci:06d}.npz", **sd_a)
+                                    (td / f"n_{pfx}_{ci:06d}.json").write_text(json.dumps(qd_a["q_names"]))
+                                    active_chunks.append(ci)
+                                    pr_meta_by_ci[ci] = (ref_q_ci, pr_ci["loci_by_ai"], pr_ci["self_digs_by_ai"])
+                                    prev_surv_mc[ci] = pr_ci["prev_surv_by_bi"]
+                                    skip_keys_mc[ci] = pr_ci.get("skip_keys_by_bi", {})
+                                    act_cand_mc[ci] = ref_q_ci
+                                if not active_chunks:
+                                    break
+                                _run_block_outer_pass(pfx, active_chunks, hpfx, prev_by_ci_bi=prev_surv_mc, pass2_joint_only=True, skip_by_ci_bi=skip_keys_mc)
+                                for ci in active_chunks:
+                                    r1_ci = pickle.loads((td / f"h1_{ci:06d}.pkl").read_bytes())
+                                    mh_ci = pickle.loads((td / f"hm_{ci:06d}.pkl").read_bytes())
+                                    hp_r = td / f"{hpfx}_{ci:06d}.pkl"
+                                    ref_q_ci, loci_ci, sdigs_ci = pr_meta_by_ci[ci]
+                                    rm_ci = pickle.loads(hp_r.read_bytes()) if hp_r.exists() else [[] for _ in range(len(ref_q_ci))]
+                                    _merge_bx_pass2_hits(r1_ci, mh_ci, rm_ci, ref_q_ci, loci_ci, sdigs_ci)
+                                    (td / f"hm_{ci:06d}.pkl").write_bytes(pickle.dumps(mh_ci, protocol=pickle.HIGHEST_PROTOCOL))
+                                    (td / f"{pfx}_{ci:06d}.npz").unlink(missing_ok=True)
+                                    hp_r.unlink(missing_ok=True)
+
+                        for ci in range(n_chunks):
+                            hpm = td / f"hm_{ci:06d}.pkl"
+                            if hpm.exists():
+                                _emit_chunk(pickle.loads(hpm.read_bytes()))
     finally:
         if out_fh is not None and close_out:
             out_fh.close()

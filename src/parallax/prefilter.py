@@ -107,9 +107,10 @@ def _seed_key_3di_nb(aa, s3d, pos, length, step, tbl, w_3di, n_3di_keys, t3d_off
     key = np.uint64(0)
     for c in range(w_3di):
         p = pos + int(t3d_offs[t3, c]) * step
-        if int(aa[p]) >= 20:
+        s3_v = int(s3d[p]) & 0x1F
+        if int(aa[p]) >= 20 or s3_v >= 20:
             return np.int32(-1)
-        key = key * np.uint64(20) + np.uint64(int(s3d[p]) & 0x1F)
+        key = key * np.uint64(20) + np.uint64(s3_v)
     if w_3di == 5 and n_3di_keys == 3200000:
         return np.int32(key)
     return _hash_seed_u64_nb(key ^ (np.uint64(tbl) * np.uint64(0x9e3779b97f4a7c15)), n_3di_keys)
@@ -188,7 +189,9 @@ def _ungapped_diag_dual_numba(q_aa, q_3d, q_al, q_bi, q_len, q_pos, q_step, t_aa
             se = b62[ta, qa]; al = q_al[qi]
             if al > 0.0:
                 bv = np.float32(0.5) * (q_bi[qi] + np.float32(t_bi[tj]) * np.float32(0.02)) if has_tb else q_bi[qi]
-                sj = (np.float32(1.0) - al) * se + al * (m3di[int(q_3d[qi]) & 0x1F, int(t_3d[tj]) & 0x1F] - bv)
+                q3_s = int(q_3d[qi]) & 0x1F; t3_s = int(t_3d[tj]) & 0x1F
+                s3_m = m3di[q3_s, t3_s] if (q3_s < 20 and t3_s < 20) else np.float32(0.0)
+                sj = (np.float32(1.0) - al) * se + al * (s3_m - bv)
             else:
                 sj = se
         sce += se; scj += sj
@@ -207,7 +210,9 @@ def _ungapped_diag_dual_numba(q_aa, q_3d, q_al, q_bi, q_len, q_pos, q_step, t_aa
             se = b62[ta, qa]; al = q_al[qi]
             if al > 0.0:
                 bv = np.float32(0.5) * (q_bi[qi] + np.float32(t_bi[tj]) * np.float32(0.02)) if has_tb else q_bi[qi]
-                sj = (np.float32(1.0) - al) * se + al * (m3di[int(q_3d[qi]) & 0x1F, int(t_3d[tj]) & 0x1F] - bv)
+                q3_s = int(q_3d[qi]) & 0x1F; t3_s = int(t_3d[tj]) & 0x1F
+                s3_m = m3di[q3_s, t3_s] if (q3_s < 20 and t3_s < 20) else np.float32(0.0)
+                sj = (np.float32(1.0) - al) * se + al * (s3_m - bv)
             else:
                 sj = se
         sce += se; scj += sj

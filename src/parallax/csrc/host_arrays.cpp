@@ -17,7 +17,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 3; }
+extern "C" i32 parallax_arrays_abi_version() { return 4; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -45,7 +45,8 @@ static void comp_bias(i64 n, const i64* offsets, const u8* aa, const u8* states,
             for (i64 i = 0; i < count; ++i) {
                 const i64 pos = start + ph + step * i;
                 if (aa[pos] >= 20) continue;
-                const int x = target ? (states[pos] & 31) : states[pos];
+                const int x = (int)(states[pos] & 31u);
+                if (x >= 20) continue;
                 double s = 0.0;
                 i64 used = 0;
                 const i64 begin = max(i64(0), i - half), end = min(count, i + half + 1);
@@ -53,7 +54,8 @@ static void comp_bias(i64 n, const i64* offsets, const u8* aa, const u8* states,
                     if (k == i) continue;
                     const i64 at = start + ph + step * k;
                     if (aa[at] >= 20) continue;
-                    const int y = target ? (states[at] & 31) : states[at];
+                    const int y = (int)(states[at] & 31u);
+                    if (y >= 20) continue;
                     s += mat[20 * x + y];
                     ++used;
                 }
@@ -898,7 +900,7 @@ extern "C" void tau_3di_pairs_cpp(
     std::vector<int> q_nres((size_t)UQ, 0), q_kmax((size_t)UQ, 0);
     std::vector<int> t_nres((size_t)UT, 0), t_kmax((size_t)UT, 0);
     for (i64 uq = 0; uq < UQ; ++uq) {
-        const i64 Lq = uq_len[uq];
+        const i64 Lq = (i64)((uint32_t)uq_len[uq] & 0x0FFFFFFFu);
         q_nres[uq] = (int)((step > 1) ? ((Lq + step - 1) / step) : Lq);
     }
     for (i64 ut = 0; ut < UT; ++ut) {
@@ -920,8 +922,27 @@ extern "C" void tau_3di_pairs_cpp(
     #pragma omp parallel for schedule(static)
     for (i64 uq = 0; uq < UQ; ++uq) {
         if (q_kmax[uq] > 0) {
-            seq_rho_lags_nw(q_3di_flat, q_offsets[uq_idx[uq]] + uq_off[uq], uq_len[uq], step,
-                            q_kmax[uq], RQ.data() + (size_t)uq * global_kmax);
+            const uint32_t raw_l = (uint32_t)uq_len[uq];
+            const i64 L0 = (i64)(raw_l & 0x0FFFFFFFu);
+            const int ph_mask = (step > 1) ? (int)((raw_l >> 28) & 7u) : 1;
+            const int eff_mask = (step > 1 && ph_mask == 0) ? 1 : ph_mask;
+            const int max_ph = (step > 1) ? 3 : 1;
+            int n_act_ph = 0;
+            for (int ph = 0; ph < max_ph; ++ph) { if (eff_mask & (1 << ph)) n_act_ph++; }
+            const double inv_act_ph = (n_act_ph > 0) ? (1.0 / (double)n_act_ph) : 1.0;
+            double* dst_r = RQ.data() + (size_t)uq * global_kmax;
+            std::vector<double> tmp_r((size_t)q_kmax[uq], 0.0);
+            for (int ph = 0; ph < max_ph; ++ph) {
+                if ((eff_mask & (1 << ph)) == 0) continue;
+                const i64 L = L0 - ph;
+                if (L <= 0) continue;
+                std::fill(tmp_r.begin(), tmp_r.end(), 0.0);
+                seq_rho_lags_nw(q_3di_flat, q_offsets[uq_idx[uq]] + uq_off[uq] + ph, L, step,
+                                q_kmax[uq], tmp_r.data());
+                for (int k = 0; k < q_kmax[uq]; ++k) {
+                    if (tmp_r[k] > 0.0) dst_r[k] += tmp_r[k] * inv_act_ph;
+                }
+            }
         }
     }
     #pragma omp parallel for schedule(static)
@@ -1107,10 +1128,11 @@ extern "C" void joint_mgf_query_precomp_cpp(
     i64 UQ, int G,
     const i32* uq_idx, const i32* uq_off, const i32* uq_len,
     const i64* q_offsets, const u8* q_aa_flat, const u8* q_3di_flat,
+    const float* q_alpha_flat,
     const i8* q_prof_flat, int has_prof, const float* q_bias_flat, int has_tb,
     const double* m3di, const double* aa_bg, const double* bg3,
     double al, double inv_prof_scale, const double* lam_grid, int is_protein,
-    double* PI_Q, double* E_Q3, u8* Q_OK
+    double* PI_Q, double* E_Q3, u8* Q_OK, i32* uq_off_eff, i32* uq_len_eff
 ) {
     if (UQ <= 0 || G <= 0) return;
     const double EXP25 = std::exp(25.0), EXPM25 = std::exp(-25.0);
@@ -1142,12 +1164,34 @@ extern "C" void joint_mgf_query_precomp_cpp(
         Q_OK[uq] = 0;
         const i64 qs = q_offsets[uq_idx[uq]] + uq_off[uq];
         const i64 Lq = uq_len[uq];
+        if (uq_off_eff) uq_off_eff[uq] = uq_off[uq];
+        if (uq_len_eff) uq_len_eff[uq] = uq_len[uq];
         if (Lq <= 0) continue;
+        int ph_mask = 1;
+        int n_ph = 1;
+        if (!is_protein) {
+            ph_mask = 0;
+            if (q_alpha_flat != nullptr) {
+                for (int ph = 0; ph < 3; ++ph) {
+                    double s_al = 0.0;
+                    for (i64 pos = ph; pos < Lq; pos += 3) {
+                        if (q_aa_flat[qs + pos] < 20) s_al += (double)q_alpha_flat[qs + pos];
+                    }
+                    if (s_al > 0.0) ph_mask |= (1 << ph);
+                }
+            }
+            if (ph_mask == 0) ph_mask = 7;
+            n_ph = ((ph_mask & 1) != 0) + ((ph_mask & 2) != 0) + ((ph_mask & 4) != 0);
+        }
+        if (uq_off_eff) uq_off_eff[uq] = uq_off[uq];
+        if (uq_len_eff) uq_len_eff[uq] = (i32)Lq | ((is_protein ? 0 : ph_mask) << 28);
         double qa_cnt[20] = {};
         double* eq3 = E_Q3 + (size_t)uq * G * 20;
         std::fill(eq3, eq3 + (size_t)G * 20, 0.0);
         double n_q = 0.0;
-        for (i64 pos = 0; pos < Lq; pos += step_p) {
+        (void)step_p;
+        for (i64 pos = 0; pos < Lq; ++pos) {
+            if (!is_protein && ((ph_mask & (1 << (int)(pos % 3))) == 0)) continue;
             const i64 p = qs + pos;
             const int qa_i = q_aa_flat[p];
             if (qa_i >= 20) continue;
@@ -1183,8 +1227,9 @@ extern "C" void joint_mgf_query_precomp_cpp(
             }
         }
         if (n_q <= 0.0) continue;
-        const double sq = std::sqrt(max(1.0, n_q));
-        const double bq = sq / (n_q + sq);
+        const double l_eff_q = is_protein ? n_q : (n_q / (double)n_ph);
+        const double sq = std::sqrt(max(1.0, l_eff_q));
+        const double bq = sq / (l_eff_q + sq);
         const double inv_n = (1.0 - bq) / n_q;
         double* piq = PI_Q + (size_t)uq * 20;
         for (int a = 0; a < 20; ++a) piq[a] = (1.0 - bq) * (qa_cnt[a] / n_q) + bq * aa_bg[a];
@@ -1506,4 +1551,233 @@ extern "C" int64_t unique_int32_inverse_cpp(
         out_inv[i] = (int64_t)remap[(size_t)arr[i]];
     }
     return nu;
+}
+
+
+// =============================================================================
+// ABI v4: OpenMP 128-bit Content Digests & True Henikoff (1994) 3Di Profiles
+// =============================================================================
+static inline uint64_t _mix64_split(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+extern "C" void target_seq_digests_u64_cpp(
+    i64 n_seqs, const i64* offsets, const u8* aa_flat,
+    uint64_t* out_h0, uint64_t* out_h1
+) {
+    if (n_seqs <= 0) return;
+    #pragma omp parallel for schedule(static)
+    for (i64 i = 0; i < n_seqs; ++i) {
+        const i64 s0 = offsets[i], s1 = offsets[i + 1];
+        const uint64_t len = (uint64_t)max<i64>(0, s1 - s0);
+        uint64_t h0 = 0xcbf29ce484222325ULL ^ _mix64_split(len);
+        uint64_t h1 = 0x84222325cbf29ce4ULL ^ _mix64_split(len * 0x9e3779b97f4a7c15ULL + 1ULL);
+        for (i64 p = s0; p < s1; ++p) {
+            const uint64_t v = (uint64_t)aa_flat[p];
+            h0 = (h0 ^ v) * 0x100000001b3ULL;
+            h1 = _mix64_split(h1 ^ (v + (uint64_t)(p - s0) * 0x517cc1b727220a95ULL));
+        }
+        out_h0[i] = _mix64_split(h0 ^ len);
+        out_h1[i] = _mix64_split(h1 ^ (len << 1));
+    }
+}
+
+extern "C" void henikoff_3di_profiles_batch_cpp(
+    i32 n_jobs,
+    const i64* job_q_base,
+    const i32* job_q_len,
+    const i64* job_out_base,
+    const i32* job_seed_off,
+    const i64* seed_col_off,
+    const i32* col_qp,
+    const u8*  col_ta,
+    const u8*  col_ts,
+    const float* col_cp,
+    const float* col_tc,
+    const u8*  q_aa_flat,
+    const u8*  q_3di_flat,
+    const i8*  q_prof_flat,
+    const float* q_conf_flat,
+    const double* exp_beta_m3di,
+    double beta,
+    double prof_scale,
+    u8* out_3di_flat,
+    i8* out_prof_flat,
+    float* out_conf_flat,
+    u8* out_upd_mask
+) {
+    if (n_jobs <= 0) return;
+    const double inv_beta = 1.0 / beta;
+    const double inv_ps = 1.0 / prof_scale;
+
+    #pragma omp parallel
+    {
+        std::vector<i32> col_map;
+        std::vector<i32> act_cols;
+        std::vector<i32> aa_cnt;
+        std::vector<double> inv_k_aa;
+        std::vector<double> uh_seq;
+        std::vector<double> fam_sum;
+        std::vector<double> fam_tc;
+        std::vector<double> state_w;
+
+        #pragma omp for schedule(dynamic, 4)
+        for (i32 ji = 0; ji < n_jobs; ++ji) {
+            const i64 qb = job_q_base[ji];
+            const i32 Lq = job_q_len[ji];
+            const i64 ob = job_out_base[ji];
+            if (Lq <= 0) continue;
+
+            std::memcpy(out_3di_flat + ob, q_3di_flat + qb, (size_t)Lq);
+            std::memcpy(out_prof_flat + ob * 20, q_prof_flat + qb * 20, (size_t)Lq * 20);
+            std::memcpy(out_conf_flat + ob, q_conf_flat + qb, (size_t)Lq * sizeof(float));
+            if (out_upd_mask != nullptr) std::memset(out_upd_mask + ob, 0, (size_t)Lq);
+
+            const i32 s_lo = job_seed_off[ji], s_hi = job_seed_off[ji + 1];
+            const i32 M_s = s_hi - s_lo;
+            if (M_s <= 0) continue;
+
+            if ((i32)col_map.size() < Lq) col_map.assign((size_t)Lq, -1);
+            act_cols.clear();
+
+            for (i32 si = s_lo; si < s_hi; ++si) {
+                const i64 c0 = seed_col_off[si], c1 = seed_col_off[si + 1];
+                for (i64 k = c0; k < c1; ++k) {
+                    const i32 qp = col_qp[k];
+                    if (qp >= 0 && qp < Lq && col_ta[k] < 20 && col_ts[k] < 20 && col_cp[k] > 1e-6f && q_aa_flat[qb + qp] < 20) {
+                        if (col_map[qp] == -1) {
+                            col_map[qp] = 1;
+                            act_cols.push_back(qp);
+                        }
+                    }
+                }
+            }
+            const i32 C = (i32)act_cols.size();
+            if (C == 0) continue;
+            std::sort(act_cols.begin(), act_cols.end());
+            for (i32 ci = 0; ci < C; ++ci) col_map[act_cols[ci]] = ci;
+
+            aa_cnt.assign((size_t)C * 20, 0);
+            for (i32 ci = 0; ci < C; ++ci) {
+                const int qa = (int)q_aa_flat[qb + act_cols[ci]];
+                if (qa < 20) aa_cnt[(size_t)ci * 20 + qa] += 1;
+            }
+            for (i32 si = s_lo; si < s_hi; ++si) {
+                const i64 c0 = seed_col_off[si], c1 = seed_col_off[si + 1];
+                for (i64 k = c0; k < c1; ++k) {
+                    const i32 qp = col_qp[k];
+                    if (qp >= 0 && qp < Lq && col_ta[k] < 20 && col_ts[k] < 20 && col_cp[k] > 1e-6f && q_aa_flat[qb + qp] < 20) {
+                        const i32 ci = col_map[qp];
+                        if (ci >= 0) aa_cnt[(size_t)ci * 20 + (int)col_ta[k]] += 1;
+                    }
+                }
+            }
+
+            inv_k_aa.resize((size_t)C);
+            double u0_sum = 0.0;
+            for (i32 ci = 0; ci < C; ++ci) {
+                int k_distinct = 0;
+                const i32* cnt_r = aa_cnt.data() + (size_t)ci * 20;
+                for (int a = 0; a < 20; ++a) if (cnt_r[a] > 0) ++k_distinct;
+                const double inv_k = 1.0 / (double)max(1, k_distinct);
+                inv_k_aa[ci] = inv_k;
+                const int qa = (int)q_aa_flat[qb + act_cols[ci]];
+                const int cq = (qa < 20) ? max(1, cnt_r[qa]) : 1;
+                u0_sum += inv_k / (double)cq;
+            }
+            const double u0_seq = u0_sum / (double)C;
+
+            uh_seq.assign((size_t)M_s, 0.0);
+            for (i32 mi = 0; mi < M_s; ++mi) {
+                const i64 c0 = seed_col_off[s_lo + mi], c1 = seed_col_off[s_lo + mi + 1];
+                double s_w = 0.0;
+                i32 n_c = 0;
+                for (i64 k = c0; k < c1; ++k) {
+                    const i32 qp = col_qp[k];
+                    if (qp >= 0 && qp < Lq && col_ta[k] < 20 && col_ts[k] < 20 && col_cp[k] > 1e-6f && q_aa_flat[qb + qp] < 20) {
+                        const i32 ci = col_map[qp];
+                        if (ci >= 0) {
+                            const int ch = max(1, aa_cnt[(size_t)ci * 20 + (int)col_ta[k]]);
+                            s_w += inv_k_aa[ci] / (double)ch;
+                            ++n_c;
+                        }
+                    }
+                }
+                if (n_c > 0) uh_seq[mi] = s_w / (double)n_c;
+            }
+
+            fam_sum.assign((size_t)C, 0.0);
+            fam_tc.assign((size_t)C, 0.0);
+            state_w.assign((size_t)C * 20, 0.0);
+            for (i32 mi = 0; mi < M_s; ++mi) {
+                const double uh_m = uh_seq[mi];
+                if (uh_m <= 0.0) continue;
+                const i64 c0 = seed_col_off[s_lo + mi], c1 = seed_col_off[s_lo + mi + 1];
+                for (i64 k = c0; k < c1; ++k) {
+                    const i32 qp = col_qp[k];
+                    if (qp >= 0 && qp < Lq && col_ta[k] < 20 && col_ts[k] < 20 && col_cp[k] > 1e-6f && q_aa_flat[qb + qp] < 20) {
+                        const i32 ci = col_map[qp];
+                        if (ci >= 0) {
+                            const double we = uh_m * (double)col_cp[k];
+                            fam_sum[ci] += we;
+                            fam_tc[ci] += we * (double)col_tc[k];
+                            state_w[(size_t)ci * 20 + (int)col_ts[k]] += we;
+                        }
+                    }
+                }
+            }
+
+            for (i32 ci = 0; ci < C; ++ci) {
+                const i32 qp = act_cols[ci];
+                const double fsum = fam_sum[ci];
+                if (fsum <= 1e-9) continue;
+                const i64 qpos = qb + qp;
+                const i64 opos = ob + qp;
+                const int q3_raw = (int)(q_3di_flat[qpos] & 0x1F);
+                const float qcf = q_conf_flat[qpos];
+                const bool q_has = (q3_raw < 20) && (qcf > 0.0f);
+                const double u0 = q_has ? u0_seq : 0.0;
+                const double w_tot = max(1e-12, u0 + fsum);
+                const double inv_wt = 1.0 / w_tot;
+                const double theta_0 = u0 * inv_wt;
+                const double* sw = state_w.data() + (size_t)ci * 20;
+
+                int best_st = 0;
+                double best_pm = -1.0;
+                for (int a = 0; a < 20; ++a) {
+                    double pm = sw[a] * inv_wt + ((q_has && a == q3_raw) ? theta_0 : 0.0);
+                    if (pm > best_pm) { best_pm = pm; best_st = a; }
+                }
+
+                const i8* qp_row = q_prof_flat + qpos * 20;
+                i8* out_row = out_prof_flat + opos * 20;
+                for (int b = 0; b < 20; ++b) {
+                    double l_q0 = q_has ? std::exp(beta * ((double)qp_row[b] * inv_ps)) : 1.0;
+                    double l_fam = 0.0;
+                    for (int a = 0; a < 20; ++a) {
+                        const double pa = sw[a];
+                        if (pa > 0.0) l_fam += (pa * inv_wt) * exp_beta_m3di[a * 20 + b];
+                    }
+                    double l_mix = max(1e-6, theta_0 * l_q0 + l_fam);
+                    double s_new = std::log(l_mix) * inv_beta;
+                    double q_val = std::nearbyint(s_new * prof_scale);
+                    if (q_val > 127.0) q_val = 127.0;
+                    else if (q_val < -127.0) q_val = -127.0;
+                    out_row[b] = (i8)q_val;
+                }
+                out_3di_flat[opos] = (u8)best_st;
+                if (!q_has) {
+                    double fc = fam_tc[ci] / max(1e-12, fsum);
+                    if (fc < 0.0) fc = 0.0; else if (fc > 1.0) fc = 1.0;
+                    out_conf_flat[opos] = (float)fc;
+                }
+                if (out_upd_mask != nullptr) out_upd_mask[opos] = 1;
+            }
+
+            for (i32 ci = 0; ci < C; ++ci) col_map[act_cols[ci]] = -1;
+        }
+    }
 }

@@ -631,7 +631,9 @@ def solve_joint_product_mgf_ya_batch(
             qa_i = int(q_aa_flat[p])
             if qa_i < 20:
                 qa_cnt[qa_i] += 1.0
-                q3_cnt[int(q_3di_flat[p])] += 1.0
+                q3_v = int(q_3di_flat[p]) & 0x1F
+                if q3_v < 20:
+                    q3_cnt[q3_v] += 1.0
                 q_n += 1.0
                 al_sum += float(q_alpha_flat[p])
                 qb_sum += float(q_bias_flat[p])
@@ -650,7 +652,8 @@ def solve_joint_product_mgf_ya_batch(
             ta_i = int(t_aa_flat[j])
             if ta_i < 20:
                 ta_cnt[ta_i] += 1.0
-                t3_cnt[int(t_3di_flat[j]) & 0x1F] += 1.0
+                t3_s = int(t_3di_flat[j]) & 0x1F
+                if t3_s < 20: t3_cnt[t3_s] += 1.0
                 t_n += 1.0
                 if has_tb: tb_sum += float(t_bias_flat[j]) * 0.02
         if t_n <= 0.0: continue
@@ -1294,9 +1297,9 @@ def _precompute_query_joint_mgf(
                             v = -25.0
                         e_q3[c, g] += math.exp(v)
             else:
-                q3i = int(q_3di_flat[p])
+                q3i = int(q_3di_flat[p]) & 0x1F
                 for c in range(20):
-                    s3 = float(m3di[q3i, c]) - qb
+                    s3 = (float(m3di[q3i, c]) if q3i < 20 else 0.0) - qb
                     for g in range(G):
                         v = al * lam_grid[g] * s3
                         if v > 25.0:
@@ -1571,15 +1574,18 @@ def solve_joint_product_mgf_ya_fast(
         grid64 = np.ascontiguousarray(_LAM_GRID_JNT, dtype=np.float64)
         G = len(grid64)
         # Precompute query stats ONCE across all target tiles!
+        qal32 = np.ascontiguousarray(q_alpha_flat, dtype=np.float32)
         PI_Q = np.zeros((len(uq_idx), 20), dtype=np.float64)
         E_Q3 = np.zeros((len(uq_idx), G, 20), dtype=np.float64)
         Q_OK = np.zeros(len(uq_idx), dtype=np.uint8)
+        uq_off_eff = np.empty_like(uq_off)
+        uq_len_eff = np.empty_like(uq_len)
         _arr_lib.joint_mgf_query_precomp_cpp(
             len(uq_idx), G, _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
-            _arr_ptr(qo64), _arr_ptr(qa8), _arr_ptr(q38), _arr_ptr(qp8), int(has_prof),
+            _arr_ptr(qo64), _arr_ptr(qa8), _arr_ptr(q38), _arr_ptr(qal32), _arr_ptr(qp8), int(has_prof),
             _arr_ptr(qb32), int(has_tb), _arr_ptr(m3_f64), _arr_ptr(bg64), _arr_ptr(bg3),
             float(al), float(1.0 / PROF_3DI_SCALE), _arr_ptr(grid64), int(bool(is_protein)),
-            _arr_ptr(PI_Q), _arr_ptr(E_Q3), _arr_ptr(Q_OK),
+            _arr_ptr(PI_Q), _arr_ptr(E_Q3), _arr_ptr(Q_OK), _arr_ptr(uq_off_eff), _arr_ptr(uq_len_eff),
         )
         # Keep zero-copy views on read-only mmap target arrays (no full-array copy!) and tile with MADV_DONTNEED!
         from . import _stream as _st
@@ -1614,7 +1620,7 @@ def solve_joint_product_mgf_ya_fast(
                 )
                 _arr_lib.tau_3di_pairs_cpp(
                     len(tk), len(uq_idx), len(ut_s64), _arr_ptr(iq_s64), _arr_ptr(it_s64),
-                    _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
+                    _arr_ptr(uq_idx), _arr_ptr(uq_off_eff), _arr_ptr(uq_len_eff),
                     _arr_ptr(qo64), _arr_ptr(q38), _arr_ptr(ut_s64), _arr_ptr(to64), _arr_ptr(t38),
                     int(bool(is_protein)), _arr_ptr(t_sub),
                 )
@@ -1633,7 +1639,7 @@ def solve_joint_product_mgf_ya_fast(
             )
             _arr_lib.tau_3di_pairs_cpp(
                 P, len(uq_idx), len(uniq_t64), _arr_ptr(inv_q64), _arr_ptr(inv_t64),
-                _arr_ptr(uq_idx), _arr_ptr(uq_off), _arr_ptr(uq_len),
+                _arr_ptr(uq_idx), _arr_ptr(uq_off_eff), _arr_ptr(uq_len_eff),
                 _arr_ptr(qo64), _arr_ptr(q38), _arr_ptr(uniq_t64), _arr_ptr(to64), _arr_ptr(t38),
                 int(bool(is_protein)), _arr_ptr(tau3),
             )
@@ -1761,7 +1767,7 @@ def _init_cuda_mgf():
             _L, _I, _D, _P = _ct.c_int64, _ct.c_int32, _ct.c_double, _ct.c_void_p
             clib.parallax_cuda_evo_mgf.argtypes = [_L, _L, _L, _I] + [_P] * 12 + [_I] + [_P] * 8 + [_D, _D, _I] + [_P] * 5
             clib.parallax_cuda_evo_mgf.restype = _I
-            clib.parallax_cuda_joint_mgf_query.argtypes = [_L, _I] + [_P] * 7 + [_I, _P, _I] + [_P] * 5 + [_D, _I] + [_P] * 5 + [_I, _P, _P]
+            clib.parallax_cuda_joint_mgf_query.argtypes = [_L, _I] + [_P] * 8 + [_I, _P, _I] + [_P] * 5 + [_D, _I] + [_P] * 5 + [_I, _P, _P]
             clib.parallax_cuda_joint_mgf_query.restype = _I
             clib.parallax_cuda_joint_mgf_tile.argtypes = [_L, _L, _I, _I] + [_P] * 12 + [_I, _P, _I] + [_P] * 9 + [_D] + [_P] * 8
             clib.parallax_cuda_joint_mgf_tile.restype = _I
@@ -1955,15 +1961,17 @@ def solve_joint_product_mgf_ya_cuda(
         Q_OK_d = torch.empty(UQ, dtype=torch.uint8, device=dev)
         RQ_d = torch.empty((UQ, kmax), dtype=torch.float64, device=dev)
 
+        q_lens_3di_d = uq_len_d.clone()
         rc = _CUDA_JNT_Q_FN(
             UQ, G, uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
             q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
+            q_gpu["q_alpha"].data_ptr() if "q_alpha" in q_gpu else 0,
             q_gpu["q_3di_prof"].data_ptr() if has_prof else 0, int(has_prof),
             q_gpu["q_bias"].data_ptr(), int(has_tb),
             Eqprof_d.data_ptr(), Em3_d.data_ptr(), aa_bg_d.data_ptr(), bg_3_d.data_ptr(),
             grid_d.data_ptr(), float(al), int(bool(is_protein)),
             PI_Q_d.data_ptr(), E_Q3_d.data_ptr(), Q_OK_d.data_ptr(),
-            q_starts_d.data_ptr(), uq_len_d.data_ptr(), int(kmax), RQ_d.data_ptr(), stream,
+            q_starts_d.data_ptr(), q_lens_3di_d.data_ptr(), int(kmax), RQ_d.data_ptr(), stream,
         )
         if rc != 0:
             raise RuntimeError(f"parallax_cuda_joint_mgf_query failed: {rc}")

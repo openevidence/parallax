@@ -13,10 +13,10 @@ try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
     _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
     if _abi_fn is None:
-        raise AttributeError("stale libparallax_arrays ABI < 3")
+        raise AttributeError("stale libparallax_arrays ABI < 4")
     _abi_fn.restype = _I
-    if int(_abi_fn()) < 3:
-        raise AttributeError("stale libparallax_arrays ABI < 3")
+    if int(_abi_fn()) < 4:
+        raise AttributeError("stale libparallax_arrays ABI < 4")
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
         ("comp_bias_batch", [_L] + [_P] * 4 + [_L, _D, _I, _I, _P]),
@@ -28,8 +28,10 @@ try:
         ("joint_mgf_two_sided_cpp", [_L, _L, _L, _I] + [_P] * 9 + [_I] + [_P] * 6 + [_I, _P, _I] + [_P] * 5 + [_D, _D, _P, _D, _I, _P]),
         ("tau_3di_pairs_cpp", [_L, _L, _L] + [_P] * 10 + [_I, _P]),
         ("evo_mgf_prescreen_cpp", [_L, _L, _L, _I] + [_P] * 13 + [_I] + [_P] * 4 + [_I, _P]),
-        ("joint_mgf_query_precomp_cpp", [_L, _I] + [_P] * 7 + [_I, _P, _I] + [_P] * 3 + [_D, _D, _P, _I] + [_P] * 3),
+        ("joint_mgf_query_precomp_cpp", [_L, _I] + [_P] * 8 + [_I, _P, _I] + [_P] * 3 + [_D, _D, _P, _I] + [_P] * 5),
         ("joint_mgf_target_solve_cpp", [_L, _L, _I] + [_P] * 10 + [_I, _P, _I] + [_P] * 4 + [_D, _P, _D, _P]),
+        ("target_seq_digests_u64_cpp", [_L, _P, _P, _P, _P]),
+        ("henikoff_3di_profiles_batch_cpp", [_I] + [_P] * 15 + [_D, _D] + [_P] * 4),
     ]:
         f = getattr(lib, name)
         f.restype = None
@@ -89,7 +91,6 @@ def _bias(o, a, s, m, h, scale, step, target):
         or not m.flags.aligned
         or not (0 <= h < 2 ** 31)
         or not (0 <= scale <= 1)
-        or (len(s) and int(np.max((s & 31) if target else s)) >= 20)
     ):
         if target:
             return d.compute_target_3di_bias_u8(o, a, s, m, h, scale)
@@ -294,3 +295,65 @@ def fast_unique_int32_inverse(arr: np.ndarray, max_val_hint: int | None = None) 
             return out_u[:nu].copy(), out_inv
     u, inv = np.unique(arr, return_inverse=True)
     return u.astype(np.int32, copy=False), inv.astype(np.int64, copy=False)
+
+
+def target_seq_digests_u64(t_offsets: np.ndarray, t_aa: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute order-independent 128-bit (h0, h1) uint64 content digests for all sequences in OpenMP C++."""
+    off = np.ascontiguousarray(t_offsets, dtype=np.int64)
+    aa = np.ascontiguousarray(t_aa, dtype=np.uint8)
+    n = max(0, len(off) - 1)
+    h0 = np.empty(n, dtype=np.uint64)
+    h1 = np.empty(n, dtype=np.uint64)
+    if n == 0:
+        return h0, h1
+    if lib is not None and hasattr(lib, "target_seq_digests_u64_cpp"):
+        lib.target_seq_digests_u64_cpp(n, ptr(off), ptr(aa), ptr(h0), ptr(h1))
+        return h0, h1
+    import hashlib
+    for i in range(n):
+        dig = hashlib.blake2b(memoryview(aa[int(off[i]):int(off[i + 1])]), digest_size=16).digest()
+        h0[i] = int.from_bytes(dig[:8], "little")
+        h1[i] = int.from_bytes(dig[8:16], "little")
+    return h0, h1
+
+
+def henikoff_3di_profiles_batch_fast(
+    job_q_base: np.ndarray, job_q_len: np.ndarray, job_out_base: np.ndarray,
+    job_seed_off: np.ndarray, seed_col_off: np.ndarray,
+    col_qp: np.ndarray, col_ta: np.ndarray, col_ts: np.ndarray, col_cp: np.ndarray, col_tc: np.ndarray,
+    q_aa: np.ndarray, q_3di: np.ndarray, q_prof: np.ndarray, q_conf: np.ndarray,
+    exp_beta_m3di: np.ndarray, beta: float, prof_scale: float,
+    out_3di: np.ndarray, out_prof: np.ndarray, out_conf: np.ndarray,
+    out_upd_mask: np.ndarray | None = None,
+) -> bool:
+    """OpenMP C++ batch True-Henikoff (1994) + beta=LAM_REF_JOINT 3Di profile builder. Returns True if C++ ran."""
+    if lib is None or not hasattr(lib, "henikoff_3di_profiles_batch_cpp"):
+        return False
+    n_jobs = int(len(job_q_base))
+    if n_jobs == 0:
+        return True
+    jb = np.ascontiguousarray(job_q_base, dtype=np.int64)
+    jl = np.ascontiguousarray(job_q_len, dtype=np.int32)
+    jo = np.ascontiguousarray(job_out_base, dtype=np.int64)
+    jso = np.ascontiguousarray(job_seed_off, dtype=np.int32)
+    sco = np.ascontiguousarray(seed_col_off, dtype=np.int64)
+    cqp = np.ascontiguousarray(col_qp, dtype=np.int32)
+    cta = np.ascontiguousarray(col_ta, dtype=np.uint8)
+    cts = np.ascontiguousarray(col_ts, dtype=np.uint8)
+    ccp = np.ascontiguousarray(col_cp, dtype=np.float32)
+    ctc = np.ascontiguousarray(col_tc, dtype=np.float32)
+    qa = np.ascontiguousarray(q_aa, dtype=np.uint8)
+    q3 = np.ascontiguousarray(q_3di, dtype=np.uint8)
+    qp = np.ascontiguousarray(q_prof, dtype=np.int8)
+    qc = np.ascontiguousarray(q_conf, dtype=np.float32)
+    em = np.ascontiguousarray(exp_beta_m3di, dtype=np.float64)
+    um_ptr = ptr(out_upd_mask) if out_upd_mask is not None else 0
+    lib.henikoff_3di_profiles_batch_cpp(
+        n_jobs,
+        ptr(jb), ptr(jl), ptr(jo), ptr(jso), ptr(sco),
+        ptr(cqp), ptr(cta), ptr(cts), ptr(ccp), ptr(ctc),
+        ptr(qa), ptr(q3), ptr(qp), ptr(qc),
+        ptr(em), float(beta), float(prof_scale),
+        ptr(out_3di), ptr(out_prof), ptr(out_conf), um_ptr,
+    )
+    return True

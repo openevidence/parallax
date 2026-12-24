@@ -224,3 +224,27 @@ def rvq_conf_scale_lut(c_cal: float | None, t_conf_packed: bool = True) -> np.nd
         [1.0 if i == 0 else min(1.0, v / cc) for i, v in enumerate(TCONF_QUANT_LEVELS)],
         dtype=np.float32,
     )
+
+
+def _solve_joint_lam_ref(b62: np.ndarray, m3di: np.ndarray, aa_bg: np.ndarray, alpha: float) -> float:
+    """Karlin-Altschul MGF root lambda_ref for the joint AA+3Di scoring channel under AA_BG_PROBS and a uniform equal-frequency 20-state 3Di reference background."""
+    b64 = b62[:20, :20].astype(np.float64)
+    m64 = m3di[:20, :20].astype(np.float64)
+    p64 = aa_bg[:20].astype(np.float64)
+    p64 = p64 / max(1e-12, float(p64.sum()))
+    lo, hi = 1e-4, 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        m_aa = float(p64 @ np.exp((1.0 - alpha) * mid * b64) @ p64)
+        m_3d = float(np.mean(np.exp(alpha * mid * m64)))
+        if m_aa * m_3d < 1.0:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+LAM_REF_JOINT: float = _solve_joint_lam_ref(BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS, float(CALIBRATED_W_3DI_MAX))
+# Uniform-20-state reference 3Di exponential scale inside S_joint = (1 - alpha)*S_evo + alpha*S_3Di: beta = alpha * lam_ref (~0.4127).
+LAM_3DI_JOINT: float = float(CALIBRATED_W_3DI_MAX) * LAM_REF_JOINT
+EXP_LAM_REF_MAT3DI_NATS: np.ndarray = np.ascontiguousarray(np.exp(LAM_3DI_JOINT * MAT3DI_NATS.astype(np.float64)), dtype=np.float64)

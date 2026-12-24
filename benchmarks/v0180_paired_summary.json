@@ -1,0 +1,1473 @@
+{
+  "base_version": "0.17.0",
+  "head_version": "0.18.0",
+  "base_sha": "7e0f66748161a693d4fed12201532cfd4dcf316e",
+  "code_sha_tested": "e47ff31a65a4e3780eb7c7ecfc4af747f97e0704",
+  "hardware_gpu": "1x NVIDIA H100 80GB HBM3 (3x alternating warm medians: old,new,new,old,old,new)",
+  "hardware_cpu32": "32-thread x86-64 AVX2 host (5x alternating warm medians)",
+  "h100_v0170": {
+    "10k_bp_vs_558k": {
+      "wall_s": 34.1313,
+      "wall_s_runs": [
+        34.7172,
+        34.1313,
+        33.9561
+      ],
+      "q_per_s": 292.99,
+      "q_per_s_runs": [
+        288.04,
+        292.99,
+        294.5
+      ],
+      "vram_gb": 13.14,
+      "vram_gb_runs": [
+        13.14,
+        13.14,
+        13.14
+      ],
+      "vram_res_gb": 24.81,
+      "vram_res_gb_runs": [
+        24.81,
+        24.81,
+        24.81
+      ],
+      "t_enc": 14.683,
+      "t_enc_runs": [
+        14.683,
+        14.65,
+        14.703
+      ],
+      "t_pf": 6.596,
+      "t_pf_runs": [
+        6.598,
+        6.566,
+        6.596
+      ],
+      "t_align": 2.911,
+      "t_align_runs": [
+        2.942,
+        2.911,
+        2.898
+      ],
+      "t_ev": 8.921,
+      "t_ev_runs": [
+        9.0,
+        8.921,
+        8.691
+      ]
+    },
+    "scope40": {
+      "wall_s": 1.6747,
+      "wall_s_runs": [
+        1.6747,
+        1.7276,
+        1.6634
+      ],
+      "vram_gb": 7.82,
+      "vram_gb_runs": [
+        7.82,
+        7.82,
+        7.82
+      ],
+      "vram_res_gb": 14.3,
+      "vram_res_gb_runs": [
+        14.3,
+        14.3,
+        14.3
+      ],
+      "t_enc": 0.913,
+      "t_enc_runs": [
+        0.913,
+        0.927,
+        0.911
+      ],
+      "t_pf": 0.229,
+      "t_pf_runs": [
+        0.229,
+        0.232,
+        0.228
+      ],
+      "t_align": 0.082,
+      "t_align_runs": [
+        0.082,
+        0.08,
+        0.083
+      ],
+      "t_ev": 0.363,
+      "t_ev_runs": [
+        0.363,
+        0.417,
+        0.352
+      ],
+      "sf": 0.6241,
+      "fam": 0.8357,
+      "f1_1e3": 0.9264,
+      "dec_1e3": 2,
+      "dec_1e5": 1,
+      "wf_1e3": 881
+    },
+    "cath40_bp": {
+      "wall_s": 1.589,
+      "wall_s_runs": [
+        1.5908,
+        1.589,
+        1.5493
+      ],
+      "vram_gb": 7.68,
+      "vram_gb_runs": [
+        7.68,
+        7.68,
+        7.68
+      ],
+      "vram_res_gb": 8.9,
+      "vram_res_gb_runs": [
+        8.88,
+        8.9,
+        8.9
+      ],
+      "t_enc": 0.85,
+      "t_enc_runs": [
+        0.85,
+        0.824,
+        0.86
+      ],
+      "t_pf": 0.201,
+      "t_pf_runs": [
+        0.201,
+        0.2,
+        0.207
+      ],
+      "t_align": 0.067,
+      "t_align_runs": [
+        0.068,
+        0.066,
+        0.067
+      ],
+      "t_ev": 0.39,
+      "t_ev_runs": [
+        0.411,
+        0.39,
+        0.341
+      ],
+      "sf": 0.5904,
+      "fam": 0.9928,
+      "f1_1e3": 0.9257,
+      "dec_1e3": 10,
+      "dec_1e5": 3,
+      "wf_1e3": 1008
+    },
+    "cath40_bx": {
+      "wall_s": 7.8352,
+      "wall_s_runs": [
+        7.8287,
+        7.8352,
+        7.86
+      ],
+      "vram_gb": 7.88,
+      "vram_gb_runs": [
+        7.88,
+        7.88,
+        7.88
+      ],
+      "vram_res_gb": 27.56,
+      "vram_res_gb_runs": [
+        27.56,
+        27.56,
+        27.56
+      ],
+      "t_enc": 5.303,
+      "t_enc_runs": [
+        5.32,
+        5.238,
+        5.303
+      ],
+      "t_pf": 0.622,
+      "t_pf_runs": [
+        0.636,
+        0.615,
+        0.622
+      ],
+      "t_align": 0.306,
+      "t_align_runs": [
+        0.306,
+        0.303,
+        0.326
+      ],
+      "t_ev": 0.66,
+      "t_ev_runs": [
+        0.655,
+        0.729,
+        0.66
+      ],
+      "sf": 0.5533,
+      "fam": 1.0,
+      "f1_1e3": 0.9252,
+      "dec_1e3": 10,
+      "dec_1e5": 3,
+      "wf_1e3": 910
+    },
+    "cath40_300bp": {
+      "wall_s": 4.1939,
+      "wall_s_runs": [
+        4.1939,
+        4.0824,
+        4.2936
+      ],
+      "vram_gb": 5.6,
+      "vram_gb_runs": [
+        5.6,
+        5.6,
+        5.6
+      ],
+      "vram_res_gb": 7.69,
+      "vram_res_gb_runs": [
+        7.69,
+        7.69,
+        7.69
+      ],
+      "t_enc": 2.91,
+      "t_enc_runs": [
+        2.931,
+        2.88,
+        2.91
+      ],
+      "t_pf": 0.305,
+      "t_pf_runs": [
+        0.355,
+        0.283,
+        0.305
+      ],
+      "t_align": 0.239,
+      "t_align_runs": [
+        0.233,
+        0.239,
+        0.25
+      ],
+      "t_ev": 0.341,
+      "t_ev_runs": [
+        0.341,
+        0.334,
+        0.501
+      ],
+      "sf": 0.3913,
+      "fam": 0.9928,
+      "f1_1e3": 0.8608,
+      "dec_1e3": 1,
+      "dec_1e5": 0,
+      "wf_1e3": 116
+    },
+    "cath40_150bp": {
+      "wall_s": 2.2901,
+      "wall_s_runs": [
+        2.4049,
+        2.2784,
+        2.2901
+      ],
+      "vram_gb": 5.63,
+      "vram_gb_runs": [
+        5.63,
+        5.63,
+        5.63
+      ],
+      "vram_res_gb": 6.74,
+      "vram_res_gb_runs": [
+        6.74,
+        6.74,
+        6.74
+      ],
+      "t_enc": 1.654,
+      "t_enc_runs": [
+        1.671,
+        1.646,
+        1.654
+      ],
+      "t_pf": 0.239,
+      "t_pf_runs": [
+        0.259,
+        0.239,
+        0.223
+      ],
+      "t_align": 0.056,
+      "t_align_runs": [
+        0.056,
+        0.056,
+        0.059
+      ],
+      "t_ev": 0.226,
+      "t_ev_runs": [
+        0.291,
+        0.207,
+        0.226
+      ],
+      "sf": 0.146,
+      "fam": 0.795,
+      "f1_1e3": 0.5931,
+      "dec_1e3": 0,
+      "dec_1e5": 0,
+      "wf_1e3": 30
+    },
+    "cath40_fs5": {
+      "wall_s": 3.7252,
+      "wall_s_runs": [
+        3.7252,
+        3.7257,
+        3.6709
+      ],
+      "vram_gb": 7.84,
+      "vram_gb_runs": [
+        7.84,
+        7.84,
+        7.84
+      ],
+      "vram_res_gb": 15.35,
+      "vram_res_gb_runs": [
+        15.35,
+        15.35,
+        15.35
+      ],
+      "t_enc": 2.947,
+      "t_enc_runs": [
+        2.92,
+        2.947,
+        2.949
+      ],
+      "t_pf": 0.261,
+      "t_pf_runs": [
+        0.272,
+        0.261,
+        0.255
+      ],
+      "t_align": 0.147,
+      "t_align_runs": [
+        0.146,
+        0.154,
+        0.147
+      ],
+      "t_ev": 0.233,
+      "t_ev_runs": [
+        0.252,
+        0.233,
+        0.189
+      ],
+      "sf": 0.1985,
+      "fam": 0.8209,
+      "f1_1e3": 0.6965,
+      "dec_1e3": 0,
+      "dec_1e5": 0,
+      "wf_1e3": 22
+    },
+    "cds_sulfolobus": {
+      "wall_s": 46.7368,
+      "wall_s_runs": [
+        46.7763,
+        46.7368,
+        46.3733
+      ],
+      "vram_gb": 16.82,
+      "vram_gb_runs": [
+        16.82,
+        16.82,
+        16.82
+      ],
+      "vram_res_gb": 34.13,
+      "vram_res_gb_runs": [
+        34.13,
+        34.13,
+        34.13
+      ],
+      "t_enc": 21.528,
+      "t_enc_runs": [
+        21.528,
+        21.459,
+        21.678
+      ],
+      "t_pf": 5.794,
+      "t_pf_runs": [
+        5.994,
+        5.794,
+        5.735
+      ],
+      "t_align": 5.277,
+      "t_align_runs": [
+        5.319,
+        5.253,
+        5.277
+      ],
+      "t_ev": 9.618,
+      "t_ev_runs": [
+        9.702,
+        9.618,
+        9.537
+      ],
+      "hits_1e5": 1570,
+      "disc_1e5": 0.6776,
+      "n_queries": 2317
+    },
+    "cds_syn_300bp": {
+      "wall_s": 9.1981,
+      "wall_s_runs": [
+        9.1981,
+        9.2836,
+        9.0304
+      ],
+      "vram_gb": 11.06,
+      "vram_gb_runs": [
+        11.06,
+        11.06,
+        11.06
+      ],
+      "vram_res_gb": 26.38,
+      "vram_res_gb_runs": [
+        26.38,
+        26.38,
+        26.38
+      ],
+      "t_enc": 3.243,
+      "t_enc_runs": [
+        3.243,
+        3.268,
+        3.187
+      ],
+      "t_pf": 1.201,
+      "t_pf_runs": [
+        1.201,
+        1.238,
+        1.188
+      ],
+      "t_align": 1.71,
+      "t_align_runs": [
+        1.705,
+        1.712,
+        1.71
+      ],
+      "t_ev": 2.065,
+      "t_ev_runs": [
+        2.107,
+        2.065,
+        2.038
+      ],
+      "hits_1e5": 546,
+      "disc_1e5": 0.546,
+      "n_queries": 1000
+    },
+    "cds_syn_fs5": {
+      "wall_s": 21.51,
+      "wall_s_runs": [
+        21.6883,
+        21.51,
+        21.4937
+      ],
+      "vram_gb": 16.62,
+      "vram_gb_runs": [
+        16.62,
+        16.62,
+        16.62
+      ],
+      "vram_res_gb": 21.44,
+      "vram_res_gb_runs": [
+        21.44,
+        21.44,
+        21.44
+      ],
+      "t_enc": 11.658,
+      "t_enc_runs": [
+        11.658,
+        11.669,
+        11.649
+      ],
+      "t_pf": 2.75,
+      "t_pf_runs": [
+        2.832,
+        2.75,
+        2.745
+      ],
+      "t_align": 2.787,
+      "t_align_runs": [
+        2.787,
+        2.779,
+        2.791
+      ],
+      "t_ev": 3.014,
+      "t_ev_runs": [
+        3.03,
+        2.995,
+        3.014
+      ],
+      "hits_1e5": 541,
+      "disc_1e5": 0.541,
+      "n_queries": 1000
+    },
+    "cds_mpneum_c4": {
+      "wall_s": 18.3151,
+      "wall_s_runs": [
+        18.3151,
+        18.4968,
+        18.2138
+      ],
+      "vram_gb": 13.23,
+      "vram_gb_runs": [
+        13.23,
+        13.23,
+        13.23
+      ],
+      "vram_res_gb": 21.45,
+      "vram_res_gb_runs": [
+        21.45,
+        21.45,
+        21.45
+      ],
+      "t_enc": 8.345,
+      "t_enc_runs": [
+        8.385,
+        8.345,
+        8.324
+      ],
+      "t_pf": 2.441,
+      "t_pf_runs": [
+        2.441,
+        2.498,
+        2.36
+      ],
+      "t_align": 2.328,
+      "t_align_runs": [
+        2.334,
+        2.315,
+        2.328
+      ],
+      "t_ev": 3.543,
+      "t_ev_runs": [
+        3.472,
+        3.616,
+        3.543
+      ],
+      "hits_1e5": 434,
+      "disc_1e5": 0.5994,
+      "n_queries": 724
+    },
+    "makedb_5k": {
+      "wall_s": 7.6185,
+      "wall_s_runs": [
+        7.6226,
+        7.6185,
+        7.5113
+      ],
+      "seq_per_s": 656.3,
+      "seq_per_s_runs": [
+        655.94,
+        656.3,
+        665.66
+      ],
+      "vram_gb": 7.68,
+      "vram_gb_runs": [
+        7.68,
+        7.68,
+        7.68
+      ],
+      "vram_res_gb": 18.07,
+      "vram_res_gb_runs": [
+        18.07,
+        18.07,
+        18.07
+      ]
+    },
+    "dev_eve": {
+      "wall_s": 116.0836,
+      "wall_s_runs": [
+        116.5754,
+        116.0836,
+        115.9025
+      ],
+      "vram_gb": 8.08,
+      "vram_gb_runs": [
+        8.08,
+        8.08,
+        8.08
+      ],
+      "vram_res_gb": 9.64,
+      "vram_res_gb_runs": [
+        9.64,
+        9.64,
+        9.64
+      ],
+      "t_enc": 94.23,
+      "t_enc_runs": [
+        93.353,
+        94.372,
+        94.23
+      ],
+      "t_pf": 7.427,
+      "t_pf_runs": [
+        7.483,
+        7.427,
+        7.376
+      ],
+      "t_align": 10.838,
+      "t_align_runs": [
+        10.838,
+        10.834,
+        10.884
+      ],
+      "t_ev": 3.027,
+      "t_ev_runs": [
+        3.786,
+        3.027,
+        3.012
+      ],
+      "auprc": 0.2585,
+      "recall_1e5": 0.1867,
+      "fp_1e5": 4,
+      "fp_mb_1e5": 0.5333
+    }
+  },
+  "h100_v0180": {
+    "10k_bp_vs_558k": {
+      "wall_s": 59.2249,
+      "wall_s_runs": [
+        59.2249,
+        59.4363,
+        58.5316
+      ],
+      "q_per_s": 168.85,
+      "q_per_s_runs": [
+        168.85,
+        168.25,
+        170.85
+      ],
+      "vram_gb": 12.54,
+      "vram_gb_runs": [
+        12.54,
+        12.54,
+        12.54
+      ],
+      "vram_res_gb": 24.14,
+      "vram_res_gb_runs": [
+        24.14,
+        24.14,
+        24.14
+      ],
+      "t_enc": 14.705,
+      "t_enc_runs": [
+        14.727,
+        14.705,
+        14.684
+      ],
+      "t_pf": 9.413,
+      "t_pf_runs": [
+        9.432,
+        9.413,
+        9.328
+      ],
+      "t_align": 5.323,
+      "t_align_runs": [
+        5.323,
+        5.346,
+        5.256
+      ],
+      "t_ev": 15.347,
+      "t_ev_runs": [
+        15.347,
+        15.431,
+        15.259
+      ]
+    },
+    "scope40": {
+      "wall_s": 2.804,
+      "wall_s_runs": [
+        2.9985,
+        2.7283,
+        2.804
+      ],
+      "vram_gb": 7.21,
+      "vram_gb_runs": [
+        7.21,
+        7.21,
+        7.21
+      ],
+      "vram_res_gb": 13.31,
+      "vram_res_gb_runs": [
+        13.76,
+        13.31,
+        13.31
+      ],
+      "t_enc": 0.92,
+      "t_enc_runs": [
+        0.92,
+        0.944,
+        0.918
+      ],
+      "t_pf": 0.385,
+      "t_pf_runs": [
+        0.385,
+        0.38,
+        0.389
+      ],
+      "t_align": 0.183,
+      "t_align_runs": [
+        0.183,
+        0.18,
+        0.185
+      ],
+      "t_ev": 0.703,
+      "t_ev_runs": [
+        0.703,
+        0.626,
+        0.709
+      ],
+      "sf": 0.6342,
+      "fam": 0.8414,
+      "f1_1e3": 0.9264,
+      "dec_1e3": 3,
+      "dec_1e5": 1,
+      "wf_1e3": 771
+    },
+    "cath40_bp": {
+      "wall_s": 2.7099,
+      "wall_s_runs": [
+        2.6489,
+        2.7432,
+        2.7099
+      ],
+      "vram_gb": 7.07,
+      "vram_gb_runs": [
+        7.07,
+        7.07,
+        7.07
+      ],
+      "vram_res_gb": 8.41,
+      "vram_res_gb_runs": [
+        8.41,
+        8.41,
+        8.41
+      ],
+      "t_enc": 0.858,
+      "t_enc_runs": [
+        0.894,
+        0.828,
+        0.858
+      ],
+      "t_pf": 0.328,
+      "t_pf_runs": [
+        0.328,
+        0.338,
+        0.325
+      ],
+      "t_align": 0.155,
+      "t_align_runs": [
+        0.155,
+        0.147,
+        0.156
+      ],
+      "t_ev": 0.655,
+      "t_ev_runs": [
+        0.655,
+        0.701,
+        0.618
+      ],
+      "sf": 0.5983,
+      "fam": 0.9928,
+      "f1_1e3": 0.9257,
+      "dec_1e3": 11,
+      "dec_1e5": 3,
+      "wf_1e3": 960
+    },
+    "cath40_bx": {
+      "wall_s": 8.1064,
+      "wall_s_runs": [
+        8.1064,
+        8.2282,
+        7.8692
+      ],
+      "vram_gb": 7.0,
+      "vram_gb_runs": [
+        7.0,
+        7.0,
+        7.0
+      ],
+      "vram_res_gb": 15.49,
+      "vram_res_gb_runs": [
+        15.49,
+        15.49,
+        15.49
+      ],
+      "t_enc": 2.296,
+      "t_enc_runs": [
+        2.296,
+        2.395,
+        2.237
+      ],
+      "t_pf": 0.701,
+      "t_pf_runs": [
+        0.75,
+        0.701,
+        0.697
+      ],
+      "t_align": 0.493,
+      "t_align_runs": [
+        0.501,
+        0.479,
+        0.493
+      ],
+      "t_ev": 1.368,
+      "t_ev_runs": [
+        1.368,
+        1.468,
+        1.294
+      ],
+      "sf": 0.5712,
+      "fam": 1.0,
+      "f1_1e3": 0.9241,
+      "dec_1e3": 10,
+      "dec_1e5": 2,
+      "wf_1e3": 841
+    },
+    "cath40_300bp": {
+      "wall_s": 5.6961,
+      "wall_s_runs": [
+        5.6961,
+        5.7024,
+        5.5647
+      ],
+      "vram_gb": 5.05,
+      "vram_gb_runs": [
+        5.05,
+        5.05,
+        5.05
+      ],
+      "vram_res_gb": 7.9,
+      "vram_res_gb_runs": [
+        7.9,
+        7.9,
+        7.9
+      ],
+      "t_enc": 2.98,
+      "t_enc_runs": [
+        3.087,
+        2.98,
+        2.941
+      ],
+      "t_pf": 0.419,
+      "t_pf_runs": [
+        0.459,
+        0.419,
+        0.418
+      ],
+      "t_align": 0.288,
+      "t_align_runs": [
+        0.288,
+        0.288,
+        0.326
+      ],
+      "t_ev": 0.616,
+      "t_ev_runs": [
+        0.641,
+        0.616,
+        0.608
+      ],
+      "sf": 0.4372,
+      "fam": 0.9928,
+      "f1_1e3": 0.8608,
+      "dec_1e3": 1,
+      "dec_1e5": 0,
+      "wf_1e3": 119
+    },
+    "cath40_150bp": {
+      "wall_s": 3.0771,
+      "wall_s_runs": [
+        3.0771,
+        2.997,
+        3.0836
+      ],
+      "vram_gb": 5.03,
+      "vram_gb_runs": [
+        5.03,
+        5.03,
+        5.03
+      ],
+      "vram_res_gb": 6.14,
+      "vram_res_gb_runs": [
+        6.14,
+        6.14,
+        6.14
+      ],
+      "t_enc": 1.689,
+      "t_enc_runs": [
+        1.69,
+        1.689,
+        1.641
+      ],
+      "t_pf": 0.412,
+      "t_pf_runs": [
+        0.426,
+        0.329,
+        0.412
+      ],
+      "t_align": 0.124,
+      "t_align_runs": [
+        0.124,
+        0.126,
+        0.12
+      ],
+      "t_ev": 0.4,
+      "t_ev_runs": [
+        0.367,
+        0.4,
+        0.44
+      ],
+      "sf": 0.1848,
+      "fam": 0.8489,
+      "f1_1e3": 0.5818,
+      "dec_1e3": 0,
+      "dec_1e5": 0,
+      "wf_1e3": 27
+    },
+    "cath40_fs5": {
+      "wall_s": 4.5753,
+      "wall_s_runs": [
+        4.659,
+        4.5753,
+        4.4978
+      ],
+      "vram_gb": 7.24,
+      "vram_gb_runs": [
+        7.24,
+        7.24,
+        7.24
+      ],
+      "vram_res_gb": 14.76,
+      "vram_res_gb_runs": [
+        14.76,
+        14.76,
+        14.76
+      ],
+      "t_enc": 2.962,
+      "t_enc_runs": [
+        3.07,
+        2.936,
+        2.962
+      ],
+      "t_pf": 0.417,
+      "t_pf_runs": [
+        0.41,
+        0.417,
+        0.455
+      ],
+      "t_align": 0.261,
+      "t_align_runs": [
+        0.254,
+        0.274,
+        0.261
+      ],
+      "t_ev": 0.369,
+      "t_ev_runs": [
+        0.369,
+        0.396,
+        0.337
+      ],
+      "sf": 0.2574,
+      "fam": 0.8955,
+      "f1_1e3": 0.6997,
+      "dec_1e3": 0,
+      "dec_1e5": 0,
+      "wf_1e3": 25
+    },
+    "cds_sulfolobus": {
+      "wall_s": 63.3579,
+      "wall_s_runs": [
+        64.3639,
+        63.3579,
+        62.6582
+      ],
+      "vram_gb": 11.43,
+      "vram_gb_runs": [
+        11.43,
+        11.43,
+        11.43
+      ],
+      "vram_res_gb": 16.62,
+      "vram_res_gb_runs": [
+        16.62,
+        16.62,
+        16.62
+      ],
+      "t_enc": 5.591,
+      "t_enc_runs": [
+        5.591,
+        5.647,
+        5.548
+      ],
+      "t_pf": 6.259,
+      "t_pf_runs": [
+        6.34,
+        6.259,
+        6.224
+      ],
+      "t_align": 6.091,
+      "t_align_runs": [
+        6.091,
+        6.114,
+        6.075
+      ],
+      "t_ev": 17.933,
+      "t_ev_runs": [
+        17.959,
+        17.933,
+        17.718
+      ],
+      "hits_1e5": 1565,
+      "disc_1e5": 0.6754,
+      "n_queries": 2317
+    },
+    "cds_syn_300bp": {
+      "wall_s": 10.5171,
+      "wall_s_runs": [
+        10.5182,
+        10.5058,
+        10.5171
+      ],
+      "vram_gb": 10.45,
+      "vram_gb_runs": [
+        10.45,
+        10.45,
+        10.45
+      ],
+      "vram_res_gb": 12.17,
+      "vram_res_gb_runs": [
+        12.17,
+        12.17,
+        12.17
+      ],
+      "t_enc": 3.214,
+      "t_enc_runs": [
+        3.214,
+        3.081,
+        3.241
+      ],
+      "t_pf": 1.463,
+      "t_pf_runs": [
+        1.463,
+        1.437,
+        1.465
+      ],
+      "t_align": 0.697,
+      "t_align_runs": [
+        0.697,
+        0.702,
+        0.693
+      ],
+      "t_ev": 2.394,
+      "t_ev_runs": [
+        2.394,
+        2.387,
+        2.407
+      ],
+      "hits_1e5": 546,
+      "disc_1e5": 0.546,
+      "n_queries": 1000
+    },
+    "cds_syn_fs5": {
+      "wall_s": 32.1327,
+      "wall_s_runs": [
+        32.1327,
+        32.188,
+        32.0068
+      ],
+      "vram_gb": 10.49,
+      "vram_gb_runs": [
+        10.49,
+        10.49,
+        10.49
+      ],
+      "vram_res_gb": 23.23,
+      "vram_res_gb_runs": [
+        23.23,
+        23.23,
+        23.23
+      ],
+      "t_enc": 11.716,
+      "t_enc_runs": [
+        11.684,
+        11.716,
+        11.725
+      ],
+      "t_pf": 3.345,
+      "t_pf_runs": [
+        3.345,
+        3.361,
+        3.306
+      ],
+      "t_align": 3.157,
+      "t_align_runs": [
+        3.157,
+        3.143,
+        3.159
+      ],
+      "t_ev": 5.352,
+      "t_ev_runs": [
+        5.302,
+        5.352,
+        5.39
+      ],
+      "hits_1e5": 541,
+      "disc_1e5": 0.541,
+      "n_queries": 1000
+    },
+    "cds_mpneum_c4": {
+      "wall_s": 24.4904,
+      "wall_s_runs": [
+        24.7995,
+        24.3997,
+        24.4904
+      ],
+      "vram_gb": 10.83,
+      "vram_gb_runs": [
+        10.83,
+        10.83,
+        10.83
+      ],
+      "vram_res_gb": 17.01,
+      "vram_res_gb_runs": [
+        17.01,
+        17.01,
+        17.01
+      ],
+      "t_enc": 3.153,
+      "t_enc_runs": [
+        3.124,
+        3.153,
+        3.165
+      ],
+      "t_pf": 2.564,
+      "t_pf_runs": [
+        2.558,
+        2.59,
+        2.564
+      ],
+      "t_align": 2.601,
+      "t_align_runs": [
+        2.597,
+        2.606,
+        2.601
+      ],
+      "t_ev": 6.345,
+      "t_ev_runs": [
+        6.345,
+        6.308,
+        6.405
+      ],
+      "hits_1e5": 432,
+      "disc_1e5": 0.5967,
+      "n_queries": 724
+    },
+    "makedb_5k": {
+      "wall_s": 7.5664,
+      "wall_s_runs": [
+        7.6338,
+        7.5621,
+        7.5664
+      ],
+      "seq_per_s": 660.82,
+      "seq_per_s_runs": [
+        654.98,
+        661.19,
+        660.82
+      ],
+      "vram_gb": 7.08,
+      "vram_gb_runs": [
+        7.08,
+        7.08,
+        7.08
+      ],
+      "vram_res_gb": 16.76,
+      "vram_res_gb_runs": [
+        16.76,
+        16.76,
+        16.76
+      ]
+    },
+    "dev_eve": {
+      "wall_s": 117.8585,
+      "wall_s_runs": [
+        118.2487,
+        117.6154,
+        117.8585
+      ],
+      "vram_gb": 7.48,
+      "vram_gb_runs": [
+        7.48,
+        7.48,
+        7.48
+      ],
+      "vram_res_gb": 9.25,
+      "vram_res_gb_runs": [
+        9.25,
+        9.25,
+        9.25
+      ],
+      "t_enc": 93.435,
+      "t_enc_runs": [
+        93.056,
+        93.435,
+        93.558
+      ],
+      "t_pf": 7.917,
+      "t_pf_runs": [
+        8.017,
+        7.917,
+        7.914
+      ],
+      "t_align": 12.129,
+      "t_align_runs": [
+        12.129,
+        12.068,
+        12.273
+      ],
+      "t_ev": 3.355,
+      "t_ev_runs": [
+        4.196,
+        3.355,
+        3.284
+      ],
+      "auprc": 0.2573,
+      "recall_1e5": 0.1867,
+      "fp_1e5": 4,
+      "fp_mb_1e5": 0.5333
+    }
+  },
+  "h100_v0180_10k_n1": {
+    "wall_s": 34.769,
+    "q_per_s": 287.61,
+    "vram_gb": 12.54,
+    "vram_res_gb": 24.65
+  },
+  "h100_v0180_strict_nonself": {
+    "cath40_bp": {
+      "sf": 0.5983,
+      "fam": 0.9928,
+      "f1_1e3": 0.9257,
+      "dec_1e3": 11,
+      "dec_1e5": 3,
+      "wf_1e3": 960
+    },
+    "cath40_bx": {
+      "sf": 0.5712,
+      "fam": 1.0,
+      "f1_1e3": 0.9241,
+      "dec_1e3": 10,
+      "dec_1e5": 2,
+      "wf_1e3": 841
+    },
+    "cath40_300bp": {
+      "sf": 0.4258,
+      "fam": 0.9928,
+      "f1_1e3": 0.8602,
+      "dec_1e3": 1,
+      "dec_1e5": 0,
+      "wf_1e3": 120
+    },
+    "cath40_150bp": {
+      "sf": 0.1647,
+      "fam": 0.8094,
+      "f1_1e3": 0.5931,
+      "dec_1e3": 0,
+      "dec_1e5": 0,
+      "wf_1e3": 27
+    },
+    "cath40_fs5": {
+      "sf": 0.2252,
+      "fam": 0.8507,
+      "f1_1e3": 0.6965,
+      "dec_1e3": 0,
+      "dec_1e5": 0,
+      "wf_1e3": 26
+    }
+  },
+  "cold_cli_h100": {
+    "v0170": {
+      "cath40_bp": 9.52,
+      "sulfolobus": 55.001
+    },
+    "v0180": {
+      "cath40_bp": 9.947,
+      "sulfolobus": 72.059
+    }
+  },
+  "peak_host_vmhwm_mb": {
+    "v0170": 9676.2,
+    "v0180": 11058.2
+  },
+  "cpu32_fast": {
+    "v0170": {
+      "fast_scope40": {
+        "wall_s": 0.6496,
+        "hits_1e5": 1000
+      },
+      "fast_cath40_bp": {
+        "wall_s": 0.4678,
+        "hits_1e5": 1000
+      },
+      "fast_cath40_bx": {
+        "wall_s": 1.0748,
+        "hits_1e5": 1000
+      },
+      "fast_sulfolobus": {
+        "wall_s": 11.9506,
+        "hits_1e5": 1358
+      },
+      "fast_s300": {
+        "wall_s": 2.87,
+        "hits_1e5": 509
+      },
+      "fast_sfs5": {
+        "wall_s": 4.5786,
+        "hits_1e5": 474
+      },
+      "fast_mpn": {
+        "wall_s": 4.8706,
+        "hits_1e5": 395
+      }
+    },
+    "v0180": {
+      "fast_scope40": {
+        "wall_s": 0.6665,
+        "hits_1e5": 1000
+      },
+      "fast_cath40_bp": {
+        "wall_s": 0.4574,
+        "hits_1e5": 1000
+      },
+      "fast_cath40_bx": {
+        "wall_s": 1.0861,
+        "hits_1e5": 1000
+      },
+      "fast_sulfolobus": {
+        "wall_s": 11.9297,
+        "hits_1e5": 1358
+      },
+      "fast_s300": {
+        "wall_s": 2.8887,
+        "hits_1e5": 509
+      },
+      "fast_sfs5": {
+        "wall_s": 4.4509,
+        "hits_1e5": 474
+      },
+      "fast_mpn": {
+        "wall_s": 4.6686,
+        "hits_1e5": 395
+      }
+    },
+    "vmhwm_mb": {
+      "v0170": 875.4,
+      "v0180": 877.2
+    }
+  },
+  "invariance_full_size_l40s": {
+    "gpu_vs_cpu_real_boxes_differ": 0,
+    "gpu_vs_cpu_real_boxes_total": 55142,
+    "target_shuffle_68k_cath40_bp": {
+      "gained": 0,
+      "lost": 0,
+      "E_changed": 0,
+      "max_dec": 0.0,
+      "n": 40886
+    },
+    "target_shuffle_68k_cath40_bx": {
+      "gained": 0,
+      "lost": 0,
+      "E_changed": 0,
+      "max_dec": 0.0,
+      "n": 39248
+    },
+    "target_shuffle_30k_scope40_bp": {
+      "gained": 0,
+      "lost": 0,
+      "E_changed": 0,
+      "max_dec": 0.0,
+      "n": 36177
+    },
+    "blocks_1b_vs_4b_gained_lost_all6": {
+      "gained": 0,
+      "lost": 0,
+      "max_dec": 0.0009
+    },
+    "target_shuffle_cutoff": "1e-3",
+    "multichunk_7541q_4p96Mnt_1b_vs_4b_1e3": {
+      "gained": 0,
+      "lost": 0,
+      "E_changed": 3,
+      "max_dec": 0.002,
+      "n": 156657
+    },
+    "multichunk_7541q_4p96Mnt_4b_e10_vs_1e3": {
+      "gained": 0,
+      "lost": 91,
+      "E_changed": 0,
+      "max_dec": 0.0,
+      "nA": 156657,
+      "nB": 156566,
+      "v0170_lost": 83
+    },
+    "blocks_1b_vs_4b_150bp_1e3": {
+      "gained": 0,
+      "lost": 0,
+      "E_changed": 0,
+      "max_dec": 0.0,
+      "n": 2593
+    },
+    "blocks_1b_vs_4b_fs5_1e3": {
+      "gained": 0,
+      "lost": 0,
+      "E_changed": 0,
+      "max_dec": 0.0,
+      "n": 3803
+    },
+    "ek_bp_e10_vs_1e3": {
+      "gained": 0,
+      "lost": 24,
+      "E_changed": 3,
+      "max_dec": 0.002,
+      "nA": 40886,
+      "nB": 40862,
+      "v0170_lost": 25
+    },
+    "ek_bx_e10_vs_1e3": {
+      "gained": 0,
+      "lost": 27,
+      "E_changed": 1,
+      "max_dec": 0.001,
+      "nA": 39248,
+      "nB": 39221,
+      "v0170_lost": 21
+    },
+    "ek_bp_k500_vs_k2000_1e3": {
+      "gained": 1560,
+      "lost": 21,
+      "E_changed": 2004,
+      "max_dec": 2.146,
+      "nA": 40886,
+      "nB": 42425,
+      "v0170_lost": 0,
+      "v0170_E_changed": 0
+    },
+    "ek_bx_k500_vs_k2000_1e3": {
+      "gained": 1852,
+      "lost": 61,
+      "E_changed": 2119,
+      "max_dec": 6.066,
+      "nA": 39248,
+      "nB": 41039,
+      "v0170_lost": 0,
+      "v0170_E_changed": 46
+    },
+    "nolib_cpu_numba_boundscheck": {
+      "cath40_4q_hits": 812,
+      "sulfolobus_4q_hits": 612
+    },
+    "ek_bx_k500_vs_k50_1e3": {
+      "E_changed": 0,
+      "v0170_E_changed": 6
+    }
+  },
+  "h100_warm_sha_bit_exact_verified": "471a0cf99df6bf1a7ee69f79455861233fea351d",
+  "timing_provenance_note": "Warm alternating H100 (3x) and 32-thread CPU (5x) timings were measured on 471a0cf9; subsequent validation and guard commits change 0 bytes of C++/CUDA source and leave default (-n 2) TSV outputs byte-for-byte SHA-256 identical across all 7 verified structural and CDS suites."
+}

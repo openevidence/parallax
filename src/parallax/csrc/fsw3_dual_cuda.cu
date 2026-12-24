@@ -1389,8 +1389,9 @@ __device__ __forceinline__ int32_t _compute_seed_key(
         uint64_t key = 0;
         for (int32_t c = 0; c < w_3di; ++c) {
             int32_t p = pos + (int32_t)OFF3[t3][c] * q_step;
-            if (q_aa[p] >= 20) return -1;
-            key = key * 20ULL + (uint64_t)(q_3d[p] & 0x1F);
+            uint8_t s3_v = q_3d[p] & 0x1F;
+            if (q_aa[p] >= 20 || s3_v >= 20) return -1;
+            key = key * 20ULL + (uint64_t)s3_v;
         }
         if (w_3di == 5 && n_3di_keys == 3200000) return (int32_t)key;
         return (int32_t)_gpu_hash_seed_u64(key ^ ((uint64_t)tbl * 0x9e3779b97f4a7c15ULL), (uint32_t)n_3di_keys);
@@ -1496,9 +1497,10 @@ __global__ void pref_prep_tasks_kernel(
         if (tbl < 4 && !use_aa) continue;
         if (tbl >= 4 && !use_3di) continue;
         const int64_t* indp = tp.ind[tbl];
+        const int32_t n_keys_tbl = (tbl < 4) ? n_m11 : n_3di;
         for (int32_t pos = threadIdx.x; pos < q_len; pos += 256) {
             int32_t key = _compute_seed_key(tbl, pos, q_len, q_step, qa, q3, sh_m11, w_m11, n_m11, w_3di, n_3di);
-            if (key >= 0) {
+            if ((uint32_t)key < (uint32_t)n_keys_tbl) {
                 int64_t ls = indp[key], le = indp[key + 1], df = le - ls;
                 if (df > 0 && df <= max_df) {
                     int32_t nc = (int32_t)((df + chunk_sz - 1) / chunk_sz);
@@ -1544,7 +1546,7 @@ __device__ __forceinline__ float _gpu_ungapped_smem(
                 if (al > 0.0f) {
                     uint32_t t3 = (v >> 8) & 31u;
                     float bv = has_tbias ? (sh_qbi_h[qi] + (float)((v >> 16) & 255u) * 0.01f) : sh_qbi_h[qi];
-                    sj = sh_q1ma[qi] * se + al * (sh_m3di[sh_q320[qi] + t3] - bv);
+                    sj = (t3 < 20u && sh_q320[qi] < 400u) ? (sh_q1ma[qi] * se + al * (sh_m3di[sh_q320[qi] + t3] - bv)) : se;
                 } else sj = se;
             }
             sce += se; scj += sj;
@@ -1574,7 +1576,7 @@ __device__ __forceinline__ float _gpu_ungapped_smem(
                 if (al > 0.0f) {
                     uint32_t t3 = (v >> 8) & 31u;
                     float bv = has_tbias ? (sh_qbi_h[qi] + (float)((v >> 16) & 255u) * 0.01f) : sh_qbi_h[qi];
-                    sj = sh_q1ma[qi] * se + al * (sh_m3di[sh_q320[qi] + t3] - bv);
+                    sj = (t3 < 20u && sh_q320[qi] < 400u) ? (sh_q1ma[qi] * se + al * (sh_m3di[sh_q320[qi] + t3] - bv)) : se;
                 } else sj = se;
             }
             sce += se; scj += sj;
@@ -1612,7 +1614,7 @@ __device__ __forceinline__ float _gpu_ungapped_packed(
                 se = sh_b62[qa * 20 + ta]; float al = qal_w[qi];
                 if (al > 0.0f) {
                     float bv = has_tbias ? (0.5f * (qbi_w[qi] + (float)tb * 0.02f)) : qbi_w[qi];
-                    sj = (1.0f - al) * se + al * (sh_m3di[(int)(q3_w[qi] & 0x1F) * 20 + t3] - bv);
+                    int q3i = (int)(q3_w[qi] & 0x1F); sj = (t3 < 20 && q3i < 20) ? ((1.0f - al) * se + al * (sh_m3di[q3i * 20 + t3] - bv)) : se;
                 } else sj = se;
             }
             sce += se; scj += sj;
@@ -1640,7 +1642,7 @@ __device__ __forceinline__ float _gpu_ungapped_packed(
                 se = sh_b62[qa * 20 + ta]; float al = qal_w[qi];
                 if (al > 0.0f) {
                     float bv = has_tbias ? (0.5f * (qbi_w[qi] + (float)tb * 0.02f)) : qbi_w[qi];
-                    sj = (1.0f - al) * se + al * (sh_m3di[(int)(q3_w[qi] & 0x1F) * 20 + t3] - bv);
+                    int q3i = (int)(q3_w[qi] & 0x1F); sj = (t3 < 20 && q3i < 20) ? ((1.0f - al) * se + al * (sh_m3di[q3i * 20 + t3] - bv)) : se;
                 } else sj = se;
             }
             sce += se; scj += sj;
@@ -2270,7 +2272,7 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 14; }
+int32_t parallax_native_abi_version() { return 16; }
 
 } // extern "C"
 
@@ -2507,12 +2509,14 @@ __global__ void __launch_bounds__(320) mgf_query_joint_cuda_kernel(
     int64_t UQ, int32_t G, const int32_t* __restrict__ uq_idx, const int32_t* __restrict__ uq_off,
     const int32_t* __restrict__ uq_len, const int64_t* __restrict__ q_offsets,
     const uint8_t* __restrict__ q_aa_flat, const uint8_t* __restrict__ q_3di_flat,
+    const float* __restrict__ q_alpha_flat,
     const int8_t* __restrict__ q_prof_flat, int32_t has_prof, const float* __restrict__ q_bias_flat,
     int32_t has_tb, const double* __restrict__ Eqprof, const double* __restrict__ Em3,
     const double* __restrict__ aa_bg, const double* __restrict__ bg_3,
     const double* __restrict__ lam_grid, double al, int32_t is_protein,
     double exp25, double expm25,
-    double* __restrict__ PI_Q, double* __restrict__ E_Q3, uint8_t* __restrict__ Q_OK
+    double* __restrict__ PI_Q, double* __restrict__ E_Q3, uint8_t* __restrict__ Q_OK,
+    int64_t* __restrict__ q_starts_io, int32_t* __restrict__ q_lens_io
 ) {
     const int64_t uq = blockIdx.x;
     if (uq >= UQ) return;
@@ -2524,10 +2528,43 @@ __global__ void __launch_bounds__(320) mgf_query_joint_cuda_kernel(
     const double qb_mult = has_tb ? 0.5 : 1.0;
     const int64_t step_p = is_protein ? 1 : 3;
 
+    // Phase-symmetric encoded-frame pooling: determine which reading frames {0,1,2} have neural 3Di predictions (sum q_alpha > 0).
+    // When shadow-ORF pruning keeps 1 frame on a strand, reduces identically to that single active frame; when 2-3 frames are encoded
+    // (intergenic contigs, short reads, frameshifts), pools all encoded frames symmetrically without biasing away from low-confidence frames!
+    __shared__ int sh_ph_mask;
+    __shared__ int sh_n_ph;
+    if (tid == 0) {
+        int mask = 1;
+        int n_ph = 1;
+        if (!is_protein) {
+            mask = 0;
+            if (q_alpha_flat != nullptr) {
+                for (int ph = 0; ph < 3; ++ph) {
+                    double s_al = 0.0;
+                    for (int64_t pos = ph; pos < Lq; pos += 3) {
+                        if (q_aa_flat[qs + pos] < 20) s_al += (double)q_alpha_flat[qs + pos];
+                    }
+                    if (s_al > 0.0) mask |= (1 << ph);
+                }
+            }
+            if (mask == 0) mask = 7;
+            n_ph = ((mask & 1) != 0) + ((mask & 2) != 0) + ((mask & 4) != 0);
+        }
+        sh_ph_mask = mask;
+        sh_n_ph = n_ph;
+        // Pack active phase mask into top 3 bits of q_lens_io (Lq <= 10^8 << 2^28) for tau_3di_seq_rho_cuda_kernel!
+        if (q_starts_io != nullptr) q_starts_io[uq] = qs;
+        if (q_lens_io != nullptr) q_lens_io[uq] = (int32_t)Lq | ((is_protein ? 0 : mask) << 28);
+    }
+    __syncthreads();
+    const int ph_mask = sh_ph_mask;
+    const double n_ph_d = (double)sh_n_ph;
+
     double eq3_acc[4] = {0.0, 0.0, 0.0, 0.0};
     double qa_cnt = 0.0;
     double n_q = 0.0;
-    for (int64_t pos = 0; pos < Lq; pos += step_p) {
+    for (int64_t pos = 0; pos < Lq; ++pos) {
+        if (!is_protein && ((ph_mask & (1 << (int)(pos % 3))) == 0)) continue;
         const int64_t p = qs + pos;
         const int qa_i = q_aa_flat[p];
         if (qa_i >= 20) continue;
@@ -2552,8 +2589,9 @@ __global__ void __launch_bounds__(320) mgf_query_joint_cuda_kernel(
         }
     }
     if (n_q <= 0.0) { if (tid == 0) Q_OK[uq] = 0; return; }
-    const double sq = sqrt(fmax(1.0, n_q));
-    const double bq = sq / (n_q + sq);
+    const double l_eff_q = is_protein ? n_q : (n_q / n_ph_d);
+    const double sq = sqrt(fmax(1.0, l_eff_q));
+    const double bq = sq / (l_eff_q + sq);
     const double inv_n = (1.0 - bq) / n_q;
     if (g0 == 0) PI_Q[uq * 20 + c] = (1.0 - bq) * (qa_cnt / n_q) + bq * aa_bg[c];
     #pragma unroll
@@ -2708,33 +2746,47 @@ __global__ void tau_3di_seq_rho_cuda_kernel(
     if (u >= N_seq) return;
     double* rho = out_rho + (size_t)u * kmax;
     for (int i = 0; i < kmax; ++i) rho[i] = 0.0;
-    const int64_t st = starts[u];
-    const int64_t L = lens[u];
-    const int64_t n_res = (step > 1) ? ((L + step - 1) / step) : L;
-    if (n_res < 6 || kmax <= 0) return;
-    double cnt[20];
-    #pragma unroll
-    for (int a = 0; a < 20; ++a) cnt[a] = 0.0;
-    double n_v = 0.0;
-    for (int64_t idx = 0; idx < n_res; ++idx) {
-        const int v = s3_flat[st + idx * step] & 31u;
-        if (v < 20) { cnt[v] += 1.0; n_v += 1.0; }
-    }
-    if (n_v < 6.0) return;
-    double p_rand = 0.0;
-    for (int a = 0; a < 20; ++a) { const double pa = cnt[a] / n_v; p_rand += pa * pa; }
-    const double denom = fmax(1e-6, 1.0 - p_rand);
-    const int mk = (int)min((int64_t)kmax, n_res / 2);
-    for (int lag = 1; lag <= mk; ++lag) {
-        double m = 0.0, tot = 0.0;
-        for (int64_t idx = 0; idx < n_res - lag; ++idx) {
-            const int v1 = s3_flat[st + idx * step] & 31u;
-            const int v2 = s3_flat[st + (idx + lag) * step] & 31u;
-            if (v1 < 20 && v2 < 20) { tot += 1.0; if (v1 == v2) m += 1.0; }
+    if (kmax <= 0) return;
+    const int64_t st0 = starts[u];
+    const uint32_t raw_l = (uint32_t)lens[u];
+    const int ph_mask = (step > 1) ? (int)((raw_l >> 28) & 7u) : 1;
+    const int64_t L0 = (int64_t)(raw_l & 0x0FFFFFFFu);
+    const int eff_mask = (step > 1 && ph_mask == 0) ? 1 : ph_mask;
+    const int max_ph = (step > 1) ? 3 : 1;
+    int n_act_ph = 0;
+    for (int ph = 0; ph < max_ph; ++ph) { if (eff_mask & (1 << ph)) n_act_ph++; }
+    const double inv_act_ph = (n_act_ph > 0) ? (1.0 / (double)n_act_ph) : 1.0;
+    for (int ph = 0; ph < max_ph; ++ph) {
+        if ((eff_mask & (1 << ph)) == 0) continue;
+        const int64_t L = L0 - ph;
+        if (L <= 0) continue;
+        const int64_t st = st0 + ph;
+        const int64_t n_res = (step > 1) ? ((L + step - 1) / step) : L;
+        if (n_res < 6) continue;
+        double cnt[20];
+        #pragma unroll
+        for (int a = 0; a < 20; ++a) cnt[a] = 0.0;
+        double n_v = 0.0;
+        for (int64_t idx = 0; idx < n_res; ++idx) {
+            const int v = s3_flat[st + idx * step] & 31u;
+            if (v < 20) { cnt[v] += 1.0; n_v += 1.0; }
         }
-        if (tot >= 4.0) {
-            const double r = (m / tot - p_rand) / denom;
-            if (r > 0.0) rho[lag - 1] = r;
+        if (n_v < 6.0) continue;
+        double p_rand = 0.0;
+        for (int a = 0; a < 20; ++a) { const double pa = cnt[a] / n_v; p_rand += pa * pa; }
+        const double denom = fmax(1e-6, 1.0 - p_rand);
+        const int mk = (int)min((int64_t)kmax, n_res / 2);
+        for (int lag = 1; lag <= mk; ++lag) {
+            double m = 0.0, tot = 0.0;
+            for (int64_t idx = 0; idx < n_res - lag; ++idx) {
+                const int v1 = s3_flat[st + idx * step] & 31u;
+                const int v2 = s3_flat[st + (idx + lag) * step] & 31u;
+                if (v1 < 20 && v2 < 20) { tot += 1.0; if (v1 == v2) m += 1.0; }
+            }
+            if (tot >= 4.0) {
+                const double r = (m / tot - p_rand) / denom;
+                if (r > 0.0) rho[lag - 1] += r * inv_act_ph;
+            }
         }
     }
 }
@@ -2797,18 +2849,20 @@ extern "C" int parallax_cuda_joint_mgf_query(
     int64_t UQ, int32_t G,
     const int32_t* uq_idx, const int32_t* uq_off, const int32_t* uq_len,
     const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat,
     const int8_t* q_prof_flat, int32_t has_prof, const float* q_bias_flat, int32_t has_tb,
     const double* Eqprof, const double* Em3, const double* aa_bg, const double* bg_3,
     const double* lam_grid, double al, int32_t is_protein,
     double* PI_Q, double* E_Q3, uint8_t* Q_OK,
-    const int64_t* q_starts, const int32_t* q_lens_3di, int32_t kmax, double* RQ,
+    int64_t* q_starts, int32_t* q_lens_3di, int32_t kmax, double* RQ,
     cudaStream_t stream
 ) {
     if (UQ <= 0 || G <= 0) return 0;
     mgf_query_joint_cuda_kernel<<<(unsigned)UQ, 320, 0, stream>>>(
-        UQ, G, uq_idx, uq_off, uq_len, q_offsets, q_aa_flat, q_3di_flat,
+        UQ, G, uq_idx, uq_off, uq_len, q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat,
         q_prof_flat, has_prof, q_bias_flat, has_tb, Eqprof, Em3, aa_bg, bg_3,
-        lam_grid, al, is_protein, exp(25.0), exp(-25.0), PI_Q, E_Q3, Q_OK
+        lam_grid, al, is_protein, exp(25.0), exp(-25.0), PI_Q, E_Q3, Q_OK,
+        q_starts, q_lens_3di
     );
     tau_3di_seq_rho_cuda_kernel<<<(unsigned)((UQ + 127) / 128), 128, 0, stream>>>(
         UQ, q_starts, q_lens_3di, q_3di_flat, is_protein ? 1 : 3, kmax, RQ
@@ -2917,4 +2971,331 @@ extern "C" int parallax_cuda_rms1024(int rows, const void* px, const void* pg,
     (void)rows; (void)px; (void)pg; (void)py; (void)eps; (void)stream;
     return int(cudaErrorNotSupported);
 #endif
+}
+
+
+// =============================================================================
+// 11. GPU BOUNDING-BOX ALIGNED-COLUMN TRACEBACK (ITERATIVE 3DI PROFILES)
+//     1 warp (32 lanes) per box, 4 warps/CTA, pooled HBM scratch (<= 256 MiB).
+//     Exact FP32 Gotoh recurrence + 5-step warp-prefix horizontal E-scan + lane-0 walk.
+//     Oversized boxes (Lq*(Lt+1) > bt_cap or Lt+1 > max_stride) set out_col_counts[k] = -1
+//     for transparent CPU fallback via fsw3_trace_box_columns_batch_cpp.
+// =============================================================================
+template <int QS_STEP, bool HAS_PROF>
+__global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
+    int32_t P,
+    const int32_t* __restrict__ pair_q_idx, const int32_t* __restrict__ pair_t_idx,
+    const int32_t* __restrict__ pair_q_off, const int32_t* __restrict__ pair_q_len,
+    const int32_t* __restrict__ pair_t_off, const int32_t* __restrict__ pair_t_len,
+    const int64_t* __restrict__ q_offsets, const uint8_t* __restrict__ q_aa_flat,
+    const uint8_t* __restrict__ q_3di_flat, const float* __restrict__ q_alpha_flat,
+    const float* __restrict__ q_bias_flat,
+    const int64_t* __restrict__ t_offsets, const uint8_t* __restrict__ t_aa_flat,
+    const uint8_t* __restrict__ t_3di_flat, const uint16_t* __restrict__ t_rvq_flat,
+    const uint8_t* __restrict__ t_bias_flat,
+    float go, float ge, float fs, float stop_pen,
+    const int8_t* __restrict__ q_3di_prof_flat,
+    float* __restrict__ ring_pool, int32_t max_stride,
+    uint8_t* __restrict__ bt_pool, int64_t bt_cap,
+    int32_t* __restrict__ cursor,
+    const int64_t* __restrict__ out_col_offsets,
+    int32_t* __restrict__ out_col_counts,
+    int32_t* __restrict__ out_q_pos,
+    int32_t* __restrict__ out_t_pos
+) {
+    __shared__ float sh_rvq[20 * 64], sh_b62[20 * 20], sh_m3di[20 * 20];
+    __shared__ float sh_mval[4][32], sh_ival[4][32], sh_hval[4][32];
+    __shared__ uint8_t sh_msrc[4][32], sh_ibit[4][32], sh_bt[4][32];
+    for (int idx = threadIdx.x; idx < 20 * 64; idx += blockDim.x) sh_rvq[idx] = c_rvq_T[idx];
+    for (int idx = threadIdx.x; idx < 400; idx += blockDim.x) {
+        sh_b62[idx] = c_b62_T[idx];
+        sh_m3di[idx] = c_m3di[idx];
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int64_t w_id = (int64_t)blockIdx.x * 4 + wid;
+    const bool has_tb = (t_bias_flat != nullptr);
+    float* ring = ring_pool + w_id * (int64_t)16 * (int64_t)max_stride;
+    uint8_t* bt = bt_pool + w_id * bt_cap;
+
+    while (true) {
+        int32_t k = (lane == 0) ? atomicAdd(cursor, 1) : 0;
+        k = __shfl_sync(0xffffffffu, k, 0);
+        if (k >= P) break;
+
+        const int32_t qi = pair_q_idx[k], ti = pair_t_idx[k];
+        const int32_t qb0 = pair_q_off[k], Lq = pair_q_len[k];
+        const int32_t tb0 = pair_t_off[k], Lt = pair_t_len[k];
+        const int64_t o0 = out_col_offsets[k];
+        const int64_t cap = out_col_offsets[k + 1] - o0;
+        if (qi < 0 || ti < 0 || qb0 < 0 || tb0 < 0 || Lq < QS_STEP || Lt < 1 || cap <= 0) {
+            if (lane == 0) out_col_counts[k] = 0;
+            continue;
+        }
+        const int64_t q_base = q_offsets[qi], q_lim = q_offsets[qi + 1];
+        const int64_t t_base = t_offsets[ti], t_lim = t_offsets[ti + 1];
+        if (q_base + (int64_t)qb0 + (int64_t)Lq > q_lim || t_base + (int64_t)tb0 + (int64_t)Lt > t_lim) {
+            if (lane == 0) out_col_counts[k] = 0;
+            continue;
+        }
+        const int64_t stride = (int64_t)Lt + 1;
+        if (stride > (int64_t)max_stride || (int64_t)Lq * stride > bt_cap) {
+            if (lane == 0) out_col_counts[k] = -1;
+            continue;
+        }
+
+        const int64_t qs = q_base + qb0;
+        const int64_t ts = t_base + tb0;
+
+        // Initialize 8 H-ring rows to 0.0f and 8 I-ring rows to -1e9f
+        for (int64_t j = lane; j < 8 * stride; j += 32) {
+            ring[j] = 0.0f;
+            ring[8 * stride + j] = -1e9f;
+        }
+        __syncwarp();
+
+        float my_best = 0.0f;
+        int32_t my_bi = 0, my_bj = 0;
+
+        for (int32_t i = 0; i < Lq; ++i) {
+            const int64_t qp = qs + i;
+            const int aa = (int)q_aa_flat[qp];
+            float* H_cur = ring + (int64_t)(i & 7) * stride;
+            float* I_cur = ring + (int64_t)(8 + (i & 7)) * stride;
+            const float* H_s = (i >= QS_STEP) ? (ring + (int64_t)((i - QS_STEP) & 7) * stride) : nullptr;
+            const float* I_s = (i >= QS_STEP) ? (ring + (int64_t)(8 + ((i - QS_STEP) & 7)) * stride) : nullptr;
+            const float* H_2 = (QS_STEP == 3 && i >= 2) ? (ring + (int64_t)((i - 2) & 7) * stride) : nullptr;
+            const float* H_4 = (QS_STEP == 3 && i >= 4) ? (ring + (int64_t)((i - 4) & 7) * stride) : nullptr;
+            uint8_t* bt_row = bt + (int64_t)i * stride;
+            if (lane == 0) {
+                H_cur[0] = 0.0f;
+                I_cur[0] = -1e9f;
+                bt_row[0] = 0u;
+            }
+
+            float h_carry = 0.0f;
+            float e_carry = -1e9f;
+
+            for (int32_t j0 = 1; j0 <= Lt; j0 += 32) {
+                const int32_t j = j0 + lane;
+                const bool active = (j <= Lt);
+                int ta = 21, t3_raw = 0, r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+                float tbi = 0.0f;
+                if (active) {
+                    const int64_t tp = ts + (j - 1);
+                    ta = (int)t_aa_flat[tp];
+                    t3_raw = (int)t_3di_flat[tp];
+                    const uint16_t rv = t_rvq_flat[tp];
+                    r0 = rv & 15; r1 = (rv >> 4) & 15; r2 = (rv >> 8) & 15; r3 = (rv >> 12) & 15;
+                    if (has_tb) tbi = (float)t_bias_flat[tp] * 0.02f;
+                }
+                float se = -1e9f, sj = -1e9f;
+                _warp_sub_score<true, HAS_PROF>(
+                    lane, aa, active, (ta < 20), (ta == 20),
+                    ta, t3_raw, r0, r1, r2, r3, tbi,
+                    qp, q_3di_flat, q_alpha_flat, q_bias_flat, q_3di_prof_flat,
+                    sh_rvq, sh_b62, sh_m3di, has_tb, stop_pen, -1e9f, se, sj
+                );
+
+                float m_val = -1e9f, i_val = -1e9f;
+                uint8_t m_src = 1u, i_bit = 0u;
+                if (active) {
+                    const int32_t jm1 = j - 1;
+                    float prev_m = 0.0f;
+                    if (H_s != nullptr) {
+                        float v1 = H_s[jm1];
+                        if (v1 > prev_m) { prev_m = v1; m_src = 1u; }
+                    }
+                    if constexpr (QS_STEP == 3) {
+                        if (H_2 != nullptr) {
+                            float v2 = H_2[jm1] - fs;
+                            if (v2 > prev_m) { prev_m = v2; m_src = 2u; }
+                        }
+                        if (H_4 != nullptr) {
+                            float v4 = H_4[jm1] - fs;
+                            if (v4 > prev_m) { prev_m = v4; m_src = 3u; }
+                        }
+                    }
+                    m_val = prev_m + sj;
+                    if (H_s != nullptr) {
+                        float io = H_s[j] - go;
+                        float ie = I_s[j] - ge;
+                        if (ie > io) { i_val = ie; i_bit = 0x10u; }
+                        else { i_val = io; }
+                    }
+                }
+
+                // Exact IEEE-754 sequential Gotoh horizontal E-recurrence matching CPU parallax_fast.cpp:1379-1397 bit-for-bit!
+                sh_mval[wid][lane] = m_val;
+                sh_ival[wid][lane] = i_val;
+                sh_msrc[wid][lane] = m_src;
+                sh_ibit[wid][lane] = i_bit;
+                __syncwarp();
+                if (lane == 0) {
+                    const int32_t n_tile = min(32, Lt - j0 + 1);
+                    float hp = h_carry;
+                    float ep = e_carry;
+                    for (int32_t t = 0; t < n_tile; ++t) {
+                        const float eo = hp - go;
+                        const float ee = ep - ge;
+                        const uint8_t e_bit = (ee > eo) ? 0x08u : 0x00u;
+                        const float ev = (ee > eo) ? ee : eo;
+                        ep = ev;
+                        const float mv = sh_mval[wid][t];
+                        const float iv = sh_ival[wid][t];
+                        float hv = 0.0f;
+                        uint8_t cd = 0u;
+                        if (mv > hv) { hv = mv; cd = sh_msrc[wid][t]; }
+                        if (ev > hv) { hv = ev; cd = 4u; }
+                        if (iv > hv) { hv = iv; cd = 5u; }
+                        sh_hval[wid][t] = hv;
+                        sh_bt[wid][t] = cd | e_bit | sh_ibit[wid][t];
+                        hp = hv;
+                    }
+                    h_carry = hp;
+                    e_carry = ep;
+                }
+                __syncwarp();
+                if (active) {
+                    const float h_val = sh_hval[wid][lane];
+                    H_cur[j] = h_val;
+                    I_cur[j] = i_val;
+                    bt_row[j] = sh_bt[wid][lane];
+                    if (h_val > my_best) {
+                        my_best = h_val;
+                        my_bi = i;
+                        my_bj = j;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+
+        // Exact deterministic warp-max reduction matching row-major strict '>' tie-breaking
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            float ob = __shfl_down_sync(0xffffffffu, my_best, d);
+            int32_t oi = __shfl_down_sync(0xffffffffu, my_bi, d);
+            int32_t oj = __shfl_down_sync(0xffffffffu, my_bj, d);
+            if (ob > my_best || (ob == my_best && ob > 0.0f && (oi < my_bi || (oi == my_bi && oj < my_bj)))) {
+                my_best = ob; my_bi = oi; my_bj = oj;
+            }
+        }
+
+        if (lane == 0) {
+            if (my_best <= 0.0f || my_bj == 0) {
+                out_col_counts[k] = 0;
+            } else {
+                int32_t ci = my_bi, cj = my_bj, state = 0;
+                int32_t n_col = 0;
+                int32_t* oq = out_q_pos + o0;
+                int32_t* ot = out_t_pos + o0;
+                while (ci >= 0 && cj >= 1) {
+                    const uint8_t packed = bt[(int64_t)ci * stride + cj];
+                    if (state == 0) {
+                        const uint8_t code = packed & 0x07u;
+                        if (code == 0u) break;
+                        if (code <= 3u) {
+                            if ((int64_t)n_col < cap) {
+                                oq[n_col] = qb0 + ci;
+                                ot[n_col] = tb0 + (cj - 1);
+                                ++n_col;
+                            }
+                            const int32_t step_i = (code == 1u) ? QS_STEP : ((code == 2u) ? 2 : 4);
+                            if (ci < step_i || cj == 1) break;
+                            ci -= step_i; --cj;
+                        } else if (code == 4u) {
+                            state = 4;
+                        } else {
+                            state = 5;
+                        }
+                    } else if (state == 4) {
+                        const bool keep_e = (packed & 0x08u) != 0;
+                        if (cj <= 1) break;
+                        --cj;
+                        state = keep_e ? 4 : 0;
+                    } else {
+                        const bool keep_i = (packed & 0x10u) != 0;
+                        if (ci < QS_STEP) break;
+                        ci -= QS_STEP;
+                        state = keep_i ? 5 : 0;
+                    }
+                }
+                // Reverse in-place to ascending alignment order!
+                for (int32_t a = 0, b = n_col - 1; a < b; ++a, --b) {
+                    int32_t tq = oq[a]; oq[a] = oq[b]; oq[b] = tq;
+                    int32_t tt = ot[a]; ot[a] = ot[b]; ot[b] = tt;
+                }
+                out_col_counts[k] = n_col;
+            }
+        }
+        __syncwarp();
+    }
+}
+
+extern "C" int parallax_cuda_trace_box_columns(
+    int32_t P,
+    const int32_t* pair_q_idx, const int32_t* pair_t_idx,
+    const int32_t* pair_q_off, const int32_t* pair_q_len,
+    const int32_t* pair_t_off, const int32_t* pair_t_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat,
+    const uint8_t* q_3di_flat, const float* q_alpha_flat, const float* q_bias_flat,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat,
+    const uint8_t* t_3di_flat, const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
+    float go, float ge, float fs, float stop_pen, int32_t q_stride,
+    const int8_t* q_3di_prof_flat,
+    int32_t n_blocks, float* ring_pool, int32_t max_stride,
+    uint8_t* bt_pool, int64_t bt_cap, int32_t* cursor,
+    const int64_t* out_col_offsets, int32_t* out_col_counts,
+    int32_t* out_q_pos, int32_t* out_t_pos
+) {
+    if (P <= 0) return 0;
+    const bool has_prof = (q_3di_prof_flat != nullptr);
+    if (q_stride == 1) {
+        if (has_prof) {
+            fsw3_trace_box_columns_cuda_kernel<1, true><<<n_blocks, 128>>>(
+                P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len,
+                q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+                t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+                go, ge, fs, stop_pen, q_3di_prof_flat,
+                ring_pool, max_stride, bt_pool, bt_cap, cursor,
+                out_col_offsets, out_col_counts, out_q_pos, out_t_pos
+            );
+        } else {
+            fsw3_trace_box_columns_cuda_kernel<1, false><<<n_blocks, 128>>>(
+                P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len,
+                q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+                t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+                go, ge, fs, stop_pen, q_3di_prof_flat,
+                ring_pool, max_stride, bt_pool, bt_cap, cursor,
+                out_col_offsets, out_col_counts, out_q_pos, out_t_pos
+            );
+        }
+    } else {
+        if (has_prof) {
+            fsw3_trace_box_columns_cuda_kernel<3, true><<<n_blocks, 128>>>(
+                P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len,
+                q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+                t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+                go, ge, fs, stop_pen, q_3di_prof_flat,
+                ring_pool, max_stride, bt_pool, bt_cap, cursor,
+                out_col_offsets, out_col_counts, out_q_pos, out_t_pos
+            );
+        } else {
+            fsw3_trace_box_columns_cuda_kernel<3, false><<<n_blocks, 128>>>(
+                P, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, pair_t_off, pair_t_len,
+                q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+                t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat,
+                go, ge, fs, stop_pen, q_3di_prof_flat,
+                ring_pool, max_stride, bt_pool, bt_cap, cursor,
+                out_col_offsets, out_col_counts, out_q_pos, out_t_pos
+            );
+        }
+    }
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+    err = cudaDeviceSynchronize();
+    return (int)err;
 }

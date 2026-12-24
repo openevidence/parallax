@@ -359,8 +359,10 @@ def test_prepare_turbo_preserves_global_cuda_rng():
         "is_decoder": False, "is_encoder_decoder": False, "use_cache": False,
     })
     enc = RelativeEncoder(cfg).to(device=dev, dtype=torch.bfloat16).eval()
+    torch.manual_seed(777)
     torch.cuda.manual_seed_all(777)
-    before = torch.cuda.get_rng_state(dev).clone()
+    before_cpu = torch.get_rng_state().clone()
+    before_gpu = torch.cuda.get_rng_state(dev).clone()
     enc.prepare_turbo()
-    after = torch.cuda.get_rng_state(dev)
-    assert torch.equal(before, after)
+    assert torch.equal(before_cpu, torch.get_rng_state())
+    assert torch.equal(before_gpu, torch.cuda.get_rng_state(dev))

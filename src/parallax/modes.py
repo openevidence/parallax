@@ -742,7 +742,7 @@ def blastp(
                 if use_joint_channel else np.zeros(len(q_aa_flat), dtype=np.float32)
             )
             q_alpha_zero = np.zeros_like(q_alpha_joint)
-            q_bias = compute_3di_comp_bias_cpu(s_offsets, q_aa_flat, q_3di_flat, MAT3DI_NATS, 20, 0.95, 1)
+            q_bias = compute_3di_comp_bias_cpu(s_offsets, q_aa_flat, q_3di_flat, MAT3DI_NATS, q_stride=1, q_3di_prof_flat=q_3di_prof)
             t_accum["t_encode_s"] += time.perf_counter() - te0
 
 
@@ -1056,7 +1056,7 @@ def blastp(
                         act_al_j = np.concatenate([q_alpha_joint[s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q])
                         act_al_p = np.concatenate([q_alpha_pref[s_offsets[qi]:s_offsets[qi + 1]] for qi in ref_q])
                         act_al_z = np.zeros_like(act_al_j)
-                        act_bias = compute_3di_comp_bias_cpu(act_off, act_aa, act_3di, MAT3DI_NATS, 20, 0.95, 1)
+                        act_bias = compute_3di_comp_bias_cpu(act_off, act_aa, act_3di, MAT3DI_NATS, q_stride=1, q_3di_prof_flat=act_prof)
 
                         for ai_u, qi_u in enumerate(ref_q):
                             s0_u, s1_u = int(s_offsets[qi_u]), int(s_offsets[qi_u + 1])

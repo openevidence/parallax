@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parallax-align"
-version = "0.18.0"
+version = "0.19.0"
 description = "PARALLAX: Single-setting three-phase structural-evolutionary sequence aligner (blastx, blastp, tblastn, tblastx)"
 readme = "README.md"
 license = "MIT"
@@ -58,7 +58,7 @@ parallax = "parallax.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-parallax = ["csrc/*.cpp", "csrc/*.cu", "_native/*.so", "_native/*.dylib", "_data/*.json", "_data/*.npz"]
+parallax = ["csrc/*.cpp", "csrc/*.hpp", "csrc/*.cu", "_native/*.so", "_native/*.dylib", "_data/*.json", "_data/*.npz"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

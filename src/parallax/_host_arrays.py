@@ -13,13 +13,13 @@ try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
     _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
     if _abi_fn is None:
-        raise AttributeError("stale libparallax_arrays ABI < 4")
+        raise AttributeError("stale libparallax_arrays ABI < 5")
     _abi_fn.restype = _I
-    if int(_abi_fn()) < 4:
-        raise AttributeError("stale libparallax_arrays ABI < 4")
+    if int(_abi_fn()) < 5:
+        raise AttributeError("stale libparallax_arrays ABI < 5")
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
-        ("comp_bias_batch", [_L] + [_P] * 4 + [_L, _D, _I, _I, _P]),
+        ("comp_bias_batch", [_L] + [_P] * 5 + [_D, _P, _I, _D, _D, _L, _I, _I, _P]),
         ("tau_batch", [_L] + [_P] * 5 + [_I, _I, _P]),
         ("area_batch", [_L] + [_P] * 4 + [_D, _L, _D, _D, _I, _P]),
         ("survivors_v11", [_L] + [_P] * 14 + [_I, _I, _D, _D, _P, _P, _P]),
@@ -79,7 +79,7 @@ def dna_to_2strand_codons(dna_seq, genetic_code=1):
     return out
 
 
-def _bias(o, a, s, m, h, scale, step, target):
+def _bias(o, a, s, m, step, target, q_prof=None):
     if (
         lib is None
         or not offsets_ok(o, len(a))
@@ -89,23 +89,34 @@ def _bias(o, a, s, m, h, scale, step, target):
         or m.dtype != np.float32
         or not m.flags.c_contiguous
         or not m.flags.aligned
-        or not (0 <= h < 2 ** 31)
-        or not (0 <= scale <= 1)
     ):
         if target:
-            return d.compute_target_3di_bias_u8(o, a, s, m, h, scale)
-        return d.compute_3di_comp_bias_cpu(o, a, s, m, h, scale, step)
+            return d.compute_target_3di_bias_u8(o, a, s, m)
+        return d.compute_3di_comp_bias_cpu(o, a, s, m, q_stride=step, q_3di_prof_flat=q_prof)
+    pi0_f64, mu_glob, half_w = d.derive_3di_ka_equilibrium(m)
+    has_prof = int(
+        (not target)
+        and (q_prof is not None)
+        and isinstance(q_prof, np.ndarray)
+        and q_prof.ndim == 2
+        and q_prof.shape == (len(a), 20)
+    )
+    qp_c = np.ascontiguousarray(q_prof, dtype=np.int8) if has_prof else None
     out = np.zeros(len(a), dtype="u1" if target else "f4")
-    lib.comp_bias_batch(len(o) - 1, ptr(o), ptr(a), ptr(s), ptr(m), h, scale, step, int(target), ptr(out))
+    lib.comp_bias_batch(
+        len(o) - 1, ptr(o), ptr(a), ptr(s), ptr(m), ptr(pi0_f64), float(mu_glob),
+        ptr(qp_c) if has_prof else 0, has_prof, 1.0 / float(t.PROF_3DI_SCALE),
+        float(d._COMP_BIAS_PRIOR_MASS), half_w, step, int(target), ptr(out),
+    )
     return out
 
 
-def compute_3di_comp_bias_cpu(o, a, s, m, half_win=20, scale=0.95, q_stride=3):
-    return _bias(o, a, s, m, half_win, scale, 1 if q_stride == 1 else 3, False)
+def compute_3di_comp_bias_cpu(o, a, s, m, q_stride=3, q_3di_prof_flat=None):
+    return _bias(o, a, s, m, 1 if q_stride == 1 else 3, False, q_prof=q_3di_prof_flat)
 
 
-def compute_target_3di_bias_u8(o, a, s, m, half_win=20, scale=0.95):
-    return _bias(o, a, s, m, half_win, scale, 1, True)
+def compute_target_3di_bias_u8(o, a, s, m):
+    return _bias(o, a, s, m, 1, True, q_prof=None)
 
 
 def compute_tau_batch_cpu(o, a, is_protein=False):

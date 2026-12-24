@@ -71,7 +71,7 @@ def test_cpu_avx_cuda_numba_parity():
     qa = rng.integers(0, 21, int(qo[-1]), np.uint8); q3 = rng.integers(0, 20, int(qo[-1]), np.uint8)
     qal = rng.uniform(0.0, 0.58, int(qo[-1])).astype(np.float32); qbi = rng.uniform(0.0, 0.4, int(qo[-1])).astype(np.float32)
     ta = rng.integers(0, 20, int(to[-1]), np.uint8); t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
-    trvq = rng.integers(0, 65536, int(to[-1]), np.uint16); tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+    trvq = rng.integers(0, 65536, int(to[-1]), np.uint16); tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS)
     rvq_cb = rng.normal(0.0, 0.2, size=(4, 16, 20)).astype(np.float32)
     pq = np.repeat(np.arange(Nq, dtype=np.int32), Nt); pt = np.tile(np.arange(Nt, dtype=np.int32), Nq)
     po = np.zeros(len(pq), np.int32); pl = ql[pq].astype(np.int32)
@@ -192,7 +192,7 @@ def test_exact_3state_gotoh_affine_traceback_numba_cpp_and_cuda():
     qa = rng.integers(0, 21, int(qo[-1]), np.uint8); q3 = rng.integers(0, 20, int(qo[-1]), np.uint8)
     qal = rng.uniform(0.0, 0.58, int(qo[-1])).astype(np.float32); qbi = rng.uniform(0.0, 0.4, int(qo[-1])).astype(np.float32)
     ta = rng.integers(0, 20, int(to[-1]), np.uint8); t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
-    trvq = rng.integers(0, 65536, int(to[-1]), np.uint16); tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+    trvq = rng.integers(0, 65536, int(to[-1]), np.uint16); tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS)
     rvq_cb = rng.normal(0.0, 0.25, size=(4, 16, 20)).astype(np.float32)
     for i in range(Nq):
         qs, ts = int(qo[i]), int(to[i])
@@ -236,7 +236,7 @@ def test_ungated_cpp_numba_evalue_parity_and_continuity():
     t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
     for j in range(0, Nt, 2): t3[to[j]:to[j+1]] = 3
     trvq = rng.integers(0, 65536, int(to[-1]), np.uint16)
-    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS)
     rvq_cb = rng.normal(0.0, 0.2, size=(4, 16, 20)).astype(np.float32)
     bg3 = np.full(20, 0.05, dtype=np.float64)
 
@@ -290,7 +290,7 @@ def test_gpu_cpu_numba_exact_prefilter_parity_long_blastp_and_overflow():
     to[1:] = np.cumsum([len(a) for a in t_arrs])
     ta = np.concatenate(t_arrs)
     t3 = rng.integers(0, 20, len(ta), np.uint8)
-    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS)
 
     m6i, m6t, m6p = build_m11_6mer_csr(to, ta, AA2M11, 1, 0)
     m6si, m6st, m6sp = build_m11_6mer_csr(to, ta, AA2M11, 1, 1)
@@ -353,12 +353,12 @@ def test_issue1_product_mgf_exact_mean_bias_and_pair_aa_comp():
     q3 = np.zeros(3 * L, dtype=np.uint8); q3[0::3] = 17
     qal = np.zeros(3 * L, dtype=np.float32); qal[0::3] = 0.52
     qo = np.array([0, 3 * L], dtype=np.int64)
-    qbi = compute_3di_comp_bias_cpu(qo, qa, q3, MAT3DI_NATS, scale=0.95)
+    qbi = compute_3di_comp_bias_cpu(qo, qa, q3, MAT3DI_NATS)
 
     ta = rng.integers(0, 20, L, dtype=np.uint8)
     t3 = np.full(L, 17, dtype=np.uint8)
     to = np.array([0, L], dtype=np.int64)
-    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS)
     bg3 = np.full(20, 0.05, dtype=np.float64)
 
     pq = np.array([0], np.int32); pt = np.array([0], np.int32)

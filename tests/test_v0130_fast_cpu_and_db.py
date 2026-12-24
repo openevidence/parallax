@@ -710,7 +710,7 @@ def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
     from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 7
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 8
 
     # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
     ha = fc._load_host_arrays_lib()
@@ -870,11 +870,11 @@ def test_fast_layer3_post_dedup_and_bounded_multiwindow_reverse_dp(tmp_path, mon
     q_mw.write_text(">contig\n" + to_dna(strong_dom) + spacer + (to_dna(weak_dom) + spacer) * 9 + "\n")
     lib = fc._load_seqcpu_lib()
     l3_pairs = [0]
-    real_sw = lib.fast_cpu_sw_b62_batch_stop
+    real_sw = lib.fast_cpu_sw_b62_reflected_stop
     def count_sw(*args):
         l3_pairs[0] += int(args[0])
         return real_sw(*args)
-    monkeypatch.setattr(lib, "fast_cpu_sw_b62_batch_stop", count_sw)
+    monkeypatch.setattr(lib, "fast_cpu_sw_b62_reflected_stop", count_sw)
     o_mw = tmp_path / "o_mw.tsv"
     fc.fast_search(q_mw, db_mw, out_tsv=o_mw, mode="blastx", evalue=1e-3, quiet=True)
     assert len(o_mw.read_text().splitlines()) == 1
@@ -970,7 +970,7 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 7
+    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 8
 
     # 1. AVX2 vs scalar bit-exactness with tight, exact, loose, and disabled (0) stop_scores
     rng = np.random.default_rng(202612)
@@ -1039,13 +1039,13 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
     # Run combined 3-window query with stop_scores enabled AND compare byte-identical vs stop_scores disabled (0)
     o_stop = tmp_path / "o_stop.tsv"
     seen_stops = []
-    real_stop = lib.fast_cpu_sw_b62_batch_stop
+    real_stop = lib.fast_cpu_sw_b62_reflected_stop
     def spy_stop(*args):
         p_n = int(args[0])
         arr = np.ctypeslib.as_array(ctypes.cast(args[16], ctypes.POINTER(ctypes.c_int32)), shape=(p_n,)).copy()
         seen_stops.append(arr)
         return real_stop(*args)
-    monkeypatch.setattr(lib, "fast_cpu_sw_b62_batch_stop", spy_stop)
+    monkeypatch.setattr(lib, "fast_cpu_sw_b62_reflected_stop", spy_stop)
     fc.fast_search(qf, db, out_tsv=o_stop, mode="blastx", evalue=1e-2, quiet=True)
     assert len(seen_stops) >= 2 and any(int(x) > 0 for a in seen_stops for x in a), f"Expected >=2 waves with active stop_scores, got {seen_stops}"
 
@@ -1055,7 +1055,7 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
         a_list = list(args)
         a_list[16] = fc._ptr(zeros)
         return real_stop(*a_list)
-    monkeypatch.setattr(lib, "fast_cpu_sw_b62_batch_stop", unstopped_sw)
+    monkeypatch.setattr(lib, "fast_cpu_sw_b62_reflected_stop", unstopped_sw)
     o_full = tmp_path / "o_full.tsv"
     fc.fast_search(qf, db, out_tsv=o_full, mode="blastx", evalue=1e-2, quiet=True)
 
@@ -1069,13 +1069,13 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
 
 
 def test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance(tmp_path):
-    """v0.15.0: Verify ABI v5 6-shape Altschul 2-hit + diagonal dedup is query-order and revcomp invariant."""
+    """Verify the projective search at the ABI v7 boundary is query-order and reverse-complement invariant."""
     import random
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == 7
-    assert fc.FAST_N_SHAPES == 6
+    assert lib.parallax_seqcpu_abi_version() == 8
+    assert fc.FAST_N_SHAPES == 7
     assert fc.FAST_DIAG_WIN == 48
 
     rng = random.Random(2026015)
@@ -1086,7 +1086,7 @@ def test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance(tmp_path):
     idx_d = tmp_path / "idx"
     fc.makedb_aa_only(t_faa, idx_d, quiet=True)
 
-    # Plant diverged homologs with multiple mutated segments so 2-hit diagonal pairing is exercised.
+    # Plant diverged homologs with multiple mutated segments to require residue order, not just composition.
     codons = {
         "A": "GCT", "C": "TGC", "D": "GAT", "E": "GAA", "F": "TTC", "G": "GGT", "H": "CAT",
         "I": "ATT", "K": "AAA", "L": "CTG", "M": "ATG", "N": "AAT", "P": "CCG", "Q": "CAG",
@@ -1148,7 +1148,7 @@ def test_v0150_compact_address_regimes_spill_and_direct_c_guards():
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 7
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 8
     ptr = fc._ptr
 
     t_aa = np.array([7, 9, 10, 17, 4, 18, 19, 8, 14, 2, 3, 11, 13, 15, 16, 0, 5, 12, 1, 6], dtype=np.uint8)

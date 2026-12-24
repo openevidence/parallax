@@ -107,21 +107,33 @@ def test_tandem_repeat_periods_1_to_30_and_one_residue_continuity():
 
 
 def test_karlin_altschul_r11_seed_and_v11_pxdb_comp_bias_compat():
-    """Verify derived R11 seed threshold (26), ABI v7, 8 shapes preserved, and untouched (20, 0.95, -0.60) 3Di comp-bias."""
-    assert fast_cpu.SEQCPU_ABI_VERSION == 7
+    """Verify the retained R11 boundary, active projection cost, ABI v7 and unchanged 3Di composition model."""
+    assert fast_cpu.SEQCPU_ABI_VERSION == 8
     lib_sc = fast_cpu._load_seqcpu_lib()
-    assert int(lib_sc.parallax_seqcpu_abi_version()) == 7
-    assert fast_cpu.FAST_N_SHAPES == 6
-    assert fast_cpu.FAST_MIN_UNGAP == 26
+    assert int(lib_sc.parallax_seqcpu_abi_version()) == 8
+    # The older public native routine keeps its R11 boundary. Production
+    # uses all seven lines of the Fano plane and a four-letter projection.
     assert fast_cpu._derive_r11_zero_llr_seed_score() == 26
+    assert fast_cpu.FAST_N_SHAPES == 7
+    pi = fast_cpu.AA_BG_PROBS.astype(np.float64)
+    pi /= pi.sum()
+    p = np.outer(pi, pi)
+    background = np.rint(fast_cpu.BLOSUM62_NATS / fast_cpu.HALFBIT_TO_NAT)
+    lam = fast_cpu._UNGAPPED_LAMBDA
+    tilted = p * np.exp(lam * background.astype(float))
+    np.testing.assert_allclose(tilted.sum(), 1, rtol=1e-14, atol=1e-14)
+    bins = fast_cpu._AA_TO_R11_NP
+    same = bins[:, None] == bins[None, :]
+    a, b = p[same].sum(), tilted[same].sum()
+    expected = b * math.log(b / a) + (1 - b) * math.log((1 - b) / (1 - a))
+    cost = 4 * math.log(np.trace(tilted) / np.trace(p)) + 12 * expected
+    assert fast_cpu.FAST_MIN_UNGAP - 1 < cost / lam <= fast_cpu.FAST_MIN_UNGAP
 
     import inspect
     sig_q = inspect.signature(dp.compute_3di_comp_bias_cpu)
     sig_t = inspect.signature(dp.compute_target_3di_bias_u8)
-    assert sig_q.parameters["half_win"].default == 20
-    assert sig_q.parameters["scale"].default == 0.95
-    assert sig_t.parameters["half_win"].default == 20
-    assert sig_t.parameters["scale"].default == 0.95
+    assert "half_win" not in sig_q.parameters and "scale" not in sig_q.parameters
+    assert "half_win" not in sig_t.parameters and "scale" not in sig_t.parameters
     alp_p = Path(engine.__file__).parent / "_data" / "alp_dual_v12.json"
     alp_d = json.loads(alp_p.read_text())
     assert "comp_bias_half_win" not in alp_d

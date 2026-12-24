@@ -6,6 +6,9 @@ Supports bidirectional 3Di compositional bias (query + target, 1 B/res) across:
 """
 
 from __future__ import annotations
+
+import math
+from .tables import PROF_3DI_SCALE
 import ctypes
 from pathlib import Path
 import numpy as np
@@ -15,15 +18,84 @@ import torch
 from numba import njit, prange
 
 
+_KA_3DI_EQ_CACHE: dict[bytes, tuple[np.ndarray, float, int]] = {}
+
+
+def derive_3di_ka_equilibrium(m3di: np.ndarray) -> tuple[np.ndarray, float, int]:
+    """Solve the unique Karlin-Altschul stationary equilibrium pi0 of a 20x20 structural
+    substitution matrix M via exp(lambda0 * M) @ pi0 = 1, pi0 > 0, sum(pi0) = 1.
+    Returns (pi0_f64, mu0 = pi0^T M pi0, half_w = round(2 * exp(H(pi0)))).
+    100% matrix-intrinsic (zero database or block dependence -> exact 1b == Nb invariance
+    and zero self-cancellation on 1-protein tblastn or homogeneous coiled-coil targets).
+    """
+    m_f32 = np.ascontiguousarray(m3di[:20, :20], dtype=np.float32)
+    key = m_f32.tobytes()
+    cached = _KA_3DI_EQ_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    m64 = m_f32.astype(np.float64)
+    ones = np.ones(20, dtype=np.float64)
+    pi0 = None
+    if float(np.min(m64)) < 0.0 < float(np.max(np.diag(m64))):
+        # Near lambda -> 0, exp(lambda * M) -> 1 1^T is singular; scan positive-cone grid to bracket sum(p(lam)) = 1
+        lo_b = None
+        hi_b = None
+        for g_lam in (0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0):
+            try:
+                pg = np.linalg.solve(np.exp(np.clip(g_lam * m64, -50.0, 50.0)), ones)
+                pos_g = bool(np.all(pg > 0.0))
+                s_g = float(np.sum(pg)) if pos_g else -1.0
+            except np.linalg.LinAlgError:
+                pos_g = False
+                s_g = -1.0
+            if pos_g and s_g > 1.0:
+                lo_b = g_lam
+            elif lo_b is not None and pos_g and s_g <= 1.0:
+                hi_b = g_lam
+                break
+        if lo_b is not None and hi_b is not None:
+            lo, hi = lo_b, hi_b
+            for _ in range(80):
+                mid = 0.5 * (lo + hi)
+                try:
+                    p_try = np.linalg.solve(np.exp(np.clip(mid * m64, -50.0, 50.0)), ones)
+                    if np.all(p_try > 0.0) and float(np.sum(p_try)) > 1.0:
+                        lo = mid
+                    else:
+                        hi = mid
+                except np.linalg.LinAlgError:
+                    hi = mid
+            try:
+                p_sol = np.linalg.solve(np.exp(np.clip(0.5 * (lo + hi) * m64, -50.0, 50.0)), ones)
+                if np.all(p_sol > 0.0) and abs(float(np.sum(p_sol)) - 1.0) < 1e-6:
+                    pi0 = p_sol / float(np.sum(p_sol))
+            except np.linalg.LinAlgError:
+                pi0 = None
+
+    if pi0 is None:
+        pi0 = np.full(20, 0.05, dtype=np.float64)
+
+    pi0_c = np.ascontiguousarray(pi0, dtype=np.float64)
+    mu0 = float(pi0_c @ m64 @ pi0_c)
+    n_eff = math.exp(-float(np.sum(pi0_c * np.log(np.maximum(1e-15, pi0_c)))))
+    half_w = max(3, int(round(2.0 * n_eff)))
+    res = (pi0_c, mu0, half_w)
+    if len(_KA_3DI_EQ_CACHE) < 16:
+        _KA_3DI_EQ_CACHE[key] = res
+    return res
+
+# Prior total concentration alpha0 = sum(pi0) = 1.0 under unit-sample Dirichlet(1 * pi0) prior
+_COMP_BIAS_PRIOR_MASS = 1.0
+
+
 @njit(parallel=True, cache=True)
-def compute_3di_comp_bias_cpu(
-    q_offsets: np.ndarray, q_aa_flat: np.ndarray, q_3di_flat: np.ndarray, m3di: np.ndarray,
-    half_win: int = 20, scale: float = 0.95, q_stride: int = 3,
+def _comp_bias_hard_nb(
+    q_offsets: np.ndarray, q_aa_flat: np.ndarray, q_3di_flat: np.ndarray,
+    m3di: np.ndarray, mu_glob: float, alpha0: float, half_win: int, q_stride: int,
 ) -> np.ndarray:
-    """Query-side local 3Di compositional bias along each reading frame (q_stride=3 blastx, q_stride=1 blastp)."""
     Ns = q_offsets.shape[0] - 1
     bias = np.zeros(q_3di_flat.shape[0], dtype=np.float32)
-    global_bg = -0.60
     step = 1 if q_stride == 1 else 3
     n_ph = 1 if step == 1 else 3
     min_l = 6 if step == 1 else 15
@@ -36,33 +108,72 @@ def compute_3di_comp_bias_cpu(
             for idx in range(n_f):
                 pos = qs + ph + step * idx
                 if q_aa_flat[pos] >= 20: continue
-                s_i = int(q_3di_flat[pos]) & 0x1F
+                s_i = int(q_3di_flat[pos])
                 if s_i >= 20: continue
                 lo = max(0, idx - half_win); hi = min(n_f, idx + half_win + 1)
                 acc = 0.0; cnt = 0
                 for k in range(lo, hi):
                     if k == idx: continue
                     pk = qs + ph + step * k
-                    s_k = int(q_3di_flat[pk]) & 0x1F
+                    s_k = int(q_3di_flat[pk])
                     if q_aa_flat[pk] < 20 and s_k < 20:
-                        acc += m3di[s_i, s_k]; cnt += 1
+                        acc += float(m3di[s_i, s_k]); cnt += 1
                 if cnt >= 4:
-                    excess = acc / float(cnt) - global_bg
-                    if excess > 0.0: bias[pos] = scale * excess
+                    excess = acc / float(cnt) - mu_glob
+                    if excess > 1e-12:
+                        bias[pos] = np.float32((float(cnt) / (float(cnt) + alpha0)) * excess)
     return bias
 
 
 @njit(parallel=True, cache=True)
-def compute_target_3di_bias_u8(
-    t_offsets: np.ndarray, t_aa_flat: np.ndarray, t_3di_flat: np.ndarray, m3di: np.ndarray,
-    half_win: int = 20, scale: float = 0.95,
+def _comp_bias_prof_nb(
+    q_offsets: np.ndarray, q_aa_flat: np.ndarray, q_3di_flat: np.ndarray,
+    q_prof_flat: np.ndarray, pi0_f64: np.ndarray, mu_glob: float,
+    inv_prof_scale: float, alpha0: float, half_win: int, q_stride: int,
 ) -> np.ndarray:
-    """Target-side local 3Di compositional bias quantized to uint8 (0.02 nats/unit, max 5.10 nats, 1 B/res).
-    Paired with query-side bias (`0.5*(q_bias + t_bias)`), suppresses reversed beta-sheet & helix decoy FPs.
-    """
+    Ns = q_offsets.shape[0] - 1
+    bias = np.zeros(q_3di_flat.shape[0], dtype=np.float32)
+    step = 1 if q_stride == 1 else 3
+    n_ph = 1 if step == 1 else 3
+    min_l = 6 if step == 1 else 15
+    for si in prange(Ns):
+        qs = q_offsets[si]; qe = q_offsets[si + 1]; L = qe - qs
+        if L < min_l: continue
+        for ph in range(n_ph):
+            n_f = L if step == 1 else ((L - ph + 2) // 3)
+            if n_f < 6: continue
+            for idx in range(n_f):
+                pos = qs + ph + step * idx
+                if q_aa_flat[pos] >= 20: continue
+                s_i = int(q_3di_flat[pos])
+                if s_i >= 20: continue
+                lo = max(0, idx - half_win); hi = min(n_f, idx + half_win + 1)
+                acc = 0.0; cnt = 0
+                for k in range(lo, hi):
+                    if k == idx: continue
+                    pk = qs + ph + step * k
+                    s_k = int(q_3di_flat[pk])
+                    if q_aa_flat[pk] < 20 and s_k < 20:
+                        acc += float(q_prof_flat[pos, s_k]) * inv_prof_scale
+                        cnt += 1
+                if cnt >= 4:
+                    row_bg = 0.0
+                    for b in range(20):
+                        row_bg += pi0_f64[b] * (float(q_prof_flat[pos, b]) * inv_prof_scale)
+                    mu0 = row_bg if row_bg > mu_glob else mu_glob
+                    excess = acc / float(cnt) - mu0
+                    if excess > 1e-12:
+                        bias[pos] = np.float32((float(cnt) / (float(cnt) + alpha0)) * excess)
+    return bias
+
+
+@njit(parallel=True, cache=True)
+def _comp_target_bias_u8_nb(
+    t_offsets: np.ndarray, t_aa_flat: np.ndarray, t_3di_flat: np.ndarray,
+    m3di: np.ndarray, mu_glob: float, alpha0: float, half_win: int,
+) -> np.ndarray:
     Nt = t_offsets.shape[0] - 1
     out = np.zeros(t_3di_flat.shape[0], dtype=np.uint8)
-    global_bg = -0.60
     for ti in prange(Nt):
         ts = t_offsets[ti]; te = t_offsets[ti + 1]; L = te - ts
         if L < 6: continue
@@ -78,13 +189,49 @@ def compute_target_3di_bias_u8(
                 pk = ts + k
                 s_k = int(t_3di_flat[pk]) & 0x1F
                 if t_aa_flat[pk] < 20 and s_k < 20:
-                    acc += m3di[s_i, s_k]; cnt += 1
+                    acc += float(m3di[s_i, s_k]); cnt += 1
             if cnt >= 4:
-                excess = acc / float(cnt) - global_bg
-                if excess > 0.0:
-                    q_val = int(round(scale * excess * 50.0))
-                    out[pos] = 255 if q_val > 255 else q_val
+                excess = acc / float(cnt) - mu_glob
+                if excess > 1e-12:
+                    shrink = float(cnt) / (float(cnt) + alpha0)
+                    q = int(np.rint(shrink * excess * 50.0))
+                    out[pos] = 255 if q > 255 else q
     return out
+
+
+def compute_3di_comp_bias_cpu(
+    q_offsets: np.ndarray,
+    q_aa_flat: np.ndarray,
+    q_3di_flat: np.ndarray,
+    m3di: np.ndarray,
+    q_stride: int = 3,
+    q_3di_prof_flat: np.ndarray | None = None,
+) -> np.ndarray:
+    """Matrix-intrinsic Karlin-Altschul equilibrium local 3Di compositional bias."""
+    pi0_f64, mu_glob, half_w = derive_3di_ka_equilibrium(m3di)
+    alpha0 = float(_COMP_BIAS_PRIOR_MASS)
+    if (
+        q_3di_prof_flat is not None
+        and q_3di_prof_flat.ndim == 2
+        and q_3di_prof_flat.shape == (len(q_3di_flat), 20)
+    ):
+        return _comp_bias_prof_nb(
+            q_offsets, q_aa_flat, q_3di_flat,
+            np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8),
+            pi0_f64, mu_glob, 1.0 / float(PROF_3DI_SCALE), alpha0, half_w, q_stride,
+        )
+    return _comp_bias_hard_nb(q_offsets, q_aa_flat, q_3di_flat, m3di, mu_glob, alpha0, half_w, q_stride)
+
+
+def compute_target_3di_bias_u8(
+    t_offsets: np.ndarray,
+    t_aa_flat: np.ndarray,
+    t_3di_flat: np.ndarray,
+    m3di: np.ndarray,
+) -> np.ndarray:
+    """Target-side matrix-intrinsic Karlin-Altschul equilibrium local 3Di compositional bias (uint8, 0.02 nats/unit)."""
+    _, mu_glob, half_w = derive_3di_ka_equilibrium(m3di)
+    return _comp_target_bias_u8_nb(t_offsets, t_aa_flat, t_3di_flat, m3di, mu_glob, float(_COMP_BIAS_PRIOR_MASS), half_w)
 
 
 _ONES_8 = np.ones(8, dtype=np.float32)

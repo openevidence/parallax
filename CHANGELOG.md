@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.19.0] - 2026-12-24
+
+### Added
+- **Projective Ancestral-Evidence `--fast` Pure-CPU Engine (`src/parallax/fast_cpu.py`, `src/parallax/csrc/parallax_seqcpu.cpp`, `src/parallax/csrc/aa_dependence.hpp`, `SEQCPU_ABI_VERSION = 8`):**
+  - Reconstructs per-query evolutionary evidence from a fixed top-128 candidate panel (`rank < FAST_TOP_K`, strictly invariant to `--max-target-seqs`) and scores excess evidence with a conservative two-sided likelihood ratio (`min(lr1, lr2)`).
+  - Retires 8 legacy `--fast` empirical constants and calibrates `alp_fast_b62.json` under `"method": "sequence_b62_projective_excess"` (raising `ValueError` on legacy v0.18.0 custom `cal` dicts).
+  - Fixes `fast_tblastn` long-chromosome prefilter window capping + bounded protein batching (flat sensitivity from 10 kb to 15 Mb contigs, zero query-batch coupling) and computes stop-free `prior` factors in log-space (eliminating `double` overflow on 50 kb stop-free ORFs).
+- **Matrix-Only Karlin–Altschul Stationary `pi_0` Local 3Di Compositional Bias (`src/parallax/dp.py`, `src/parallax/_host_arrays.py`, `src/parallax/csrc/host_arrays.cpp`, `ARRAYS_ABI_VERSION = 5`):**
+  - Replaces the hardcoded 3Di composition-bias floor (−0.60 / 0.95 / 20) with exact stationary equilibrium mean `mu_0 = -0.613987`, `alpha_0 = 1.0`, and window half-width `round(2 * exp(H(pi_0))) = 23` (twice the effective number of 3Di states, where 2 is a chosen multiplier) directly from `MAT3DI_NATS`.
+  - Preserves 100% SHA-256 bit-exact backward compatibility on untouched legacy pre-v0.19 `.pxdb` indexes via transparent in-memory block-load recomputation (~0.3 s at 32t / ~2.3 s at 4t; re-running `makedb` persists `ka_pi0_v1` and avoids open-time recomputation).
+
+### Benchmark Highlights & Honest Tradeoffs (Paired vs. v0.18.0, `benchmarks/v0190_paired_summary.json`)
+- **`--fast` Pure-CPU (5× warm 32t, zero GPU):** 4-CDS discovery 0.5273 → 0.5534 (+2.61 pp, ahead of DIAMOND 2.2.9 `--ultra -F 15` 0.5429); all 6 structural SF AUC1s rise +3.64 to +8.27 pp with 0 strict decoys@1e-5 (SCOPe40 0.1330 → 0.2157, CATH40 `blastp` 0.1536 → 0.2263, CATH40 `blastx` 0.1522 → 0.2294); tandem-repeat FPs cut 307/198/132 → 4/1/0 (full) and 153/23/9 → 16/1/0 (150 bp); 33,333-read 150-nt stress recovers +1,171 reads@1e-5 (11,906 → 13,077) with 3.25× lower peak host RAM (2867.1 → 882.8 MB). Matched-DB 33,333-read comparison on the exact same 558,661 proteins (3× warm 32t): PARALLAX v0.19.0 `--fast` 13,077 reads (64.69 s, 875.3 MB) vs. DIAMOND 2.1.3 `--ultra-sensitive -F 15` 12,589 reads (52.64 s, 2521.2 MB), `--sensitive` 12,064 reads (17.16 s, 1003.9 MB), and PARALLAX v0.18.0 `--fast` 11,906 reads (35.42 s, 2839.5 MB). Honest tradeoffs: 4-CDS mean wall 5.26 → 9.15 s, `--fast` CATH40 wrong-fold queries@1e-3 rise (`blastp` 52 → 69, `blastx` 55 → 77, 300 bp 34 → 50, 5% fs 8 → 16) alongside +3.6–+8.3 pp AUC1 gains, loose E ≤ 0.1 small-DB counts run 1.3×–1.6× nominal (≤ 2 at 1e-3, 0 at 1e-5), and `--fast` E-values are database-relative.
+- **Default Structural GPU Mode (3× warm alternating H100):** 9 of 10 structural and CDS benchmarks improve and 1 ties (*Synechocystis* 5% fs 541 == 541), with fewer decoys on full-length suites and unchanged decoys on short-read/frameshift suites (SCOPe40 0.6342 → 0.6379, decoys 3 → 1; CATH40 `blastp` 0.5983 → 0.6036, decoys 11 → 10, wrong-fold 960 → 946; CATH40 `blastx` 0.5712 → 0.5732, decoys 10/2 → 8/1, wrong-fold 841 → 794; 5% fs 0.2574 → 0.2693; +7 CDS hits@1e-5 across the 4-species panel). Honest tradeoffs: Dev EVE FPs 4 → 5 (AUPRC 0.2580 → 0.2578, equal 0.1867 recall), SCOPe40/CATH40 `blastp` F1@1e-3 −0.16/−0.11 pp, SCOPe40 wrong-fold@1e-3 771 → 785, 300 bp wrong-fold@1e-3 119 → 122, and +1.0–1.2 s wall time on *Synechocystis* 5% fs and *M. pneumoniae*.
+- **Verification:** `190 passed, 1 skipped, 0 failed` pytest; live GCC ASan+UBSan PASS across all 3 C++ libraries (`NATIVE_ABI_VERSION = 16`, `ARRAYS_ABI_VERSION = 5`, `SEQCPU_ABI_VERSION = 8`); GCC `-fopenmp`, GCC `-fno-openmp`, and Clang `-fno-openmp` `-Wall -Wextra -Werror` PASS; full-size 68k/30k target-row permutation 0/0/0 at E ≤ 1e-3 and 7,541-query streamed `blastx` 1b vs. 4b 0 gained / 0 lost.
+
 ## [0.18.0] - 2026-12-24
 
 ### Added

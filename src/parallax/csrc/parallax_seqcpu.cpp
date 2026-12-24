@@ -1,7 +1,7 @@
 // PARALLAX Sequence-Only Fast CPU Native Engine (ABI v7)
 // - Portable across Linux x86_64 (runtime CPUID AVX2 dispatch, zero global -mavx2!),
 //   Linux aarch64, and macOS Apple Silicon (exact bit-identical scalar fallback).
-// - Zero heuristics, exact NCBI BLOSUM62 half-bit arithmetic, deterministic tie-breaking.
+// - Integer NCBI BLOSUM62 half-bit alignment and deterministic tie-breaking.
 // Compiled with: -O3 -fPIC -shared -fopenmp -std=c++17 -fno-fast-math -ffp-contract=off -Wall -Wextra -Werror
 
 #include <algorithm>
@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstring>
 #include <atomic>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _OPENMP
@@ -28,6 +30,12 @@ using u64 = uint64_t;
 using i16 = int16_t;
 using i32 = int32_t;
 using i64 = int64_t;
+
+#include "aa_dependence.hpp"
+
+struct Aligned { int i; u8 a; };
+using Path = std::vector<Aligned>;
+
 
 // Exact NCBI BLOSUM62 integer half-bit matrix in PARALLAX alphabetical order: ACDEFGHIKLMNPQRSTVWY (0..19)
 static const int8_t B62_I8[20][20] = {
@@ -105,6 +113,8 @@ static inline u32 bit_width_u32(u32 v) {
     return w;
 }
 
+// Retain the original ABI v7 seed export for native clients. The Python
+// search path constructs projective keys below, not a union of two filters.
 // 8 orthogonal weight-7 spaced-seed shapes (first 4 = balanced w7; spans 11..15)
 static constexpr int MAX_SHAPES_W7 = 8;
 static const int SHAPE7_OFF[MAX_SHAPES_W7][7] = {
@@ -195,7 +205,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 7; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 8; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -291,7 +301,9 @@ static void _fast_cpu_prefilter_r11_w7_core(
     const i64 tot_f_aa = f_off[(size_t)Nf];
     std::vector<u8> f_aa((size_t)tot_f_aa);
     std::vector<u8> f_red((size_t)tot_f_aa);
+    #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+    #endif
     for (i64 qi = 0; qi < Nq; ++qi) {
         const u8* qa = q_aa_flat + q_offsets[qi];
         int qlen = (int)(q_offsets[qi + 1] - q_offsets[qi]);
@@ -428,14 +440,18 @@ static void _fast_cpu_prefilter_r11_w7_core(
         st.h_off.assign(HS + 1, 0u);
         st.bloom.assign(1u << (BB - 6), 0ULL);
         std::vector<std::vector<std::vector<RawQSeed>>> thr_part(n_threads, std::vector<std::vector<RawQSeed>>(PB));
+        #ifdef _OPENMP
         #pragma omp parallel
+        #endif
         {
             int tid = 0;
 #ifdef _OPENMP
             tid = omp_get_thread_num();
 #endif
             auto& myp = thr_part[tid];
+            #ifdef _OPENMP
             #pragma omp for schedule(dynamic, 64)
+            #endif
             for (i64 fi = 0; fi < Nf; ++fi) {
                 i64 fs = f_off[(size_t)fi], fe = f_off[(size_t)(fi + 1)];
                 int flen = (int)(fe - fs);
@@ -472,7 +488,9 @@ static void _fast_cpu_prefilter_r11_w7_core(
         else st.h_spill.clear();
         st.h_off[HS] = tot;
 
+        #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 1)
+        #endif
         for (int p = 0; p < PB; ++p) {
             u32 b0 = (u32)p * b_per_p;
             std::vector<u32> lcnt(b_per_p, 0u);
@@ -501,7 +519,9 @@ static void _fast_cpu_prefilter_r11_w7_core(
                 }
             }
         }
+        #ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+        #endif
         for (u32 b = 0; b < HS; ++b) {
             u32 s0 = st.h_off[b], s1 = st.h_off[b + 1];
             for (u32 e = s0; e < s1; ++e) {
@@ -526,7 +546,9 @@ static void _fast_cpu_prefilter_r11_w7_core(
             for (int t = 0; t < n_threads; ++t)
                 for (int b = 0; b < N_BINS; ++b) twork[t].bins[b].clear();
 
+            #ifdef _OPENMP
             #pragma omp parallel
+            #endif
             {
                 int tid = 0;
 #ifdef _OPENMP
@@ -541,7 +563,9 @@ static void _fast_cpu_prefilter_r11_w7_core(
                 auto& touched = tw.touched;
                 auto& hq = tw.hq;
 
+                #ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 128)
+                #endif
                 for (i64 ti = t_lo; ti < t_hi; ++ti) {
                     i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
                     int tlen = (int)(te - ts);
@@ -660,7 +684,9 @@ static void _fast_cpu_prefilter_r11_w7_core(
                 }
             }
 
+            #ifdef _OPENMP
             #pragma omp parallel for schedule(dynamic, 1)
+            #endif
             for (int b = 0; b < N_BINS; ++b) {
                 for (int t = 0; t < n_threads; ++t)
                     for (const auto& kv : twork[t].bins[b]) global_cands[kv.first].push_back(kv.second);
@@ -696,7 +722,9 @@ static void _fast_cpu_prefilter_r11_w7_core(
     for (i64 qi = 0; qi < Nq; ++qi)
         row_off[(size_t)qi + 1] = row_off[(size_t)qi] + (i64)std::min(global_cands[(size_t)qi].size(), (size_t)top_k);
 
+    #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 32)
+    #endif
     for (i64 qi = 0; qi < Nq; ++qi) {
         auto& vec = global_cands[(size_t)qi];
         int cnt = (int)vec.size();
@@ -737,7 +765,9 @@ extern "C" void fast_cpu_prefilter_r11_w7(
     // Exact lossless byte-for-byte query deduplication (zero heuristics, 100% bit-exact!).
     // Collapses identical poly-G / adapter / duplicate reads into 1 canonical query before seeding!
     std::vector<u64> q_hash((size_t)Nq);
+    #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+    #endif
     for (i64 qi = 0; qi < Nq; ++qi) {
         const u8* p = q_aa_flat + q_offsets[qi];
         i64 len = q_offsets[qi + 1] - q_offsets[qi];
@@ -819,7 +849,9 @@ extern "C" void fast_cpu_prefilter_r11_w7(
         out_counts[qi] = c;
         o_row_off[(size_t)qi + 1] = o_row_off[(size_t)qi] + (i64)c;
     }
+    #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+    #endif
     for (i64 qi = 0; qi < Nq; ++qi) {
         i64 ui = orig_to_uniq[(size_t)qi];
         i32 c = u_cnt[(size_t)ui];
@@ -963,7 +995,7 @@ struct BandWalk {
 static bool band_path_block(const u8* q, const u8* t, int lt, const BandRows& scores,
                             int step, int aq, int at, int band, int go, int ge, int fs,
                             const i16* h, size_t pitch, int lo, int start, int high,
-                            BandWalk& walk, i32* dst) {
+                            BandWalk& walk, i32* dst, Path* matched) {
     const int reach = step == 1 ? 1 : 4;
     const int origin = start - reach;
     int& i = walk.i;
@@ -1005,6 +1037,7 @@ static bool band_path_block(const u8* q, const u8* t, int lt, const BandRows& sc
         else if (step == 3 && i - 4 >= lo && get(i - 4, j - 1) + sub - fs == v) jump = 4;
         if (jump) {
             ++dst[4];
+            if (matched) matched->push_back({i, t[j]});
             if (q[i] < 20 && q[i] == t[j]) ++dst[5]; else ++dst[6];
             if (jump != step) ++dst[8];
             i -= jump; --j;
@@ -1044,7 +1077,7 @@ template <bool Trace, int Step>
 __attribute__((target("avx2")))
 static int sw_band_prefix(const u8* q, int lq, const u8* t, int lt, const BandRows& scores,
                           int aq, int at, int band, int go, int ge, int fs,
-                          BandScratch& mem, i32* dst) {
+                          BandScratch& mem, i32* dst, Path* matched = nullptr) {
     // A valid anchor guarantees at least one nonempty row. Preserve the
     // original scalar behavior for out-of-grid anchors.
     if (lq <= 0 || lt <= 0) {
@@ -1190,7 +1223,7 @@ static int sw_band_prefix(const u8* q, int lq, const u8* t, int lt, const BandRo
         }
         if (walk.i >= start) {
             if (!band_path_block(q, t, lt, scores, Step, aq, at, band, go, ge, fs,
-                                 mem.h.data() + 1, pitch, lo, start, best, walk, dst)) return INT16_MAX;
+                                 mem.h.data() + 1, pitch, lo, start, best, walk, dst, matched)) return INT16_MAX;
             if (walk.i < lo || walk.j < 0) return walk.need ? INT16_MAX : best;
         }
         // Only the live block has been discarded. Restore its exact initial
@@ -1222,13 +1255,17 @@ extern "C" void fast_cpu_sw_b62_banded_batch(
     const bool vectorized = band_avx2_enabled(q_stride, half_band, go, ge, fs, stop_pen);
     const BandRows scores(vectorized ? stop_pen : 0);
 #endif
+    #ifdef _OPENMP
     #pragma omp parallel
+    #endif
     {
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
         BandScratch mem;
 #endif
         std::vector<i32> H_ring, F_ring;
+        #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 32)
+        #endif
         for (i64 k = 0; k < P; ++k) {
             i32 qi = pair_q[k], ti = pair_t[k];
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
@@ -1255,6 +1292,162 @@ extern "C" void fast_cpu_sw_b62_banded_batch(
     }
 }
 
+// Trace a row from either a packed output batch or the temporary profile of a
+// single query. Each thread owns its scratch space. Record only paired columns.
+struct TraceOne {
+    const i64* q_offsets;
+    const u8* q_aa_flat;
+    const i64* t_offsets;
+    const u8* t_aa_flat;
+    const int q_stride, half_band, go, ge, fs, stop_pen;
+    #if defined(PARALLAX_X86_RUNTIME_AVX2)
+    const bool vectorized = band_avx2_enabled(q_stride, half_band, go, ge, fs, stop_pen);
+    const BandRows scores{vectorized ? stop_pen : 0};
+    BandScratch mem{};
+    #endif
+    std::vector<u8> tr{};
+    std::vector<i32> H_ring{}, F_ring{};
+
+    void operator()(i32 qi, i32 ti, int aqp, int atp, i32* dst, Path* matched = nullptr) {
+        const int step = q_stride;
+        const int NEG = -1000000;
+        const int BW = 2 * half_band + 1;
+        const u8* q = q_aa_flat + q_offsets[qi];
+        int Lq = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+        const u8* t = t_aa_flat + t_offsets[ti];
+        int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+        if (vectorized) {
+            const int v = q_stride == 3
+                ? sw_band_prefix<true, 3>(q, Lq, t, Lt, scores, aqp, atp, half_band, go, ge, fs, mem, dst, matched)
+                : sw_band_prefix<true, 1>(q, Lq, t, Lt, scores, aqp, atp, half_band, go, ge, fs, mem, dst, matched);
+            if (v < INT16_MAX) return;
+            if (matched) matched->clear();
+        }
+#endif
+        if (Lq <= 0 || Lt <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; return; }
+        int i_lo = std::max(0, aqp - (atp + half_band) * step - step);
+        int i_hi = std::min(Lq - 1, aqp + (Lt - 1 - atp + half_band) * step + step);
+        int n_rows = i_hi - i_lo + 1;
+        if (n_rows <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; return; }
+
+        size_t need_tr = (size_t)n_rows * (size_t)BW;
+        if (tr.size() < need_tr) tr.resize(need_tr, 0);
+        std::memset(tr.data(), 0, need_tr);
+
+        i32 best = 0; int bi = i_lo, bj = 0;
+        {
+            size_t need_rf = (size_t)5 * (size_t)Lt;
+            if (H_ring.size() < need_rf) { H_ring.resize(need_rf, 0); F_ring.resize(need_rf, NEG); }
+            std::fill(H_ring.begin(), H_ring.begin() + need_rf, 0);
+            std::fill(F_ring.begin(), F_ring.begin() + need_rf, NEG);
+            int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
+
+            for (int i = i_lo; i <= i_hi; ++i) {
+                int diff = i - aqp;
+                int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
+                int j0_band = jc - half_band;
+                int jlo = std::max(0, j0_band);
+                int jhi = std::min(Lt - 1, jc + half_band);
+                int cur_slot = i % 5;
+                i32* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
+                i32* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
+                if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
+                    for (int z = prev_jlo[cur_slot]; z <= prev_jhi[cur_slot]; ++z) { Hc[z] = 0; Fc[z] = NEG; }
+                }
+                prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
+                if (jlo > jhi) continue;
+
+                u8 qa = q[i];
+                const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
+                const bool q_stop = (qa == 20);
+                const bool has_step = (i - step >= i_lo);
+                const bool has_m2 = (step == 3 && i - 2 >= i_lo);
+                const bool has_m4 = (step == 3 && i - 4 >= i_lo);
+                const i32* Hm_step = has_step ? (H_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
+                const i32* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
+                const i32* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
+                const i32* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
+                u8* trow = tr.data() + (size_t)(i - i_lo) * (size_t)BW;
+
+                i32 E = NEG; u8 e_ext = 0;
+                i32 prev_h_step = (has_step && jlo > 0) ? Hm_step[jlo - 1] : 0;
+                i32 prev_h2 = (has_m2 && jlo > 0) ? Hm2[jlo - 1] : 0;
+                i32 prev_h4 = (has_m4 && jlo > 0) ? Hm4[jlo - 1] : 0;
+
+                for (int j = jlo; j <= jhi; ++j) {
+                    u8 ta = t[j];
+                    int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
+                    i32 diag = prev_h_step + sub; u8 d_code = 1;
+                    if (Hm2) { i32 d2 = prev_h2 + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
+                    if (Hm4) { i32 d4 = prev_h4 + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
+                    i32 f_val = NEG; u8 f_ext = 0;
+                    if (Hm_step) {
+                        i32 fo = Hm_step[j] - go, fe = Fm_step[j] - ge;
+                        if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
+                    }
+                    Fc[j] = f_val;
+                    i32 h = 0; u8 h_code = 0;
+                    if (diag > h) { h = diag; h_code = d_code; }
+                    if (E > h) { h = E; h_code = 4; }
+                    if (f_val > h) { h = f_val; h_code = 5; }
+                    Hc[j] = h;
+                    trow[j - j0_band] = (u8)(h_code | (e_ext << 3) | (f_ext << 4));
+                    if (h > best) { best = h; bi = i; bj = j; }
+                    i32 eo = h - go, ee = E - ge;
+                    if (ee > eo) { E = ee; e_ext = 1; } else { E = eo; e_ext = 0; }
+                    prev_h_step = Hm_step ? Hm_step[j] : 0;
+                    prev_h2 = Hm2 ? Hm2[j] : 0;
+                    prev_h4 = Hm4 ? Hm4[j] : 0;
+                }
+            }
+        }
+        if (best <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; return; }
+        int ci = bi, cj = bj;
+        int q_start = ci, t_start = cj;
+        int alen = 0, n_id = 0, n_mis = 0, n_go = 0, n_fs = 0;
+        int mode = 0;
+        while (ci >= i_lo && cj >= 0) {
+            int diff = ci - aqp;
+            int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
+            int col = cj - (jc - half_band);
+            if (col < 0 || col >= BW) break;
+            u8 code = tr[(size_t)(ci - i_lo) * (size_t)BW + (size_t)col];
+            if (mode == 0) {
+                u8 hc = code & 7u;
+                if (hc == 0) break;
+                if (hc <= 3) {
+                    q_start = ci; t_start = cj; alen++;
+                    u8 qa_c = q[ci], ta_c = t[cj];
+                    if (matched) matched->push_back({ci, ta_c});
+                    if (qa_c < 20 && ta_c < 20 && qa_c == ta_c) n_id++;
+                    else n_mis++;
+                    if (hc == 2) { n_fs++; ci -= 2; }
+                    else if (hc == 3) { n_fs++; ci -= 4; }
+                    else { ci -= step; }
+                    cj -= 1;
+                } else if (hc == 4) { n_go++; mode = 1; }
+                else { n_go++; mode = 2; }
+            } else if (mode == 1) {
+                q_start = ci; t_start = cj; alen++;
+                bool ext = ((code >> 3) & 1u) != 0;
+                cj -= 1;
+                if (!ext) mode = 0;
+            } else {
+                q_start = ci; t_start = cj; alen++;
+                bool ext = ((code >> 4) & 1u) != 0;
+                ci -= step;
+                if (!ext) mode = 0;
+            }
+        }
+        dst[0] = q_start; dst[1] = bi;
+        dst[2] = t_start; dst[3] = bj;
+        dst[4] = alen;    dst[5] = n_id;
+        dst[6] = n_mis;   dst[7] = n_go;
+        dst[8] = n_fs;    dst[9] = best;
+    }
+};
+
 extern "C" void fast_cpu_sw_b62_banded_traceback(
     i64 P, const i32* pair_q, const i32* pair_t, const i32* pair_qpos, const i32* pair_tpos,
     const i64* q_offsets, const u8* q_aa_flat, int q_stride,
@@ -1262,156 +1455,16 @@ extern "C" void fast_cpu_sw_b62_banded_traceback(
     int half_band, int go, int ge, int fs, int stop_pen, i32* out_tb
 ) {
     if (P <= 0) return;
-    const int step = q_stride;
-    const int NEG = -1000000;
-    const int BW = 2 * half_band + 1;
-#if defined(PARALLAX_X86_RUNTIME_AVX2)
-    const bool vectorized = band_avx2_enabled(q_stride, half_band, go, ge, fs, stop_pen);
-    const BandRows scores(vectorized ? stop_pen : 0);
-#endif
+    #ifdef _OPENMP
     #pragma omp parallel
+    #endif
     {
-        std::vector<u8> tr;
-        std::vector<i32> H_ring, F_ring;
-#if defined(PARALLAX_X86_RUNTIME_AVX2)
-        BandScratch mem;
-#endif
+        TraceOne trace{q_offsets, q_aa_flat, t_offsets, t_aa_flat, q_stride, half_band, go, ge, fs, stop_pen};
+        #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 16)
+        #endif
         for (i64 k = 0; k < P; ++k) {
-            i32* dst = out_tb + k * 10;
-            i32 qi = pair_q[k], ti = pair_t[k];
-            const u8* q = q_aa_flat + q_offsets[qi];
-            int Lq = (int)(q_offsets[qi + 1] - q_offsets[qi]);
-            const u8* t = t_aa_flat + t_offsets[ti];
-            int Lt = (int)(t_offsets[ti + 1] - t_offsets[ti]);
-            int aqp = (int)pair_qpos[k], atp = (int)pair_tpos[k];
-#if defined(PARALLAX_X86_RUNTIME_AVX2)
-            if (vectorized) {
-                const int v = q_stride == 3
-                    ? sw_band_prefix<true, 3>(q, Lq, t, Lt, scores, aqp, atp, half_band, go, ge, fs, mem, dst)
-                    : sw_band_prefix<true, 1>(q, Lq, t, Lt, scores, aqp, atp, half_band, go, ge, fs, mem, dst);
-                if (v < INT16_MAX) continue;
-            }
-#endif
-            if (Lq <= 0 || Lt <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
-            int i_lo = std::max(0, aqp - (atp + half_band) * step - step);
-            int i_hi = std::min(Lq - 1, aqp + (Lt - 1 - atp + half_band) * step + step);
-            int n_rows = i_hi - i_lo + 1;
-            if (n_rows <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
-
-            size_t need_tr = (size_t)n_rows * (size_t)BW;
-            if (tr.size() < need_tr) tr.resize(need_tr, 0);
-            std::memset(tr.data(), 0, need_tr);
-
-            i32 best = 0; int bi = i_lo, bj = 0;
-            {
-                size_t need_rf = (size_t)5 * (size_t)Lt;
-                if (H_ring.size() < need_rf) { H_ring.resize(need_rf, 0); F_ring.resize(need_rf, NEG); }
-                std::fill(H_ring.begin(), H_ring.begin() + need_rf, 0);
-                std::fill(F_ring.begin(), F_ring.begin() + need_rf, NEG);
-                int prev_jlo[5] = {0,0,0,0,0}, prev_jhi[5] = {-1,-1,-1,-1,-1};
-
-                for (int i = i_lo; i <= i_hi; ++i) {
-                    int diff = i - aqp;
-                    int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
-                    int j0_band = jc - half_band;
-                    int jlo = std::max(0, j0_band);
-                    int jhi = std::min(Lt - 1, jc + half_band);
-                    int cur_slot = i % 5;
-                    i32* Hc = H_ring.data() + (size_t)cur_slot * (size_t)Lt;
-                    i32* Fc = F_ring.data() + (size_t)cur_slot * (size_t)Lt;
-                    if (prev_jlo[cur_slot] <= prev_jhi[cur_slot]) {
-                        for (int z = prev_jlo[cur_slot]; z <= prev_jhi[cur_slot]; ++z) { Hc[z] = 0; Fc[z] = NEG; }
-                    }
-                    prev_jlo[cur_slot] = jlo; prev_jhi[cur_slot] = jhi;
-                    if (jlo > jhi) continue;
-
-                    u8 qa = q[i];
-                    const int8_t* brow = (qa < 20) ? B62_I8[qa] : nullptr;
-                    const bool q_stop = (qa == 20);
-                    const bool has_step = (i - step >= i_lo);
-                    const bool has_m2 = (step == 3 && i - 2 >= i_lo);
-                    const bool has_m4 = (step == 3 && i - 4 >= i_lo);
-                    const i32* Hm_step = has_step ? (H_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
-                    const i32* Fm_step = has_step ? (F_ring.data() + (size_t)((i - step) % 5) * (size_t)Lt) : nullptr;
-                    const i32* Hm2 = has_m2 ? (H_ring.data() + (size_t)((i - 2) % 5) * (size_t)Lt) : nullptr;
-                    const i32* Hm4 = has_m4 ? (H_ring.data() + (size_t)((i - 4) % 5) * (size_t)Lt) : nullptr;
-                    u8* trow = tr.data() + (size_t)(i - i_lo) * (size_t)BW;
-
-                    i32 E = NEG; u8 e_ext = 0;
-                    i32 prev_h_step = (has_step && jlo > 0) ? Hm_step[jlo - 1] : 0;
-                    i32 prev_h2 = (has_m2 && jlo > 0) ? Hm2[jlo - 1] : 0;
-                    i32 prev_h4 = (has_m4 && jlo > 0) ? Hm4[jlo - 1] : 0;
-
-                    for (int j = jlo; j <= jhi; ++j) {
-                        u8 ta = t[j];
-                        int sub = (brow && ta < 20) ? (int)brow[ta] : ((q_stop || ta == 20) ? stop_pen : -1);
-                        i32 diag = prev_h_step + sub; u8 d_code = 1;
-                        if (Hm2) { i32 d2 = prev_h2 + sub - fs; if (d2 > diag) { diag = d2; d_code = 2; } }
-                        if (Hm4) { i32 d4 = prev_h4 + sub - fs; if (d4 > diag) { diag = d4; d_code = 3; } }
-                        i32 f_val = NEG; u8 f_ext = 0;
-                        if (Hm_step) {
-                            i32 fo = Hm_step[j] - go, fe = Fm_step[j] - ge;
-                            if (fe > fo) { f_val = fe; f_ext = 1; } else { f_val = fo; f_ext = 0; }
-                        }
-                        Fc[j] = f_val;
-                        i32 h = 0; u8 h_code = 0;
-                        if (diag > h) { h = diag; h_code = d_code; }
-                        if (E > h) { h = E; h_code = 4; }
-                        if (f_val > h) { h = f_val; h_code = 5; }
-                        Hc[j] = h;
-                        trow[j - j0_band] = (u8)(h_code | (e_ext << 3) | (f_ext << 4));
-                        if (h > best) { best = h; bi = i; bj = j; }
-                        i32 eo = h - go, ee = E - ge;
-                        if (ee > eo) { E = ee; e_ext = 1; } else { E = eo; e_ext = 0; }
-                        prev_h_step = Hm_step ? Hm_step[j] : 0;
-                        prev_h2 = Hm2 ? Hm2[j] : 0;
-                        prev_h4 = Hm4 ? Hm4[j] : 0;
-                    }
-                }
-            }
-            if (best <= 0) { for (int z = 0; z < 10; ++z) dst[z] = 0; continue; }
-            int ci = bi, cj = bj;
-            int q_start = ci, t_start = cj;
-            int alen = 0, n_id = 0, n_mis = 0, n_go = 0, n_fs = 0;
-            int mode = 0;
-            while (ci >= i_lo && cj >= 0) {
-                int diff = ci - aqp;
-                int jc = atp + ((diff >= 0) ? (diff / step) : ((diff - step + 1) / step));
-                int col = cj - (jc - half_band);
-                if (col < 0 || col >= BW) break;
-                u8 code = tr[(size_t)(ci - i_lo) * (size_t)BW + (size_t)col];
-                if (mode == 0) {
-                    u8 hc = code & 7u;
-                    if (hc == 0) break;
-                    if (hc <= 3) {
-                        q_start = ci; t_start = cj; alen++;
-                        u8 qa_c = q[ci], ta_c = t[cj];
-                        if (qa_c < 20 && ta_c < 20 && qa_c == ta_c) n_id++;
-                        else n_mis++;
-                        if (hc == 2) { n_fs++; ci -= 2; }
-                        else if (hc == 3) { n_fs++; ci -= 4; }
-                        else { ci -= step; }
-                        cj -= 1;
-                    } else if (hc == 4) { n_go++; mode = 1; }
-                    else { n_go++; mode = 2; }
-                } else if (mode == 1) {
-                    q_start = ci; t_start = cj; alen++;
-                    bool ext = ((code >> 3) & 1u) != 0;
-                    cj -= 1;
-                    if (!ext) mode = 0;
-                } else {
-                    q_start = ci; t_start = cj; alen++;
-                    bool ext = ((code >> 4) & 1u) != 0;
-                    ci -= step;
-                    if (!ext) mode = 0;
-                }
-            }
-            dst[0] = q_start; dst[1] = bi;
-            dst[2] = t_start; dst[3] = bj;
-            dst[4] = alen;    dst[5] = n_id;
-            dst[6] = n_mis;   dst[7] = n_go;
-            dst[8] = n_fs;    dst[9] = best;
+            trace(pair_q[k], pair_t[k], pair_qpos[k], pair_tpos[k], out_tb + k * 10);
         }
     }
 }
@@ -1604,12 +1657,16 @@ static void sw_b62_batch_impl(
     if (P <= 0) return;
     constexpr float HALFBIT_TO_NAT = 0.34657359027997264f;
     const bool use_avx2 = (force_scalar == 0) && cpu_supports_avx2_runtime();
+    #ifdef _OPENMP
     #pragma omp parallel
+    #endif
     {
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
         std::vector<i16> prof, H_ring, F_ring;
 #endif
+        #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 1)
+        #endif
         for (i64 k = 0; k < P; ++k) {
             i32 qi = pair_q[k], ti = pair_t[k];
             const u8* q = q_aa_flat + q_offsets[qi] + pair_q_off[k];
@@ -1723,7 +1780,9 @@ extern "C" void fast_cpu_b62_mgf_two_sided(
 
     // Step 1: Compact target AA frequency vectors PI_T[UT][20] (160 B/target — 44x smaller than 3D E_T!)
     std::vector<double> PI_T((size_t)UT * 20, 0.0);
+    #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+    #endif
     for (i64 u = 0; u < UT; ++u) {
         const i64 ti = uniq_t[u];
         const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
@@ -1747,7 +1806,9 @@ extern "C" void fast_cpu_b62_mgf_two_sided(
     // Step 2: Compact query AA frequency vectors PI_Q[UQ][20]
     std::vector<double> PI_Q((size_t)UQ * 20, 0.0);
     std::vector<u8> Q_OK((size_t)UQ, 0);
+    #ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+    #endif
     for (i64 uq = 0; uq < UQ; ++uq) {
         const i64 qs = q_offsets[uq_idx[uq]] + uq_off[uq];
         const i64 Lq = uq_len[uq];
@@ -1790,7 +1851,9 @@ extern "C" void fast_cpu_b62_mgf_two_sided(
         E_Q.resize((size_t)q_cnt_b * (size_t)G * 20);
 
         // E_Q[local_uq, g, b] = sum_a PI_Q[uq, a] * Eb[g, b, a]
+        #ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+        #endif
         for (i64 luq = 0; luq < q_cnt_b; ++luq) {
             const i64 uq = q0 + luq;
             if (!Q_OK[(size_t)uq]) continue;
@@ -1816,7 +1879,9 @@ extern "C" void fast_cpu_b62_mgf_two_sided(
         };
 
         // Exact 6-step convex binary search for the unique crossing M(g) > 1.0!
+        #ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+        #endif
         for (i64 idx = p0; idx < p1; ++idx) {
             const i64 k = pair_order[(size_t)idx];
             const i64 uq = pair_q_inv[k];
@@ -1854,6 +1919,1029 @@ extern "C" void fast_cpu_b62_mgf_two_sided(
                 }
             }
             out[k] = (float)(lam0 * std::max(0.05, lam_star / lam_ref));
+        }
+    }
+}
+
+// Exact keys: one common base plus each cyclic line of the seven-point
+// projective plane. Every pair of offsets in [1,7] occurs together once.
+// The context extends from -4 to +11 inclusive. A nibble carries a reduced
+// residue 0..10, or a side-specific sentinel (14 for query, 15 for target).
+// Observe the unique shortest line directly. Query the remaining six
+// lines using the inferred representative.
+namespace projective {
+constexpr u32 keys = 20 * 20 * 20 * 20;
+constexpr int lines[][3] = {{1, 2, 4}, {1, 3, 7}, {1, 5, 6}, {2, 3, 5}, {2, 6, 7}, {3, 4, 6}, {4, 5, 7}};
+static inline u64 mark_unknown(u64 x) { return x & (x << 1) & 0x8888888888888888ULL; }
+static inline u64 mark_equal(u64 x) {
+    constexpr u64 a = 0x7777777777777777ULL;
+    return ~(((x & a) + a) | x | a);
+}
+// At most twelve marks: no carry to an adjacent nibble. This works on
+// non-POPCNT CPUs without a helper call for every collision.
+static inline int tally(u64 marks) { return int(((marks >> 3) * 0x1111111111111111ULL) >> 60); }
+static inline u32 key4(const u8* p, int a, int b, int c) {
+    const u32 x = p[0], y = p[a], z = p[b], w = p[c];
+    if (std::max({x, y, z, w}) >= 20)
+        return keys;
+    return ((x * 20 + y) * 20 + z) * 20 + w;
+}
+static inline u64 ctx_roll(u64 x, const u8* p, i64 pos, int n, u8 pad) {
+    const u8 aa = pos >= 0 && pos < n ? p[pos] : (u8)21;
+    return (x >> 4) | ((u64)(aa < 20 ? AA_TO_R11_20[aa] : pad) << 60);
+}
+static inline u64 ctx_first(const u8* p, int n, u8 pad) {
+    u64 x = 0;
+    for (int i = -5; i < 11; ++i)
+        x = ctx_roll(x, p, i, n, pad);
+    return x;
+}
+} // namespace projective
+
+// Stable sequence fingerprints used only to order ties between equal
+// ungapped scores. Equal fingerprints are disambiguated by the caller.
+extern "C" void fast_cpu_tie_codes(i64 n, const i64* off, const u8* aa, u64* codes) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (i64 i = 0; i < n; ++i) {
+        u64 s = 1;
+        for (i64 j = off[i]; j < off[i + 1]; ++j)
+            s = s * 257 + aa[j] + 1;
+        codes[i] = s;
+    }
+}
+
+extern "C" void fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u8* q_aa_flat, int q_stride,
+                                            i64 Nt, const i64* t_offsets, const u8* t_aa_flat, int first_shape,
+                                            int n_shapes, int min_ungap, int xdrop, int top_k, const u32* tie,
+                                            const double* target_starts, const double* eligible,
+                                            double ungapped_rate, const double* assoc, double survival,
+                                            i32* out_t_idx, i16* out_scores, i32* out_qpos, i32* out_tpos,
+                                            i32* out_counts) {
+    using namespace projective;
+    if (Nq <= 0 || Nt <= 0 || top_k <= 0) {
+        if (out_counts && Nq > 0)
+            std::fill_n(out_counts, Nq, 0);
+        return;
+    }
+    int n_threads = 1;
+#ifdef _OPENMP
+    n_threads = omp_get_max_threads();
+#endif
+
+    int8_t b62_32[1024];
+    for (int a = 0; a < 32; ++a) {
+        int aa = (a < 22) ? a : 21;
+        for (int b = 0; b < 32; ++b) {
+            int bb = (b < 22) ? b : 21;
+            b62_32[(a << 5) | b] =
+                (aa < 20 && bb < 20) ? B62_I8[aa][bb] : ((aa == 20 || bb == 20) ? (int8_t)-4 : (int8_t)-1);
+        }
+    }
+
+    const int n_fr = (q_stride == 3) ? 3 : 1;
+    const i64 Nf = Nq * n_fr;
+    std::vector<i64> f_off((size_t)(Nf + 1), 0);
+    int max_flen = 0;
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        int qlen = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+        if (n_fr == 1) {
+            f_off[(size_t)(qi + 1)] = f_off[(size_t)qi] + qlen;
+            if (qlen > max_flen)
+                max_flen = qlen;
+        } else {
+            for (int f = 0; f < 3; ++f) {
+                int fl = (qlen > f) ? ((qlen - f + 2) / 3) : 0;
+                f_off[(size_t)(qi * 3 + f + 1)] = f_off[(size_t)(qi * 3 + f)] + fl;
+                if (fl > max_flen)
+                    max_flen = fl;
+            }
+        }
+    }
+    const i64 tot_f_aa = f_off[(size_t)Nf];
+    std::vector<u8> f_aa((size_t)tot_f_aa);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        const u8* qa = q_aa_flat + q_offsets[qi];
+        int qlen = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+        if (n_fr == 1) {
+            i64 d0 = f_off[(size_t)qi];
+            for (int p = 0; p < qlen; ++p) {
+                u8 a = qa[p];
+                f_aa[(size_t)(d0 + p)] = (a < 22u) ? a : (u8)21u;
+            }
+        } else {
+            for (int f = 0; f < 3; ++f) {
+                i64 d0 = f_off[(size_t)(qi * 3 + f)];
+                int fl = (int)(f_off[(size_t)(qi * 3 + f + 1)] - d0);
+                for (int a = 0; a < fl; ++a) {
+                    u8 c = qa[f + a * 3];
+                    f_aa[(size_t)(d0 + a)] = (c < 22u) ? c : (u8)21u;
+                }
+            }
+        }
+    }
+
+    struct Cand {
+        i32 t_idx;
+        i16 score;
+        i32 q_pos;
+        i32 t_pos;
+    };
+    auto cmp_cand = [tie](const Cand& a, const Cand& b) {
+        if (a.score != b.score)
+            return a.score > b.score;
+        return tie[a.t_idx] < tie[b.t_idx];
+    };
+    std::vector<std::vector<Cand>> global_cands((size_t)Nq);
+    for (i64 qi = 0; qi < Nq; ++qi)
+        global_cands[(size_t)qi].reserve((size_t)std::min(top_k, 64));
+    std::vector<i16> kth_thr((size_t)Nq, (i16)min_ungap);
+
+    // A homolog emits residues conditional on their positions in the query.
+    // The null permits the *same* composition but erases order: draw a source
+    // position uniformly, then emit from the very same transition kernel.
+    double trans[20][20], within[20]{};
+    for (int i = 0; i < 20; ++i) {
+        double norm = 0;
+        for (int j = 0; j < 20; ++j) {
+            trans[i][j] = AA_BG_20_F32[j] * std::exp(ungapped_rate * B62_I8[i][j]);
+            norm += trans[i][j];
+        }
+        for (int j = 0; j < 20; ++j) {
+            trans[i][j] /= norm;
+            if (AA_TO_R11_20[i] == AA_TO_R11_20[j])
+                within[i] += trans[i][j];
+        }
+    }
+    // Four nibble positions encode the key. The other twelve contribute
+    // a pair (missing, equal) with missing+equal <= 12. Its 91 possible
+    // states need no score quantization: store the exact ordering.
+    struct Law {
+        double gain[20], lattice[91], expected, attainable;
+        u8 gate[13][13];
+        int rank(double v) const { return (int)(std::lower_bound(lattice, lattice + 91, v) - lattice); }
+    };
+    std::vector<Law> laws(Nf);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (i64 r = 0; r < Nf; r++) {
+        int counts[20]{}, n = 0;
+        for (i64 i = f_off[r]; i < f_off[r + 1]; ++i) {
+            int x = f_aa[i];
+            if (x < 20) {
+                ++counts[x];
+                ++n;
+            }
+        }
+        if (!n)
+            continue;
+        auto& law = laws[r];
+        double mean[20]{}, match = 0., collision = 0.;
+        for (int i = 0; i < 20; ++i) {
+            double p = double(counts[i]) / n;
+            match += p * within[i];
+            for (int j = 0; j < 20; ++j)
+                mean[j] += p * trans[i][j];
+        }
+        for (int i = 0; i < 20; ++i) {
+            law.gain[i] = std::log(trans[i][i] / mean[i]);
+            double p = double(counts[i]) / n;
+            for (int j = 0; j < 20; ++j)
+                if (AA_TO_R11_20[i] == AA_TO_R11_20[j])
+                    collision += p * mean[j];
+        }
+        double l1 = match > collision ? std::log(match / collision) : 0.;
+        double l0 = match > collision ? std::log((1. - match) / (1. - collision)) : 0.;
+        law.expected = match * l1 + (1. - match) * l0;
+        law.attainable = l1;
+        int k = 0;
+        for (int m = 0; m <= 12; ++m)
+            for (int h = 0; h <= 12 - m; ++h)
+                law.lattice[k++] = l1 * h + l0 * (12 - m - h);
+        std::sort(law.lattice, law.lattice + 91);
+        for (int m = 0; m <= 12; ++m)
+            for (int h = 0; h <= 12 - m; ++h)
+                law.gate[m][h] = (u8)law.rank(l1 * h + l0 * (12 - m - h));
+    }
+    std::vector<double> prior(tot_f_aa, 0.);
+    if (n_fr == 3) {
+        // Marginalize all stop-free placements containing each codon and
+        // the observed evidence for shared ancestry. Normalize per nucleotide.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 8)
+#endif
+        for (i64 qi = 0; qi < Nq; qi += 2) {
+            const int n = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+            if (qi + 1 >= Nq || n != q_offsets[qi + 2] - q_offsets[qi + 1])
+                continue;
+            std::vector<double> mx((size_t)n + 2, -INFINITY), tot((size_t)n + 2, 0);
+            const double ls = std::log(survival);
+            auto step_log_orf = [&](double v) -> double {
+                if (!std::isfinite(v))
+                    return ls;
+                return ls + (v > 0.0 ? (v + std::log1p(std::exp(-v))) : std::log1p(std::exp(v)));
+            };
+            for (int s = 0; s < 2; ++s)
+                for (int ph = 0; ph < 3; ++ph) {
+                    auto d = f_off[(qi + s) * 3 + ph];
+                    int m = (int)(f_off[(qi + s) * 3 + ph + 1] - d);
+                    double l = -INFINITY, r = -INFINITY;
+                    for (int k = 0; k < m; ++k) {
+                        l = f_aa[d + k] < 20 ? step_log_orf(l) : -INFINITY;
+                        prior[d + k] = l;
+                    }
+                    for (int k = m - 1; k >= 0; --k) {
+                        r = f_aa[d + k] < 20 ? step_log_orf(r) : -INFINITY;
+                        if (!std::isfinite(r))
+                            continue;
+                        int at = ph + 3 * k, i = s ? n - 1 - at : at;
+                        double a = (prior[d + k] + r - ls) +
+                                   (assoc ? assoc[q_offsets[qi + s] + at] : 0.);
+                        prior[d + k] = a;
+                        for (int j = i; j < i + 3; ++j) {
+                            if (a > mx[j]) {
+                                tot[j] = tot[j] * std::exp(mx[j] - a) + 1;
+                                mx[j] = a;
+                            } else
+                                tot[j] += std::exp(a - mx[j]);
+                        }
+                    }
+                }
+            for (int i = 0; i < n + 2; ++i)
+                if (tot[i] > 0)
+                    mx[i] += std::log(tot[i]);
+            for (int s = 0; s < 2; ++s)
+                for (int ph = 0; ph < 3; ++ph) {
+                    auto d = f_off[(qi + s) * 3 + ph];
+                    int m = (int)(f_off[(qi + s) * 3 + ph + 1] - d);
+                    for (int k = 0; k < m; ++k) {
+                        if (f_aa[d + k] >= 20)
+                            continue;
+                        int i = s ? n - 1 - (ph + 3 * k) : ph + 3 * k;
+                        double b = std::min({mx[i], mx[i + 1], mx[i + 2]});
+                        prior[d + k] +=
+                            std::log((std::exp(b - mx[i]) + std::exp(b - mx[i + 1]) + std::exp(b - mx[i + 2])) /
+                                     3) -
+                            b;
+                    }
+                }
+        }
+    }
+
+    constexpr int N_BINS = 64;
+    struct Info {
+        u64 ctx;
+        u32 fi, pos;
+    };
+    struct Probe {
+        u64 ctx;
+        u32 j, key;
+    };
+    struct ThrWork {
+        std::vector<i32> seen_t, best_qp, best_tp;
+        std::vector<i16> best_s;
+        std::vector<u32> touched;
+        std::vector<Probe> rows;
+        std::vector<std::pair<u32, Cand>> bins[N_BINS];
+    };
+    std::vector<ThrWork> twork(n_threads);
+    for (auto& s : twork) {
+        s.seen_t.assign(Nq, -1);
+        s.best_s.resize(Nq);
+        s.best_qp.resize(Nq);
+        s.best_tp.resize(Nq);
+    }
+    std::vector<u64> qwords(tot_f_aa);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (i64 r = 0; r < Nf; r++) {
+        i64 d = f_off[r];
+        const u8* p = f_aa.data() + d;
+        int n = (int)(f_off[r + 1] - d);
+        if (n < 5)
+            continue;
+        u64 ctx = ctx_first(p, n, 14);
+        for (int i = 0; i < n - 4; ++i) {
+            ctx = ctx_roll(ctx, p, (i64)i + 11, n, 14);
+            qwords[d + i] = ctx;
+        }
+    }
+    // Target length opportunities are global; partitioning the same
+    // index must not affect any projection, even at an exact threshold.
+    const double* rem = target_starts;
+    std::vector<double> placement((size_t)max_flen + 1);
+    // One extra key slot for a position containing unknowns, plus the
+    // usual exclusive end pointer. Unknown positions are never posted.
+    std::vector<u32> next(keys + 2, 0);
+    std::vector<Info> hot(tot_f_aa);
+    constexpr int line_count = sizeof(lines) / sizeof(lines[0]);
+    for (int sh = std::max(0, first_shape); sh < std::clamp(n_shapes, 1, line_count); ++sh) {
+        const int a = lines[sh][0], b = lines[sh][1], c = lines[sh][2];
+        // A segment of length l has m-l+1 query starts, rem[l] target
+        // starts, and l-c subwindows long enough for this projection.
+        double D = 0, H = 0, C = 0, J = 0;
+        for (int l = c + 1; l <= max_flen; ++l) {
+            H += rem[l];
+            D += H;
+            J += (l - c) * rem[l];
+            C += J;
+            placement[l] = D > 0 ? std::log(((l - c) * rem[c + 1] / eligible[c + 1]) * (D / C)) : 0.;
+        }
+        const int sb = 4 * (4 + a), sc2 = 4 * (4 + b), sd = 4 * (4 + c);
+        const u64 omit = (15ULL << 16) | (15ULL << sb) | (15ULL << sc2) | (15ULL << sd);
+        std::fill(next.begin(), next.end(), 0);
+        for (i64 r = 0; r < Nf; r++) {
+            const u8* p = f_aa.data() + f_off[r];
+            int n = (int)(f_off[r + 1] - f_off[r]);
+            for (int i = 0; i < n - c; ++i)
+                ++next[key4(p + i, a, b, c) + 1];
+        }
+        for (u32 x = 1; x <= keys; ++x)
+            next[x] += next[x - 1];
+        std::vector<u32> curs(next);
+        for (i64 r = 0; r < Nf; r++) {
+            i64 d = f_off[r];
+            const u8* p = f_aa.data() + d;
+            int n = (int)(f_off[r + 1] - d);
+            for (int i = 0; i < n - c; ++i) {
+                u32 key = key4(p + i, a, b, c);
+                if (key == keys)
+                    continue;
+                const auto& law = laws[r];
+                const double* gain = law.gain;
+                const double extra =
+                    gain[p[i]] + gain[p[i + a]] + gain[p[i + b]] + gain[p[i + c]] - placement[n];
+                const int valid = 12 - tally(mark_unknown(qwords[d + i]));
+                // The first projection observes real alignments. For a
+                // prediction, require enough information in expectation
+                // (the relative entropy) before materializing that key.
+                const double available = first_shape ? law.expected : law.attainable;
+                if (prior[d + i] + extra + valid * available < 0)
+                    continue;
+                u32 rk = law.rank(-prior[d + i] - extra);
+                u32 h = 0;
+                while ((int)h <= valid && law.gate[12 - valid][h] < rk)
+                    ++h;
+                // Reuse three of the four identical nibbles. The likelihood
+                // cutoff for a complete target is just a population count.
+                const u64 tag = (u64(h) << 16) | (u64(rk & 15) << sb) | (u64(rk >> 4) << sc2);
+                u32 x = curs[key]++;
+                hot[x] = {(qwords[d + i] & ~omit) | tag, (u32)r, (u32)i};
+            }
+        }
+        constexpr i64 T_CHUNK = 32768;
+        for (i64 t_lo = 0; t_lo < Nt; t_lo += T_CHUNK) {
+            i64 t_hi = std::min(Nt, t_lo + T_CHUNK);
+            for (auto& tw : twork)
+                for (auto& bin : tw.bins)
+                    bin.clear();
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+            {
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                auto& tw = twork[tid];
+                auto& rows = tw.rows;
+                auto& touched = tw.touched;
+                std::fill(tw.seen_t.begin(), tw.seen_t.end(), -1);
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+                for (i64 ti = t_lo; ti < t_hi; ++ti) {
+                    const u8* t = t_aa_flat + t_offsets[ti];
+                    int n = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+                    if (n < 5)
+                        continue;
+                    rows.clear();
+                    touched.clear();
+                    rows.reserve(n);
+                    u64 ctx = ctx_first(t, n, 15);
+                    for (int j = 0; j < n - c; ++j) {
+                        ctx = ctx_roll(ctx, t, (i64)j + 11, n, 15);
+                        u32 key = key4(t + j, a, b, c);
+                        if (key == keys)
+                            continue;
+                        if (next[key] == curs[key])
+                            continue;
+                        __builtin_prefetch(hot.data() + next[key]);
+                        rows.push_back({ctx, (u32)j, key});
+                    }
+                    for (const auto& row : rows) {
+                        const u32 j = row.j, k = row.key;
+                        const u64 mask = mark_unknown(row.ctx);
+                        auto extend = [&](Info v) {
+                            u32 fi = v.fi, qi = n_fr == 1 ? fi : fi / 3;
+                            int fp = (int)v.pos;
+                            int fl = (int)(f_off[fi + 1] - f_off[fi]);
+                            const u8* p = f_aa.data() + f_off[fi];
+                            int end_tp;
+                            int sc = ungapped_xdrop_s1_end(p, fl, fp, t, n, j, c + 1, xdrop, b62_32, end_tp);
+                            if (sc < kth_thr[qi])
+                                return;
+                            i16 s = (i16)std::min(32767, sc);
+                            int qp = fp * n_fr + (int)(fi % n_fr);
+                            if (tw.seen_t[qi] != ti) {
+                                tw.seen_t[qi] = (i32)ti;
+                                touched.push_back(qi);
+                            } else if (s < tw.best_s[qi] ||
+                                       (s == tw.best_s[qi] &&
+                                        (qp > tw.best_qp[qi] ||
+                                         (qp == tw.best_qp[qi] && (int)j >= tw.best_tp[qi]))))
+                                return;
+                            tw.best_s[qi] = s;
+                            tw.best_qp[qi] = qp;
+                            tw.best_tp[qi] = (i32)j;
+                        };
+                        if (mask == 0) {
+                            for (u32 i = next[k]; i < curs[k]; ++i) {
+                                const u64 word = hot[i].ctx;
+                                const int eq = tally(mark_equal((word ^ row.ctx) | omit));
+                                if (eq >= (int)((word >> 16) & 15))
+                                    extend(hot[i]);
+                            }
+                        } else {
+                            for (u32 i = next[k]; i < curs[k]; ++i) {
+                                const u64 word = hot[i].ctx;
+                                const int eq = tally(mark_equal((word ^ row.ctx) | omit));
+                                const int missing = tally(mask | (mark_unknown(word) & ~omit));
+                                const u32 need = (u32)(((word >> sb) & 15) | (((word >> sc2) & 15) << 4));
+                                if (laws[hot[i].fi].gate[missing][eq] >= need)
+                                    extend(hot[i]);
+                            }
+                        }
+                    }
+                    for (u32 qi : touched) {
+                        tw.bins[qi & (N_BINS - 1)].push_back(
+                            {qi, {(i32)ti, tw.best_s[qi], tw.best_qp[qi], tw.best_tp[qi]}});
+                    }
+                }
+            }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+            for (int b = 0; b < N_BINS; ++b) {
+                for (int t = 0; t < n_threads; ++t)
+                    for (const auto& kv : twork[t].bins[b])
+                        global_cands[kv.first].push_back(kv.second);
+                for (i64 qi = b; qi < Nq; qi += N_BINS) {
+                    auto& vec = global_cands[(size_t)qi];
+                    if (vec.empty())
+                        continue;
+                    std::sort(vec.begin(), vec.end(), [](const Cand& x, const Cand& y) {
+                        if (x.t_idx != y.t_idx)
+                            return x.t_idx < y.t_idx;
+                        if (x.score != y.score)
+                            return x.score > y.score;
+                        if (x.q_pos != y.q_pos)
+                            return x.q_pos < y.q_pos;
+                        return x.t_pos < y.t_pos;
+                    });
+                    size_t w_u = 0;
+                    for (size_t r_u = 0; r_u < vec.size(); ++r_u) {
+                        if (w_u == 0 || vec[r_u].t_idx != vec[w_u - 1].t_idx)
+                            vec[w_u++] = vec[r_u];
+                    }
+                    vec.resize(w_u);
+                    if ((int)vec.size() >= top_k) {
+                        if ((int)vec.size() > top_k) {
+                            std::nth_element(vec.begin(), vec.begin() + top_k, vec.end(), cmp_cand);
+                            vec.resize((size_t)top_k);
+                        }
+                        i16 min_sc = vec[0].score;
+                        for (int k = 1; k < top_k; ++k)
+                            if (vec[(size_t)k].score < min_sc)
+                                min_sc = vec[(size_t)k].score;
+                        if (min_sc > kth_thr[(size_t)qi])
+                            kth_thr[(size_t)qi] = min_sc;
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<i64> row_off((size_t)Nq + 1, 0);
+    for (i64 qi = 0; qi < Nq; ++qi)
+        row_off[(size_t)qi + 1] =
+            row_off[(size_t)qi] + (i64)std::min(global_cands[(size_t)qi].size(), (size_t)top_k);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 32)
+#endif
+    for (i64 qi = 0; qi < Nq; ++qi) {
+        auto& vec = global_cands[(size_t)qi];
+        int cnt = (int)vec.size();
+        if (cnt > top_k) {
+            std::nth_element(vec.begin(), vec.begin() + top_k, vec.end(), cmp_cand);
+            vec.resize((size_t)top_k);
+            cnt = top_k;
+        }
+        std::sort(vec.begin(), vec.end(), cmp_cand);
+        out_counts[qi] = cnt;
+        i32* dst_t = out_t_idx + row_off[(size_t)qi];
+        i16* dst_s = out_scores + row_off[(size_t)qi];
+        i32* dst_p = out_qpos + row_off[(size_t)qi];
+        i32* dst_tp = out_tpos + row_off[(size_t)qi];
+        for (int k = 0; k < cnt; ++k) {
+            dst_t[k] = vec[(size_t)k].t_idx;
+            dst_s[k] = vec[(size_t)k].score;
+            dst_p[k] = vec[(size_t)k].q_pos;
+            dst_tp[k] = vec[(size_t)k].t_pos;
+        }
+    }
+}
+
+// Column likelihoods under a reversible shared ancestor. Every tested target
+// and all its identical copies are withheld. At no point can the profile see
+// targets retrieved for a different input sequence, strand or contig window.
+struct PosteriorColumn {
+    double odds[20]{};
+    size_t observed = 0;
+};
+
+extern "C" void fast_cpu_peer_delta(i64 ns, const i64* starts, const i32* pt, const i32* qp, const i32* tp,
+                                    const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
+                                    int band, int go, int ge, int fs, int stop_pen, const double* model,
+                                    const double* weight, double* result) {
+    const double* root = model;
+    const double* lr = model + 400;
+    const double* pair = model + 800;
+    const double* lpi = model + 1200;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        TraceOne trace{qo, qa, to, ta, stride, band, go, ge, fs, stop_pen};
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+        for (i64 s = 0; s < ns; ++s) {
+            const i64 first = starts[s], stop = starts[s + 1];
+            if (first == stop)
+                continue;
+            std::fill(result + 2 * first, result + 2 * stop, 0.0);
+            if (stop == first + 1 ||
+                std::none_of(weight + first, weight + stop, [](double w) { return w > 0; }))
+                continue;
+            const u8* q = qa + qo[s];
+            std::vector<PosteriorColumn> count((size_t)(qo[s + 1] - qo[s]));
+            std::vector<Path> path(stop - first);
+            std::vector<i64> unique(stop - first);
+            std::vector<double> dose(stop - first, 0.0);
+            std::unordered_map<std::string_view, i64> seen;
+            // Trace only the potential donors first. Identical sequences have
+            // the same best anchor and path; give that observation one vote.
+            bool any = false;
+            for (i64 k = first; k < stop; ++k) {
+                const i64 id = k - first;
+                const i64 length = to[pt[k] + 1] - to[pt[k]];
+                const u8* t = ta + to[pt[k]];
+                auto hit = seen.emplace(std::string_view((const char*)t, length), k);
+                unique[id] = hit.first->second;
+                if (!hit.second || weight[k] <= 0)
+                    continue;
+                i32 dst[10]{};
+                trace((i32)s, pt[k], qp[k], tp[k], dst, &path[id]);
+                // An exact copy supplies no information beyond the query.
+                if (dst[5] == (int)path[id].size())
+                    continue;
+                any = true;
+                dose[id] = weight[k];
+                for (auto p : path[id]) {
+                    if (q[p.i] >= 20 || p.a >= 20)
+                        continue;
+                    auto& c = count[p.i];
+                    ++c.observed;
+                    for (int j = 0; j < 20; ++j)
+                        c.odds[j] += weight[k] * lr[20 * p.a + j];
+                }
+            }
+            if (!any)
+                continue;
+            for (i64 k = first; k < stop; ++k) {
+                const i64 id = k - first;
+                double* out = result + 2 * k;
+                if (unique[id] != k) {
+                    std::copy_n(result + 2 * unique[id], 2, out);
+                    continue;
+                }
+                if (weight[k] <= 0) {
+                    i32 dst[10]{};
+                    trace((i32)s, pt[k], qp[k], tp[k], dst, &path[id]);
+                }
+                const double self = dose[id];
+                for (auto p : path[id]) {
+                    const int x = q[p.i], y = p.a;
+                    if (x >= 20 || y >= 20)
+                        continue;
+                    const auto& c = count[p.i];
+                    if (c.observed == (size_t)(self > 0))
+                        continue;
+                    // Posterior over the ancestor using only the other sequences.
+                    double post[20], mx = -INFINITY;
+                    for (int j = 0; j < 20; ++j) {
+                        post[j] = lpi[j] + c.odds[j] - self * lr[20 * y + j];
+                        mx = std::max(mx, post[j]);
+                    }
+                    double sx = 0, sy = 0, xy = 0, sum = 0;
+                    for (int j = 0; j < 20; ++j) {
+                        const double z = std::exp(post[j] - mx);
+                        const double u = z * root[20 * x + j], v = root[20 * y + j];
+                        sx += u;
+                        sy += z * v;
+                        xy += u * v;
+                        sum += z;
+                    }
+                    // Posterior odds of one ancestry vs independent donors,
+                    // before either tested residue enters. One denominator per
+                    // possible unrelated endpoint, relative to the direct pair.
+                    const double ev = mx + std::log(sum);
+                    const double r = ev >= 0 ? 1 / (1 + std::exp(-ev)) : std::exp(ev) / (1 + std::exp(ev));
+                    const double direct = pair[20 * x + y];
+                    out[0] += std::log1p(r * (xy / (sx * direct) - 1));
+                    out[1] += std::log1p(r * (xy / (sy * direct) - 1));
+                }
+            }
+        }
+    }
+}
+
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+// A stripe only needs the positive parts of E,F: gaps cannot raise a score.
+// Represent H in [0,255-bias], where bias offsets the minimum substitution.
+// If saturation could change a score, discard this pass and widen.
+struct ByteStripe {
+    std::vector<u8> state, prof;
+    std::vector<i16> wide_prof, wide_h, wide_f;
+};
+struct ByteMatrix {
+    u8 lut[22][32] = {};
+    static constexpr int bias = 4;
+    ByteMatrix() {
+        for (int a = 0; a < 22; ++a)
+            for (int b = 0; b < 22; ++b) {
+                const int s = (a < 20 && b < 20) ? B62_I8[a][b] : ((a == 20 || b == 20) ? -4 : -1);
+                lut[a][b] = (u8)(bias + s);
+            }
+    }
+};
+__attribute__((target("avx2"))) static inline __m256i first_byte(__m256i v) {
+    return _mm256_alignr_epi8(v, _mm256_permute2x128_si256(v, v, 0x08), 15);
+}
+__attribute__((target("avx2"))) static inline __m256i bytes_load(const u8* p) {
+    return _mm256_loadu_si256((const __m256i*)p);
+}
+__attribute__((target("avx2"))) static inline void bytes_put(u8* p, __m256i a) {
+    _mm256_storeu_si256((__m256i*)p, a);
+}
+__attribute__((target("avx2"))) static void bytes_plan(ByteStripe& mem, const ByteMatrix& mat, const u8* t,
+                                                       int nt, bool rev_t) {
+    const size_t blocks = ((size_t)nt + 31) / 32;
+    const size_t w = blocks * 32;
+    if (mem.prof.size() < 22 * w)
+        mem.prof.resize(22 * w);
+    for (size_t b = 0; b < blocks; ++b) {
+        u8 letter[32];
+        for (size_t l = 0; l < 32; ++l) {
+            const size_t j = l * blocks + b;
+            letter[l] = j < (size_t)nt ? std::min<u8>(t[rev_t ? nt - 1 - j : j], 21) : 21;
+        }
+        const __m256i v = bytes_load(letter);
+        const __m256i high = _mm256_cmpgt_epi8(v, _mm256_set1_epi8(15));
+        for (size_t a = 0; a < 22; ++a) {
+            __m256i r = bytes_load(mat.lut[a]);
+            __m256i lo = _mm256_shuffle_epi8(_mm256_permute2x128_si256(r, r, 0x00), v);
+            __m256i hi = _mm256_shuffle_epi8(_mm256_permute2x128_si256(r, r, 0x11), v);
+            bytes_put(mem.prof.data() + a * w + 32 * b, _mm256_blendv_epi8(lo, hi, high));
+        }
+    }
+}
+
+template <int S>
+__attribute__((target("avx2"))) static int bytes_run(ByteStripe& mem, const u8* q, int nq, const u8* t, int nt,
+                                                     bool rev_t, int go, int ge, int fs, int stop) {
+    if (nq <= 0 || nt <= 0)
+        return 0;
+    constexpr int rows = S == 1 ? 2 : 5;
+    const size_t w = ((size_t)nt + 31) / 32 * 32;
+    const size_t size = (rows + S) * w;
+    if (mem.state.size() < size)
+        mem.state.resize(size);
+    std::memset(mem.state.data(), 0, size);
+    const __m256i op = _mm256_set1_epi8((char)go), ex = _mm256_set1_epi8((char)ge);
+    const __m256i sl = _mm256_set1_epi8((char)fs), bias = _mm256_set1_epi8(ByteMatrix::bias);
+    const bool bounded = stop > 0 && stop <= 255 - ByteMatrix::bias;
+    const __m256i limit = _mm256_set1_epi8((char)(bounded ? stop - 1 : 0));
+    __m256i best = _mm256_setzero_si256();
+    for (int i = 0; i < nq; ++i) {
+        u8* cur = mem.state.data() + ((size_t)i % rows) * w;
+        u8* gap = mem.state.data() + (rows + (size_t)i % S) * w;
+        const u8* old = mem.state.data() + (((size_t)i + rows - S) % rows) * w;
+        const u8* left = mem.state.data() + (((size_t)i + 3) % rows) * w;
+        const u8* right = mem.state.data() + (((size_t)i + 1) % rows) * w;
+        const u8* sub = mem.prof.data() + std::min<int>(q[i], 21) * w;
+        __m256i d = bytes_load(old + w - 32);
+        if constexpr (S == 3)
+            d = _mm256_max_epu8(
+                d,
+                _mm256_subs_epu8(_mm256_max_epu8(bytes_load(left + w - 32), bytes_load(right + w - 32)), sl));
+        d = first_byte(d);
+        __m256i e = _mm256_setzero_si256();
+        for (size_t j = 0; j < w; j += 32) {
+            const __m256i top = bytes_load(old + j);
+            const __m256i f =
+                _mm256_max_epu8(_mm256_subs_epu8(top, op), _mm256_subs_epu8(bytes_load(gap + j), ex));
+            bytes_put(gap + j, f);
+            const __m256i x = _mm256_subs_epu8(_mm256_adds_epu8(d, bytes_load(sub + j)), bias);
+            __m256i h = _mm256_max_epu8(x, f);
+            bytes_put(cur + j, _mm256_max_epu8(h, e));
+            best = _mm256_max_epu8(best, h);
+            e = _mm256_max_epu8(_mm256_subs_epu8(h, op), _mm256_subs_epu8(e, ex));
+            d = top;
+            if constexpr (S == 3)
+                d = _mm256_max_epu8(
+                    top, _mm256_subs_epu8(_mm256_max_epu8(bytes_load(left + j), bytes_load(right + j)), sl));
+        }
+        // No gap extension can improve `best`. Carry E across physical stripes
+        // until it cannot improve H or the next E anywhere in the stripe.
+        for (int round = 1; round < 32; ++round) {
+            e = first_byte(e);
+            size_t j = 0;
+            for (; j < w; j += 32) {
+                __m256i h = bytes_load(cur + j);
+                __m256i more = _mm256_subs_epu8(e, _mm256_subs_epu8(h, op));
+                if (_mm256_testz_si256(more, more))
+                    break;
+                bytes_put(cur + j, _mm256_max_epu8(h, e));
+                e = _mm256_subs_epu8(e, ex);
+            }
+            if (j < w)
+                break;
+        }
+        if (bounded) {
+            const __m256i high = _mm256_subs_epu8(best, limit);
+            if (!_mm256_testz_si256(high, high))
+                return stop;
+        }
+    }
+    u8 a[32];
+    bytes_put(a, best);
+    const int r = *std::max_element(a, a + 32);
+    if (r < 255 - ByteMatrix::bias)
+        return r;
+    return sw_b62_striped_avx2_one(q, nq, S, t, nt, rev_t, go, ge, fs, -4, stop, mem.wide_prof, mem.wide_h,
+                                   mem.wide_f);
+}
+#endif
+
+// Return both full reverse controls in strand-major order. The early stop
+// is shared: saturation of either score can prove the pair cannot pass.
+extern "C" void fast_cpu_sw_b62_reflected_stop(i64 n, const i32* pq, const i32* pt, const i32* po,
+                                               const i32* pl, const i64* qo, const u8* qa, int step,
+                                               const i64* to, const u8* ta, int rt, int go, int ge, int fs,
+                                               int stop_pen, int force, const i32* stops, float* scores) {
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+    const ByteMatrix mat;
+    const bool use = !force && cpu_supports_avx2_runtime() && stop_pen == -4 && ge > 0 && go >= ge &&
+                     go <= 255 && fs >= 0 && fs <= 255;
+#else
+    (void)force;
+#endif
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+        ByteStripe mem;
+#endif
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+        for (i64 k = 0; k < n; ++k) {
+            const int it = pt[k], lt = (int)(to[it + 1] - to[it]), lq = pl[k];
+            const u8* t = ta + to[it];
+            const int stop = stops ? stops[k] : 0;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+            if (use)
+                bytes_plan(mem, mat, t, lt, rt != 0);
+#endif
+            for (int rev = 0; rev < (step == 3 ? 2 : 1); ++rev) {
+                const int s = pq[k] ^ rev;
+                const u8* q = qa + (rev ? qo[s + 1] - po[k] - lq : qo[s] + po[k]);
+                int best = -1;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+                if (use)
+                    best = step == 3 ? bytes_run<3>(mem, q, lq, t, lt, rt != 0, go, ge, fs, stop)
+                                     : bytes_run<1>(mem, q, lq, t, lt, rt != 0, go, ge, fs, stop);
+#endif
+                if (best < 0)
+                    best = sw_b62_scalar_one(q, lq, step, t, lt, rt != 0, go, ge, fs, stop_pen, stop);
+                scores[k + n * rev] = best * 0.34657359027997264f;
+            }
+        }
+    }
+}
+
+// The competing explanations must refer to the same locus. Charge dependence
+// only for the amino acids that supplied substitution scores, not for other
+// phases or unaligned flanking repeats. Use paired columns from the actual
+// bounded traceback, not a second heuristic selection of frame or region.
+extern "C" void fast_cpu_local_alignment(i64 n, const i32* pq, const i32* pt, const i32* qp, const i32* tp,
+                                         const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
+                                         int band, int go, int ge, int fs, int stop_pen, float* scores,
+                                         double* dependence, i32* offset, i32* span, i32* alignments) {
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        TraceOne trace{qo, qa, to, ta, stride, band, go, ge, fs, stop_pen};
+        Path path;
+        std::vector<u8> aa;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+        for (i64 k = 0; k < n; ++k) {
+            const int s = pq[k];
+            const u8* q = qa + qo[s];
+            i32* dst = alignments + 10 * k;
+            std::fill_n(dst, 10, 0);
+            path.clear();
+            trace(s, pt[k], qp[k], tp[k], dst, &path);
+            offset[k] = dst[0];
+            span[k] = dst[1] - dst[0] + 1;
+            scores[k] = dst[9] * 0.34657359027997264f;
+            // Dependence describes the unaltered sequence, not a selected
+            // gapped traceback. A deletion or phase slip can hide the true
+            // repeat lag. Average the variance of each raw in-phase process
+            // over exactly the fraction of substitutions supplied by it.
+            int occup[3]{};
+            for (auto p : path)
+                ++occup[(p.i - dst[0]) % stride];
+            double variance = 0.;
+            for (int r = 0; r < stride; ++r) {
+                if (!occup[r])
+                    continue;
+                aa.clear();
+                for (i64 i = (i64)dst[0] + r; i <= dst[1]; i += stride)
+                    aa.push_back(q[i]);
+                variance += occup[r] * aa_dependence::tau_aa_fn<true>(aa.data(), (i64)aa.size(), 1, 20);
+            }
+            dependence[k] = path.empty() ? 1 : variance / path.size();
+        }
+    }
+}
+
+// Both inputs are packed in descending score and canonical target order.
+// A candidate can occur in both: retain only the first (the direct
+// observation if both scores tie). Empty rows require no special handling.
+extern "C" void fast_cpu_merge_anchors(i64 n, int k, const u32* tie, const i32* at, const i16* as,
+                                       const i32* aq, const i32* ap, const i32* ac, const i32* bt,
+                                       const i16* bs, const i32* bq, const i32* bp, const i32* bc, i32* ot,
+                                       i16* os, i32* oq, i32* op, i32* oc) {
+    if (n <= 0 || k <= 0)
+        return;
+    std::vector<i64> astart((size_t)n + 1), bstart((size_t)n + 1);
+    for (i64 i = 0; i < n; ++i) {
+        astart[i + 1] = astart[i] + ac[i];
+        bstart[i + 1] = bstart[i] + bc[i];
+    }
+    size_t buckets = 1;
+    while (buckets < 2 * (size_t)k)
+        buckets *= 2;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        std::vector<i32> seen(buckets);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (i64 i = 0; i < n; ++i) {
+            i64 a = astart[i], b = bstart[i], r = i * k;
+            const i64 ea = astart[i + 1], eb = bstart[i + 1];
+            std::fill(seen.begin(), seen.end(), -1);
+            while (r < (i + 1) * k && (a < ea || b < eb)) {
+                bool first =
+                    b == eb || (a < ea && (as[a] > bs[b] || (as[a] == bs[b] && tie[at[a]] <= tie[bt[b]])));
+                i64 j = first ? a++ : b++;
+                i32 t = first ? at[j] : bt[j];
+                size_t slot = ((u32)t * 2654435761u) & (buckets - 1);
+                while (seen[slot] != -1 && seen[slot] != t)
+                    slot = (slot + 1) & (buckets - 1);
+                if (seen[slot] == t)
+                    continue;
+                seen[slot] = t;
+                ot[r] = t;
+                os[r] = first ? as[j] : bs[j];
+                oq[r] = first ? aq[j] : bq[j];
+                op[r] = first ? ap[j] : bp[j];
+                ++r;
+            }
+            oc[i] = (i32)(r - i * k);
+        }
+    }
+    i64 dest = 0;
+    for (i64 i = 0; i < n; ++i) {
+        auto compact = [&](auto* x) {
+            if (dest != i * k)
+                std::memmove(x + dest, x + i * k, (size_t)oc[i] * sizeof(*x));
+        };
+        compact(ot);
+        compact(os);
+        compact(oq);
+        compact(op);
+        dest += oc[i];
+    }
+}
+
+// Compact the requested records from one physical block for global scoring.
+extern "C" void fast_cpu_gather_targets(i64 n, i64 base, const i32* rows, const i64* src, const u8* aa,
+                                        const i64* out, u8* dest) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (i64 i = 0; i < n; ++i) {
+        const i64 t = rows[i] - base;
+        std::memcpy(dest + out[i], aa + src[t], (size_t)(src[t + 1] - src[t]));
+    }
+}
+
+// Return a search representative only. Never alter a residue in the input.
+extern "C" void fast_cpu_projection_posterior(i64 ns, const i64* starts, const i32* pt, const i32* qp,
+                                              const i32* tp, const i64* qo, const u8* qa, int stride,
+                                              const i64* to, const u8* ta, int band, int go, int ge, int fs,
+                                              int stop_pen, const double* model, const double* weights,
+                                              u8* surrogate, double* association) {
+    const double* lr = model + 400;
+    const double* lpi = model + 1200;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        TraceOne trace{qo, qa, to, ta, stride, band, go, ge, fs, stop_pen};
+        Path path;
+        std::vector<PosteriorColumn> count;
+        std::unordered_map<std::string_view, bool> seen;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+        for (i64 s = 0; s < ns; ++s) {
+            if (starts[s] == starts[s + 1])
+                continue;
+            const u8* q = qa + qo[s];
+            int ql = (int)(qo[s + 1] - qo[s]);
+            count.assign((size_t)ql, PosteriorColumn{});
+            seen.clear();
+        for (i64 k = starts[s]; k < starts[s + 1]; ++k) {
+            if (weights[k] <= 0)
+                continue;
+            const u8* t = ta + to[pt[k]];
+            const int tl = (int)(to[pt[k] + 1] - to[pt[k]]);
+            if (!seen.emplace(std::string_view((const char*)t, tl), true).second)
+                continue;
+            i32 dst[10]{};
+            path.clear();
+            trace((int)s, pt[k], qp[k], tp[k], dst, &path);
+            if (dst[5] == (int)path.size())
+                continue;
+            for (auto p : path) {
+                int a = p.i, b = p.a;
+                if (q[a] >= 20 || b >= 20)
+                    continue;
+                auto& c = count[a];
+                ++c.observed;
+                for (int z = 0; z < 20; ++z)
+                    c.odds[z] += weights[k] * lr[20 * b + z];
+            }
+        }
+        for (int col = 0; col < ql; ++col) {
+            const auto& c = count[col];
+            if (!c.observed)
+                continue;
+            int x = q[col], which = x;
+            double mx = -INFINITY, terms[20];
+            for (int z = 0; z < 20; ++z) {
+                terms[z] = lpi[z] + c.odds[z] + lr[20 * x + z];
+                if (terms[z] > mx) {
+                    mx = terms[z];
+                    which = z;
+                }
+            }
+            double sum = 0;
+            for (double a : terms)
+                sum += std::exp(a - mx);
+            surrogate[qo[s] + col] = (u8)which;
+            const double ev = mx + std::log(sum);
+            association[qo[s] + col] = std::max(0., ev) + std::log1p(std::exp(-std::abs(ev))) - std::log(2.);
+        }
         }
     }
 }

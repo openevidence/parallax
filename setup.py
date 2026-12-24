@@ -149,6 +149,7 @@ def _make_extensions() -> list[Extension]:
         Extension(
             name="parallax._native.libparallax_arrays",
             sources=["src/parallax/csrc/host_arrays.cpp"],
+            depends=["src/parallax/csrc/aa_dependence.hpp"],
             language="c++",
             extra_compile_args=compile_args + ["-fno-fast-math", "-ffp-contract=off"],
             extra_link_args=link_args,
@@ -156,6 +157,7 @@ def _make_extensions() -> list[Extension]:
         Extension(
             name="parallax._native.libparallax_seqcpu",
             sources=["src/parallax/csrc/parallax_seqcpu.cpp"],
+            depends=["src/parallax/csrc/aa_dependence.hpp"],
             language="c++",
             extra_compile_args=compile_args + ["-fno-fast-math", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"] + (["-Wno-unknown-pragmas"] if sys.platform == "darwin" else []),
             extra_link_args=link_args,

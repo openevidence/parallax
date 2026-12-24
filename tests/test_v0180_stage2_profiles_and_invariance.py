@@ -103,9 +103,9 @@ def test_sentinel_20_oob_safety_across_cpu_and_numba_kernels():
     rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
 
     # 1. C++ comp_bias & Numba comp_bias
-    b_cpp = ha_comp_bias(qo, q_aa, q_3di, tb_mod.MAT3DI_NATS, 20, 0.95, 1)
+    b_cpp = ha_comp_bias(qo, q_aa, q_3di, tb_mod.MAT3DI_NATS, q_stride=1)
     assert np.all(b_cpp == 0.0)
-    b_nb = dp_mod.compute_3di_comp_bias_cpu(qo, q_aa, q_3di, tb_mod.MAT3DI_NATS, 20, 0.95, 1)
+    b_nb = dp_mod.compute_3di_comp_bias_cpu(qo, q_aa, q_3di, tb_mod.MAT3DI_NATS, q_stride=1)
     assert np.all(b_nb == 0.0)
 
     # 2. CPU DP (int16 AVX/scalar + fp32 scalar) with t_3di == 20 & q_3di == 20
@@ -335,7 +335,8 @@ def test_sentinel_20_numba_python_bounds_checked_zero_oob():
     s1 = pf_mod._ungapped_diag_dual_numba.py_func(q_aa, q3, al, bi, Lq, 5, 1, t_aa, t3 % 20, tbi, True, Lt, 5, b32, m32)
     s2 = pf_mod._ungapped_diag_dual_numba.py_func(q_aa, q3 % 20, al, bi, Lq, 5, 1, t_aa, t3, tbi, True, Lt, 5, b32, m32)
     assert np.isfinite(s1) and np.isfinite(s2)
-    tb_o = dp_mod.compute_target_3di_bias_u8.py_func(to, t_aa, t3, m32)
+    _, _mu_g, _hw_g = dp_mod.derive_3di_ka_equilibrium(m32)
+    tb_o = dp_mod._comp_target_bias_u8_nb.py_func(to, t_aa, t3, m32, _mu_g, float(dp_mod._COMP_BIAS_PRIOR_MASS), _hw_g)
     assert tb_o.shape == (Lt,)
     sc = dp_mod.fsw3_score_pair_numba.py_func(q_aa, q3, al, bi, t_aa, t3, tr, tbi, rvq_cb, b32, m32, 3.8, 0.55, 4.2, -1.8, False, 1, q_prof, ones8)
     assert np.isfinite(sc)

@@ -17,7 +17,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 4; }
+extern "C" i32 parallax_arrays_abi_version() { return 5; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -33,9 +33,14 @@ extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* comple
 }
 
 template <bool target>
-static void comp_bias(i64 n, const i64* offsets, const u8* aa, const u8* states,
-                      const float* mat, i64 half, double scale, int step, void* result) {
+static void comp_bias(
+    i64 n, const i64* offsets, const u8* aa, const u8* states,
+    const float* mat, const double* pi0, double mu_glob, const i8* q_prof, int has_prof,
+    double inv_prof_scale, double alpha0, i64 half, int step, void* result
+) {
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 si = 0; si < n; ++si) {
         const i64 start = offsets[si], length = offsets[si + 1] - start;
         if (length < (step == 1 ? 6 : 15)) continue;
@@ -45,28 +50,53 @@ static void comp_bias(i64 n, const i64* offsets, const u8* aa, const u8* states,
             for (i64 i = 0; i < count; ++i) {
                 const i64 pos = start + ph + step * i;
                 if (aa[pos] >= 20) continue;
-                const int x = (int)(states[pos] & 31u);
+                const int x = target ? (states[pos] & 31) : (int)states[pos];
                 if (x >= 20) continue;
                 double s = 0.0;
                 i64 used = 0;
                 const i64 begin = max(i64(0), i - half), end = min(count, i + half + 1);
-                for (i64 k = begin; k < end; ++k) {
-                    if (k == i) continue;
-                    const i64 at = start + ph + step * k;
-                    if (aa[at] >= 20) continue;
-                    const int y = (int)(states[at] & 31u);
-                    if (y >= 20) continue;
-                    s += mat[20 * x + y];
-                    ++used;
-                }
-                if (used < 4) continue;
-                const double excess = s / double(used) - (-0.60);
-                if (excess > 0.0) {
-                    if constexpr (target) {
-                        const double val = std::nearbyint(scale * excess * 50.0);
-                        static_cast<u8*>(result)[pos] = (u8)min(255.0, val);
-                    } else {
-                        static_cast<float*>(result)[pos] = (float)(scale * excess);
+                if (!target && has_prof && q_prof != nullptr) {
+                    const i8* qp = q_prof + pos * 20;
+                    for (i64 k = begin; k < end; ++k) {
+                        if (k == i) continue;
+                        const i64 at = start + ph + step * k;
+                        if (aa[at] >= 20) continue;
+                        const int y = (int)states[at];
+                        if (y < 20) {
+                            s += (double)qp[y] * inv_prof_scale;
+                            ++used;
+                        }
+                    }
+                    if (used < 4) continue;
+                    double row_bg = 0.0;
+                    for (int b = 0; b < 20; ++b) row_bg += pi0[b] * ((double)qp[b] * inv_prof_scale);
+                    const double mu0 = (row_bg > mu_glob) ? row_bg : mu_glob;
+                    const double excess = s / double(used) - mu0;
+                    if (excess > 1e-12) {
+                        const double shrink = double(used) / (double(used) + alpha0);
+                        static_cast<float*>(result)[pos] = (float)(shrink * excess);
+                    }
+                } else {
+                    for (i64 k = begin; k < end; ++k) {
+                        if (k == i) continue;
+                        const i64 at = start + ph + step * k;
+                        if (aa[at] >= 20) continue;
+                        const int y = target ? (states[at] & 31) : (int)states[at];
+                        if (y < 20) {
+                            s += (double)mat[20 * x + y];
+                            ++used;
+                        }
+                    }
+                    if (used < 4) continue;
+                    const double excess = s / double(used) - mu_glob;
+                    if (excess > 1e-12) {
+                        const double shrink = double(used) / (double(used) + alpha0);
+                        if constexpr (target) {
+                            const double val = std::nearbyint(shrink * excess * 50.0);
+                            static_cast<u8*>(result)[pos] = (u8)min(255.0, val);
+                        } else {
+                            static_cast<float*>(result)[pos] = (float)(shrink * excess);
+                        }
                     }
                 }
             }
@@ -74,220 +104,26 @@ static void comp_bias(i64 n, const i64* offsets, const u8* aa, const u8* states,
     }
 }
 
-extern "C" void comp_bias_batch(i64 n, const i64* offsets, const u8* aa, const u8* states,
-                                const float* mat, i64 half, double scale, int step, int target,
-                                void* result) {
-    if (target) comp_bias<true>(n, offsets, aa, states, mat, half, scale, 1, result);
-    else comp_bias<false>(n, offsets, aa, states, mat, half, scale, step, result);
+extern "C" void comp_bias_batch(
+    i64 n, const i64* offsets, const u8* aa, const u8* states,
+    const float* mat, const double* pi0, double mu_glob, const i8* q_prof, int has_prof,
+    double inv_prof_scale, double alpha0, i64 half, int step, int target, void* result
+) {
+    if (target) comp_bias<true>(n, offsets, aa, states, mat, pi0, mu_glob, nullptr, 0, inv_prof_scale, alpha0, half, 1, result);
+    else comp_bias<false>(n, offsets, aa, states, mat, pi0, mu_glob, q_prof, has_prof, inv_prof_scale, alpha0, half, step, result);
 }
 
-static inline void fft_radix2_inplace_cpp(double* re, double* im, i64 n, bool invert) {
-    i64 j = 0;
-    for (i64 i = 1; i < n; ++i) {
-        i64 bit = n >> 1;
-        while (j & bit) {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if (i < j) {
-            std::swap(re[i], re[j]);
-            std::swap(im[i], im[j]);
-        }
-    }
-    const double pi_c = 3.141592653589793238462643383279502884;
-    const double sign = invert ? 1.0 : -1.0;
-    for (i64 len = 2; len <= n; len <<= 1) {
-        const i64 half = len >> 1;
-        const double ang = sign * (2.0 * pi_c / double(len));
-        const double wlen_r = std::cos(ang);
-        const double wlen_i = std::sin(ang);
-        for (i64 i = 0; i < n; i += len) {
-            double wr = 1.0, wi = 0.0;
-            for (i64 k = 0; k < half; ++k) {
-                const i64 u_idx = i + k, v_idx = u_idx + half;
-                const double ur = re[u_idx], ui = im[u_idx];
-                const double vr = re[v_idx] * wr - im[v_idx] * wi;
-                const double vi = re[v_idx] * wi + im[v_idx] * wr;
-                re[u_idx] = ur + vr; im[u_idx] = ui + vi;
-                re[v_idx] = ur - vr; im[v_idx] = ui - vi;
-                const double nwr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = nwr;
-            }
-        }
-    }
-    if (invert) {
-        const double inv_n = 1.0 / double(n);
-        for (i64 i = 0; i < n; ++i) {
-            re[i] *= inv_n;
-            im[i] *= inv_n;
-        }
-    }
-}
-
-static inline double tau_aa_fn(const u8* aa, i64 length, int step, int n_alpha) {
-    if (length < (step == 1 ? 4 : 9)) return 1.0;
-    const double f_alpha = double(n_alpha > 1 ? n_alpha : 20);
-    const double p_u = 1.0 / f_alpha;
-    double top = 1.0;
-    for (int ph = 0; ph < step; ++ph) {
-        const i64 n_tot = (step > 1) ? ((length - ph + step - 1) / step) : length;
-        if (n_tot < 4) continue;
-        double cnt[20] = {};
-        double n = 0.0;
-        for (i64 i = 0; i < n_tot; ++i) {
-            const u8 a = aa[ph + i * step];
-            if (a < 20) {
-                cnt[a] += 1.0;
-                n += 1.0;
-            }
-        }
-        if (n < 4.0) continue;
-
-        double pi_hat[20];
-        double s2_num = 0.0, sum_pi2 = 0.0, sum_pi3 = 0.0;
-        for (int a = 0; a < 20; ++a) {
-            const double ca = cnt[a];
-            s2_num += ca * (ca - 1.0);
-            const double pa = ca / n;
-            pi_hat[a] = pa;
-            const double pa2 = pa * pa;
-            sum_pi2 += pa2;
-            sum_pi3 += pa2 * pa;
-        }
-        const double s2_hat = s2_num / (n * (n - 1.0));
-        const double delta_c = (s2_hat > p_u) ? (s2_hat - p_u) : 0.0;
-        const double one_m_s2 = (s2_hat < 1.0) ? (1.0 - s2_hat) : 0.0;
-        const double var_c = (2.0 * p_u * (1.0 - p_u)) / (n * (n - 1.0)) + (4.0 * delta_c * one_m_s2) / n;
-        const double dc2 = delta_c * delta_c;
-        const double w_c = dc2 / (dc2 + var_c + 1e-30);
-        const double norm_dc = delta_c / (1.0 - p_u);
-        const double tau_comp = 1.0 + (f_alpha - 1.0) * w_c * (norm_dc * norm_dc);
-
-        const double s0 = 1.0 - sum_pi2;
-        if (s0 <= 1e-9) {
-            top = max(top, tau_comp);
-            continue;
-        }
-        const double gamma0 = n * s0;
-        double v_pair = sum_pi2 - 2.0 * sum_pi3 + sum_pi2 * sum_pi2;
-        if (v_pair < 1e-12) v_pair = 1e-12;
-
-        std::vector<double> C((size_t)n_tot, 0.0);
-        std::vector<double> P((size_t)n_tot, 0.0);
-        C[0] = gamma0;
-        P[0] = n;
-
-        if (n_tot <= 256) {
-            for (i64 k = 1; k < n_tot; ++k) {
-                double pairs = 0.0, ip_sum = 0.0;
-                for (i64 i = 0; i < n_tot - k; ++i) {
-                    const u8 a1 = aa[ph + i * step], a2 = aa[ph + (i + k) * step];
-                    if (a1 < 20 && a2 < 20) {
-                        pairs += 1.0;
-                        ip_sum += ((a1 == a2) ? 1.0 : 0.0) - pi_hat[a1] - pi_hat[a2] + sum_pi2;
-                    }
-                }
-                C[(size_t)k] = ip_sum;
-                P[(size_t)k] = pairs;
-            }
-        } else {
-            i64 n_fft = 1;
-            while (n_fft < 2 * n_tot) n_fft <<= 1;
-            std::vector<double> acc_re((size_t)n_fft, 0.0), acc_im((size_t)n_fft, 0.0);
-            std::vector<double> buf_re((size_t)n_fft, 0.0), buf_im((size_t)n_fft, 0.0);
-            for (int c = 0; c < 10; ++c) {
-                const int a_ev = 2 * c, a_od = 2 * c + 1;
-                const double p_ev = pi_hat[a_ev], p_od = pi_hat[a_od];
-                for (i64 i = 0; i < n_tot; ++i) {
-                    const u8 u = aa[ph + i * step];
-                    if (u < 20) {
-                        buf_re[(size_t)i] = ((u == a_ev) ? 1.0 : 0.0) - p_ev;
-                        buf_im[(size_t)i] = ((u == a_od) ? 1.0 : 0.0) - p_od;
-                    } else {
-                        buf_re[(size_t)i] = 0.0;
-                        buf_im[(size_t)i] = 0.0;
-                    }
-                }
-                std::fill(buf_re.begin() + n_tot, buf_re.end(), 0.0);
-                std::fill(buf_im.begin() + n_tot, buf_im.end(), 0.0);
-                fft_radix2_inplace_cpp(buf_re.data(), buf_im.data(), n_fft, false);
-                for (i64 f = 0; f < n_fft; ++f) {
-                    acc_re[(size_t)f] += buf_re[(size_t)f] * buf_re[(size_t)f] + buf_im[(size_t)f] * buf_im[(size_t)f];
-                }
-            }
-            fft_radix2_inplace_cpp(acc_re.data(), acc_im.data(), n_fft, true);
-            for (i64 k = 1; k < n_tot; ++k) C[(size_t)k] = acc_re[(size_t)k];
-
-            for (i64 i = 0; i < n_tot; ++i) {
-                buf_re[(size_t)i] = (aa[ph + i * step] < 20) ? 1.0 : 0.0;
-                buf_im[(size_t)i] = 0.0;
-            }
-            std::fill(buf_re.begin() + n_tot, buf_re.end(), 0.0);
-            std::fill(buf_im.begin() + n_tot, buf_im.end(), 0.0);
-            fft_radix2_inplace_cpp(buf_re.data(), buf_im.data(), n_fft, false);
-            for (i64 f = 0; f < n_fft; ++f) {
-                buf_re[(size_t)f] = buf_re[(size_t)f] * buf_re[(size_t)f] + buf_im[(size_t)f] * buf_im[(size_t)f];
-                buf_im[(size_t)f] = 0.0;
-            }
-            fft_radix2_inplace_cpp(buf_re.data(), buf_im.data(), n_fft, true);
-            for (i64 k = 1; k < n_tot; ++k) P[(size_t)k] = std::floor(buf_re[(size_t)k] + 0.5);
-        }
-
-        const double ev_mult = max(1.0, 2.0 * std::log(n));
-        double best_rep = 0.0;
-        for (i64 d = 1; d < n_tot - 1; ++d) {
-            const double pd = P[(size_t)d];
-            const double cd = C[(size_t)d];
-            if (pd < 2.0 || cd <= 0.0) continue;
-            const double n_sub = n / double(d);
-            if (n_sub < 2.0) break;
-            double rd = cd / (pd * s0);
-            if (rd > 1.0) rd = 1.0;
-            const double var_rd = ev_mult * v_pair / (pd * s0 * s0);
-            const double r2 = rd * rd;
-            const double rho_bound_d = n_sub / (n_sub + 1.0);
-            double rho_d = rd * r2 / (r2 + var_rd);
-            if (rho_d > rho_bound_d) rho_d = rho_bound_d;
-            const double om = 1.0 - rho_d * rho_d;
-            const double alpha_d = (4.0 * rho_d * rho_d) / (om * om);
-            const double max_m_real = double(n_tot - 1) / double(d);
-            const double B_d = min(max_m_real, std::cbrt(1.5 * n_sub * alpha_d));
-            if (B_d <= 1e-6) continue;
-            const i64 M_d = min((n_tot - 1) / d, (i64)B_d + 1);
-            double acc_g = 0.0, var_acc = 0.0;
-            for (i64 m_step = 1; m_step <= M_d; ++m_step) {
-                const double w = 1.0 - double(m_step) / (B_d + 1.0);
-                if (w > 0.0) {
-                    const i64 lag = m_step * d;
-                    const double pl = P[(size_t)lag];
-                    if (pl >= 1.0) {
-                        const double coef = 2.0 * w / gamma0;
-                        acc_g += coef * C[(size_t)lag];
-                        var_acc += (coef * coef) * pl * v_pair;
-                    }
-                }
-            }
-            if (acc_g > 0.0) {
-                const double var_eff = ev_mult * var_acc;
-                const double a2 = acc_g * acc_g;
-                const double rep_d = acc_g * a2 / (a2 + var_eff);
-                if (rep_d > best_rep) best_rep = rep_d;
-            }
-        }
-        top = max(top, tau_comp + best_rep);
-    }
-    return top;
-}
+#include "aa_dependence.hpp"
 
 extern "C" void tau_batch(i64 n, const i64* offsets, const u8* aa, const i32* si,
                           const i32* off, const i32* length, int step, int n_alpha, float* out) {
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 i = 0; i < n; ++i) {
         const i64 begin = si ? offsets[si[i]] + off[i] : offsets[i];
         const i64 len = si ? length[i] : offsets[i + 1] - begin;
-        out[i] = (float)tau_aa_fn(aa + begin, len, step, n_alpha);
+        out[i] = (float)aa_dependence::tau_aa_fn(aa + begin, len, step, n_alpha);
     }
 }
 
@@ -314,7 +150,9 @@ extern "C" void area_batch(i64 n, const i32* q, const i32* t, const i32* lens, c
     const double s = protein ? 1.0 : 2.0, inv = 1.0 / max(1e-6, h);
     N = max(1.0, N);
     nt = max(i64(1), nt);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 k = 0; k < n; ++k) {
         const int qi = protein ? q[k] : (q[k] >> 1), ti = t[k];
         const double ql = lens[qi], tl = (double)(offsets[ti + 1] - offsets[ti]);
@@ -352,7 +190,9 @@ extern "C" void survivors_v11(i64 n, const i64* nom, const i32* t, const i32* wi
     const double bonf = joint ? max(1.0, min(3.0, m_eff)) : 1.0;
     const double bit_pen = joint ? (std::log(bonf) * inv_ln2) : 0.0;
     const double lk = std::log(max(1e-30, cal[1])), lj = std::log(max(1e-30, cal[6]));
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 i = 0; i < n; ++i) {
         const i64 k = nom[i], ti = t[k];
         const double q = (double)width[k], N = (double)(offsets[ti + 1] - offsets[ti]);
@@ -469,7 +309,9 @@ extern "C" void evo_mgf_two_sided_cpp(
 
     // Step 1: Precompute target E_T[u, g, a] (contiguous in a=0..19 for SIMD!) with ZERO exp() calls!
     std::vector<double> E_T((size_t)UT * G * 20);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 32)
+#endif
     for (i64 u = 0; u < UT; ++u) {
         const i64 ti = uniq_t[u];
         const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
@@ -529,7 +371,9 @@ extern "C" void evo_mgf_two_sided_cpp(
     // Step 2: Precompute PI_Q[uq, a] ONCE per unique query window!
     std::vector<double> PI_Q((size_t)UQ * 20, 0.0);
     std::vector<u8> Q_OK((size_t)UQ, 0);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 uq = 0; uq < UQ; ++uq) {
         const i64 qs = q_offsets[uq_idx[uq]] + uq_off[uq];
         const i64 Lq = uq_len[uq];
@@ -551,7 +395,9 @@ extern "C" void evo_mgf_two_sided_cpp(
     }
 
     // Step 3: Solve exact G-point quadratic root per pair in parallel OpenMP!
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 k = 0; k < P; ++k) {
         const i64 uq = pair_q_inv[k];
         if (!Q_OK[uq]) { out[k] = (float)lam0; continue; }
@@ -678,7 +524,9 @@ extern "C" void joint_mgf_two_sided_cpp(
     // Step 1: Precompute target E_Ta[u, g, a] and P_T3[u, g, a] with ZERO exp() calls!
     std::vector<double> E_Ta((size_t)UT * G * 20);
     std::vector<double> P_T3((size_t)UT * G * 20);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 32)
+#endif
     for (i64 u = 0; u < UT; ++u) {
         const i64 ti = uniq_t[u];
         const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
@@ -747,7 +595,9 @@ extern "C" void joint_mgf_two_sided_cpp(
     std::vector<u8> Q_OK((size_t)UQ, 0);
     const double qb_mult = has_tb ? 0.5 : 1.0;
     const i64 step_p = is_protein ? 1 : 3;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 16)
+#endif
     for (i64 uq = 0; uq < UQ; ++uq) {
         const i64 qs = q_offsets[uq_idx[uq]] + uq_off[uq];
         const i64 Lq = uq_len[uq];
@@ -805,7 +655,9 @@ extern "C" void joint_mgf_two_sided_cpp(
     }
 
     // Step 3: Solve exact G-point quadratic root per pair in parallel OpenMP!
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 k = 0; k < P; ++k) {
         const i64 uq = pair_q_inv[k];
         if (!Q_OK[uq]) { out[k] = 1.0f; continue; }
@@ -919,7 +771,9 @@ extern "C" void tau_3di_pairs_cpp(
     }
     std::vector<double> RQ((size_t)UQ * global_kmax, 0.0);
     std::vector<double> RT((size_t)UT * global_kmax, 0.0);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 uq = 0; uq < UQ; ++uq) {
         if (q_kmax[uq] > 0) {
             const uint32_t raw_l = (uint32_t)uq_len[uq];
@@ -945,7 +799,9 @@ extern "C" void tau_3di_pairs_cpp(
             }
         }
     }
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 ut = 0; ut < UT; ++ut) {
         if (t_kmax[ut] > 0) {
             const i64 ti = uniq_t[ut];
@@ -953,7 +809,9 @@ extern "C" void tau_3di_pairs_cpp(
             seq_rho_lags_nw(t_3di_flat, ts, Lt, 1, t_kmax[ut], RT.data() + (size_t)ut * global_kmax);
         }
     }
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 k = 0; k < P; ++k) {
         const i64 uq = pair_q_inv[k], ut = pair_t_inv[k];
         const int n_min = min(q_nres[uq], t_nres[ut]);
@@ -1025,7 +883,9 @@ extern "C" void evo_mgf_prescreen_cpp(
         }
     }
     std::vector<double> E_T((size_t)UT * n_ck * 20);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 32)
+#endif
     for (i64 u = 0; u < UT; ++u) {
         const i64 ti = uniq_t[u];
         const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
@@ -1080,7 +940,9 @@ extern "C" void evo_mgf_prescreen_cpp(
     }
     std::vector<double> PI_Q((size_t)UQ * 20, 0.0);
     std::vector<u8> Q_OK((size_t)UQ, 0);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 uq = 0; uq < UQ; ++uq) {
         const i64 qs = q_offsets[uq_idx[uq]] + uq_off[uq];
         const i64 Lq = uq_len[uq];
@@ -1100,7 +962,9 @@ extern "C" void evo_mgf_prescreen_cpp(
         for (int a = 0; a < 20; ++a) dst[a] = ombq * (q_cnt[a] / n_q) + bq * aa_bg[a];
         Q_OK[uq] = 1;
     }
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 k = 0; k < P; ++k) {
         const i64 uq = pair_q_inv[k];
         if (!Q_OK[uq]) { survive_out[k] = 1; continue; }
@@ -1159,7 +1023,9 @@ extern "C" void joint_mgf_query_precomp_cpp(
     }
     const double qb_mult = has_tb ? 0.5 : 1.0;
     const i64 step_p = is_protein ? 1 : 3;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 16)
+#endif
     for (i64 uq = 0; uq < UQ; ++uq) {
         Q_OK[uq] = 0;
         const i64 qs = q_offsets[uq_idx[uq]] + uq_off[uq];
@@ -1298,7 +1164,9 @@ extern "C" void joint_mgf_target_solve_cpp(
     }
     std::vector<double> E_Ta((size_t)UT * G * 20);
     std::vector<double> P_T3((size_t)UT * G * 20);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 32)
+#endif
     for (i64 u = 0; u < UT; ++u) {
         const i64 ti = uniq_t[u];
         const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
@@ -1353,7 +1221,9 @@ extern "C" void joint_mgf_target_solve_cpp(
                 }
         }
     }
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 k = 0; k < P; ++k) {
         const i64 uq = pair_q_inv[k];
         if (!Q_OK[uq]) { out[k] = 1.0f; continue; }
@@ -1422,7 +1292,9 @@ extern "C" int32_t write_blastp_def12_tsv(
         const int64_t wn = w1 - w0;
         const int use_t = (wn >= 16384) ? n_thr : 1;
 
+#ifdef _OPENMP
         #pragma omp parallel num_threads(use_t)
+#endif
         {
             int tid = 0;
 #ifdef _OPENMP
@@ -1509,7 +1381,9 @@ extern "C" int64_t rank_hits_topk_cpp(
         if (a.bits != b.bits) return a.bits > b.bits;
         return a.pi < b.pi; // exact stable tie-break matching np.lexsort!
     };
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 64)
+#endif
     for (int32_t g = 0; g < n_groups; ++g) {
         int64_t s0 = off[(size_t)g], s1 = off[(size_t)g + 1];
         int64_t n = s1 - s0;
@@ -1546,7 +1420,9 @@ extern "C" int64_t unique_int32_inverse_cpp(
             ++nu;
         }
     }
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (n >= 131072)
+#endif
     for (int64_t i = 0; i < n; ++i) {
         out_inv[i] = (int64_t)remap[(size_t)arr[i]];
     }
@@ -1569,7 +1445,9 @@ extern "C" void target_seq_digests_u64_cpp(
     uint64_t* out_h0, uint64_t* out_h1
 ) {
     if (n_seqs <= 0) return;
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (i64 i = 0; i < n_seqs; ++i) {
         const i64 s0 = offsets[i], s1 = offsets[i + 1];
         const uint64_t len = (uint64_t)max<i64>(0, s1 - s0);
@@ -1613,7 +1491,9 @@ extern "C" void henikoff_3di_profiles_batch_cpp(
     const double inv_beta = 1.0 / beta;
     const double inv_ps = 1.0 / prof_scale;
 
+#ifdef _OPENMP
     #pragma omp parallel
+#endif
     {
         std::vector<i32> col_map;
         std::vector<i32> act_cols;
@@ -1624,7 +1504,9 @@ extern "C" void henikoff_3di_profiles_batch_cpp(
         std::vector<double> fam_tc;
         std::vector<double> state_w;
 
+#ifdef _OPENMP
         #pragma omp for schedule(dynamic, 4)
+#endif
         for (i32 ji = 0; ji < n_jobs; ++ji) {
             const i64 qb = job_q_base[ji];
             const i32 Lq = job_q_len[ji];

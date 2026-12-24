@@ -85,6 +85,7 @@ DEFAULT_MODEL_URL = (
 )
 DEFAULT_MODEL_SHA256 = "3e3fd61037f6473d33578d2b0134d72397905490d16aec34fbe2b31306973cff"
 SCORING_VERSION = 11
+T_BIAS_MODEL_ID = "ka_pi0_v1"
 VERSIONED_ALP_FILENAME = "alp_dual_v12.json"
 _BUNDLED_ALP_PATH = Path(__file__).resolve().parent / "_data" / VERSIONED_ALP_FILENAME
 _BUNDLED_FOLD_PATH = Path(__file__).resolve().parent / "_data" / UNIV_FOLD_FILENAME
@@ -517,8 +518,17 @@ class ParallaxBlock:
         self.t_aa = np.load(block_dir / "t_aa.npy", mmap_mode="r")
         self.t_3di = np.load(block_dir / "t_3di.npy", mmap_mode="r")
         self.t_rvq = np.load(block_dir / "t_rvq.npy", mmap_mode="r")
+        meta_p = block_dir / "block_meta.json"
+        bmeta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
         tb_p = block_dir / "t_bias.npy"
-        self.t_bias = np.load(tb_p, mmap_mode="r") if tb_p.exists() else np.empty(0, dtype=np.uint8)
+        if len(self.t_offsets) <= 1:
+            self.t_bias = np.empty(0, dtype=np.uint8)
+        elif (not is_legacy_v1) and bmeta.get("t_bias_model") == T_BIAS_MODEL_ID and tb_p.exists():
+            self.t_bias = np.load(tb_p, mmap_mode="r")
+        else:
+            self.t_bias = compute_target_3di_bias_u8(
+                np.asarray(self.t_offsets), np.asarray(self.t_aa), np.asarray(self.t_3di), MAT3DI_NATS
+            )
 
         self.n_targets = len(self.t_offsets) - 1
         self.total_aa = int(self.t_offsets[-1]) if len(self.t_offsets) else 0
@@ -528,10 +538,6 @@ class ParallaxBlock:
         emb_p = block_dir / "t_emb_c.npy"
         self.t_pq = np.load(pq_p, mmap_mode="r") if pq_p.exists() else None
         self.t_emb_c = np.load(emb_p, mmap_mode="r") if (self.t_pq is None and emb_p.exists()) else None
-
-        # Load empirical 3Di background from block_meta.json (O(1) open without paging t_3di.npy)
-        meta_p = block_dir / "block_meta.json"
-        bmeta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
         if "bg3_counts" in bmeta and len(bmeta["bg3_counts"]) == 20:
             raw_cnt3 = np.asarray(bmeta["bg3_counts"], dtype=np.int64)
         else:
@@ -950,13 +956,13 @@ def _encode_target_block(
             del pssm_l, s3_t1, pooled
             gc.collect()
 
-    t_bias = compute_target_3di_bias_u8(t_offsets, t_aa, t_3di, MAT3DI_NATS, scale=0.95)
+    t_bias = compute_target_3di_bias_u8(t_offsets, t_aa, t_3di, MAT3DI_NATS)
     return names, t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw
 
 
 def _block_fingerprint(recs: list[tuple[str, str]], block_aa_limit: int, model_sha256: str) -> str:
     h = hashlib.sha256()
-    h.update(f"{len(recs)}|{block_aa_limit}|{model_sha256}|".encode("utf-8"))
+    h.update(f"{len(recs)}|{block_aa_limit}|{model_sha256}|{SCORING_VERSION}|{T_BIAS_MODEL_ID}|".encode("utf-8"))
     for nm, sq in recs:
         h.update(nm.encode("utf-8", errors="ignore"))
         h.update(b":")
@@ -1081,7 +1087,7 @@ def index(
         (bdir / "block_meta.json").write_text(json.dumps({
             "block_id": bid, "n_targets": len(names), "total_aa": b_aa,
             "block_aa_limit": int(block_aa_limit), "model_sha256": models.model_sha256,
-            "fingerprint": fp, "bg3_counts": bg3_counts,
+            "fingerprint": fp, "t_bias_model": T_BIAS_MODEL_ID, "bg3_counts": bg3_counts,
         }, indent=2))
         done_p.write_text("ok\n")
         total_targets += len(names)
@@ -1115,6 +1121,7 @@ def index(
     manifest = {
         "format_version": 2,
         "scoring_version": SCORING_VERSION,
+        "t_bias_model": T_BIAS_MODEL_ID,
         "t_conf_packed": True,
         "n_blocks": block_id,
         "total_targets": total_targets,
@@ -2073,7 +2080,7 @@ def search(
         )
         q_alpha_zero = np.zeros_like(q_alpha_joint)
         q_bias = (
-            (enc_f32 * compute_3di_comp_bias_cpu(qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], MAT3DI_NATS, 20, 0.95, 3))
+            (enc_f32 * compute_3di_comp_bias_cpu(qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], MAT3DI_NATS, q_stride=3, q_3di_prof_flat=qdata.get("q_3di_prof")))
             if use_joint_channel else np.zeros(len(qdata["q_aa"]), dtype=np.float32)
         )
         t_accum["t_encode_s"] += time.perf_counter() - te0
@@ -2443,7 +2450,7 @@ def search(
             qa_j_a = enc_a * (((_w3 / _cc) * np.sqrt(np.clip(qd_a["q_conf"], 0.0, 1.0))).astype(np.float32) if getattr(idx, "t_conf_packed", False) else np.full(len(qd_a["q_aa"]), _w3, dtype=np.float32))
             qa_p_a = enc_a * (_w3 * np.sqrt(np.clip(qd_a["q_conf"], 0.0, 1.0))).astype(np.float32)
             qa_z_a = np.zeros_like(qa_j_a)
-            qb_a = enc_a * compute_3di_comp_bias_cpu(qd_a["s_offsets"], qd_a["q_aa"], qd_a["q_3di"], MAT3DI_NATS, 20, 0.95, 3)
+            qb_a = enc_a * compute_3di_comp_bias_cpu(qd_a["s_offsets"], qd_a["q_aa"], qd_a["q_3di"], MAT3DI_NATS, q_stride=3, q_3di_prof_flat=qd_a.get("q_3di_prof"))
 
             for ai_u, qi_u in enumerate(ref_q):
                 for sb in (0, 1):
@@ -2849,7 +2856,7 @@ def search(
                                     enc_a = qd_a["q_encoded_mask"].astype(np.float32)
                                     qa_j_a = enc_a * (((_w3_mc / _cc_mc) * np.sqrt(np.clip(qd_a["q_conf"], 0.0, 1.0))).astype(np.float32) if getattr(idx, "t_conf_packed", False) else np.full(len(qd_a["q_aa"]), _w3_mc, dtype=np.float32))
                                     qa_p_a = enc_a * (_w3_mc * np.sqrt(np.clip(qd_a["q_conf"], 0.0, 1.0))).astype(np.float32)
-                                    qb_a = enc_a * compute_3di_comp_bias_cpu(qd_a["s_offsets"], qd_a["q_aa"], qd_a["q_3di"], MAT3DI_NATS, 20, 0.95, 3)
+                                    qb_a = enc_a * compute_3di_comp_bias_cpu(qd_a["s_offsets"], qd_a["q_aa"], qd_a["q_3di"], MAT3DI_NATS, q_stride=3, q_3di_prof_flat=qd_a.get("q_3di_prof"))
                                     if _it < n_iters:
                                         for ai_u, qi_u in enumerate(ref_q_ci):
                                             for sb in (0, 1):
@@ -3007,7 +3014,7 @@ def calibrate_alp(
         if not is_prot:
             qd = _encode_queries(q_recs, models, genetic_code=genetic_code, need_3di_prof=True, need_pooled=False)
             qa_j = ((derived_w_3di / max(0.1, derived_c_cal)) * np.sqrt(np.clip(qd["q_conf"], 0.0, 1.0))).astype(np.float32)
-            qb = compute_3di_comp_bias_cpu(qd["s_offsets"], qd["q_aa"], qd["q_3di"], MAT3DI_NATS, 20, 0.95, 3)
+            qb = compute_3di_comp_bias_cpu(qd["s_offsets"], qd["q_aa"], qd["q_3di"], MAT3DI_NATS, q_stride=3, q_3di_prof_flat=qd.get("q_3di_prof"))
             out = {
                 "Nq": Nq, "ns": 2, "q_step": 3,
                 "s_offsets": qd["s_offsets"], "s_lens": qd["s_lens"],
@@ -3025,7 +3032,7 @@ def calibrate_alp(
             q_3di = np.concatenate(s3_t1)
             q_prof = np.ascontiguousarray(np.concatenate(prof_l, axis=0), dtype=np.int8) if prof_l else None
             qa_j = ((derived_w_3di / max(0.1, derived_c_cal)) * np.sqrt(np.clip(np.concatenate(cf_l), 0.0, 1.0))).astype(np.float32)
-            qb = compute_3di_comp_bias_cpu(s_off, q_aa, q_3di, MAT3DI_NATS, 20, 0.95, 1)
+            qb = compute_3di_comp_bias_cpu(s_off, q_aa, q_3di, MAT3DI_NATS, q_stride=1, q_3di_prof_flat=q_prof)
             out = {
                 "Nq": Nq, "ns": 1, "q_step": 1,
                 "s_offsets": s_off, "s_lens": s_lens,

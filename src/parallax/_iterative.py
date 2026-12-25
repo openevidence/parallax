@@ -26,9 +26,11 @@ import math
 import numpy as np
 
 from ._host_arrays import henikoff_3di_profiles_batch_fast, target_seq_digests_u64
-from .dp import _ProfileColumns, _TCONF_SQRT_LUT, fsw3_trace_box_columns_batch_cuda, fsw3_trace_box_columns_batch_fast, set_rvq_conf_lut
+from .dp import _ProfileColumns, _TCONF_SQRT_LUT, compute_3di_comp_bias_cpu, fsw3_trace_box_columns_batch_cuda, fsw3_trace_box_columns_batch_fast, set_rvq_conf_lut
 from .tables import (
     BLOSUM62_NATS,
+    CALIBRATED_W_3DI_MAX,
+    STOP_IDX,
     CALIBRATED_FS_J,
     CALIBRATED_GE_J,
     CALIBRATED_GO_J,
@@ -989,6 +991,78 @@ def build_blastp_round_profiles_columnar(
     }
 
 
+_MIN_REPAIR_CODONS = 12
+
+
+def _stitch_frameshifted_locus_codons(
+    p_qp_sub: np.ndarray, q_aa_strand: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Reconstruct a stop-free frameshift-repaired peptide strictly from traced codon
+    offsets `p_qp_sub` on `q_aa_strand`:
+    - Requires >= _MIN_REPAIR_CODONS codons across >= 2 distinct reading phases;
+    - Zero terminal flank extension beyond `[p_qp_sub[0], p_qp_sub[-1]]`;
+    - Walks unaligned gaps in non-overlapping nucleotide triplets (`p + 3 <= qp_cur`)
+      so `+1` phase transitions never emit duplicate overlapping residues, while
+      retaining the final aligned codon up to `Ls - 1`.
+    """
+    if len(p_qp_sub) < _MIN_REPAIR_CODONS:
+        return None
+    Ls = len(q_aa_strand)
+    out_qpos: list[int] = []
+    out_aa: list[int] = []
+    qp_prev = -4
+    for raw_qp in p_qp_sub.tolist():
+        qp = int(raw_qp)
+        if qp < 0 or qp >= Ls:
+            continue
+        if qp_prev >= 0:
+            if qp <= qp_prev:
+                continue
+            p_gap = qp_prev + 3
+            while p_gap + 3 <= qp:
+                aa_g = int(q_aa_strand[p_gap])
+                if aa_g == int(STOP_IDX):
+                    break
+                if aa_g < 20:
+                    out_qpos.append(p_gap)
+                    out_aa.append(aa_g)
+                p_gap += 3
+        aa_c = int(q_aa_strand[qp])
+        if aa_c < 20:
+            out_qpos.append(qp)
+            out_aa.append(aa_c)
+            qp_prev = qp
+    if len(out_aa) < _MIN_REPAIR_CODONS:
+        return None
+    qpos_arr = np.array(out_qpos, dtype=np.int32)
+    if len(np.unique(qpos_arr % 3)) < 2:
+        return None
+    return qpos_arr, np.array(out_aa, dtype=np.uint8)
+
+
+def _best_single_frame_mean_conf(
+    q_aa_st: np.ndarray, q_enc_st: np.ndarray, q_conf_st: np.ndarray, qp_lo: int, qp_hi: int,
+) -> float:
+    """Best single-phase mean ProstT5 confidence across `[qp_lo, qp_hi]` on one strand.
+
+    Stop codons and unencoded positions contribute 0.0 confidence so intact genes
+    retain high baseline confidence while GC-rich frameshifted genes whose wrong
+    frame happens to lack stop codons remain repairable without a stop-codon cliff.
+    """
+    best_cf = 0.0
+    for ph in (0, 1, 2):
+        c_lo = qp_lo + ((ph - (qp_lo % 3)) % 3)
+        c_hi = qp_hi - ((qp_hi - ph) % 3)
+        if c_hi < c_lo:
+            continue
+        sl = slice(c_lo, c_hi + 1, 3)
+        ok = (q_aa_st[sl] < 20) & (q_enc_st[sl] != 0)
+        if np.any(ok):
+            ph_cf = float(np.mean(np.where(ok, q_conf_st[sl], 0.0)))
+            if ph_cf > best_cf:
+                best_cf = ph_cf
+    return best_cf
+
 def build_blastx_round_profiles(
     active_q_indices: list[int],
     merged_hits: list[list[dict]],
@@ -1008,6 +1082,7 @@ def build_blastx_round_profiles(
     use_gpu: bool = False,
     use_dense_prefilter: bool = True,
     defer_barycenter: bool = False,
+    allow_lazy_runner: bool = False,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated 6-frame blastx Pass-2 profile builder (active windows only)."""
     blocks_by_id = {b.block_id: (bi, b) for bi, b in enumerate(idx.blocks)}
@@ -1223,12 +1298,175 @@ def build_blastx_round_profiles(
             act_conf_flat[as0:as1] = q_conf_0[ss0:ss1]
             act_enc_mask[as0:as1] = q_enc_0[ss0:ss1]
 
+    q_3di_base = q_3di_0
+    q_prof_base = q_prof_0
+    q_conf_base = q_conf_0
+    q_enc_base = q_enc_0
+    q_alpha_rep = None
+    q_bias_rep = None
+    q_gpu_rep = None
+    base_copied = False
+    can_repair = (
+        q_prof_0 is not None
+        and (getattr(models, "runner", None) is not None or (allow_lazy_runner and hasattr(models, "acquire_runner")))
+    )
+    _w3_r = float(getattr(models, "w_3di_max", CALIBRATED_W_3DI_MAX))
+    _cc_r = max(0.1, float(getattr(models, "c_cal", 0.6826)))
+    t_packed_r = bool(getattr(idx, "t_conf_packed", False))
+
     for group, boxes in _profile_groups(query_plans, boxes_by_bi, q_gpu if use_gpu else None):
         traced, pools = _run_box_tracebacks_by_block(
             boxes, idx, models, s_off_0, q_aa_0, q_3di_cur, q_alpha_orig, q_bias_cur, q_prof_cur,
             CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut_bx,
             q_gpu=q_gpu, use_gpu=use_gpu,
         )
+        wave_rep_pos: dict[int, np.ndarray] = {}
+
+        if can_repair:
+            rep_candidates: list[tuple[int, int, int, list[int], np.ndarray, np.ndarray, float]] = []
+            for ai_f, qi_f, _, _, plan_f in group:
+                for sb_f, _, _, kept_ids_f, _, _ in plan_f:
+                    if not kept_ids_f:
+                        continue
+                    osi_f = (qi_f << 1) | sb_f
+                    ss0_f, ss1_f = int(s_off_0[osi_f]), int(s_off_0[osi_f + 1])
+                    q_aa_st = q_aa_0[ss0_f:ss1_f]
+                    q_enc_st = q_enc_0[ss0_f:ss1_f]
+                    q_conf_st = q_conf_0[ss0_f:ss1_f]
+                    covered_spans: list[tuple[int, int]] = []
+                    for hi_g in kept_ids_f:
+                        tr_g = traced.get((ai_f, hi_g))
+                        if tr_g is None:
+                            continue
+                        pid_t, d0_t, d1_t = tr_g
+                        p_qp_t = pools[pid_t][0][d0_t:d1_t]
+                        if len(p_qp_t) == 0:
+                            continue
+                        lo_g, hi_g_end = int(p_qp_t[0]), int(p_qp_t[-1])
+                        if any(min(hi_g_end, p_hi) >= max(lo_g, p_lo) for p_lo, p_hi in covered_spans):
+                            continue
+                        covered_spans.append((lo_g, hi_g_end))
+                        if len(p_qp_t) < _MIN_REPAIR_CODONS or len(np.unique(p_qp_t % 3)) < 2:
+                            continue
+                        stitched = _stitch_frameshifted_locus_codons(p_qp_t, q_aa_st)
+                        if stitched is None:
+                            continue
+                        st_qpos, st_aa = stitched
+                        cf_old_mean = float(np.mean(q_conf_st[st_qpos]))
+                        best_sf_cf = _best_single_frame_mean_conf(q_aa_st, q_enc_st, q_conf_st, int(st_qpos[0]), int(st_qpos[-1]))
+                        rep_candidates.append((ai_f, qi_f, sb_f, kept_ids_f, st_qpos, st_aa, max(cf_old_mean, best_sf_cf)))
+
+            if rep_candidates:
+                lazy_loaded = getattr(models, "runner", None) is None
+                if use_gpu and (lazy_loaded or len(getattr(idx, "blocks", ())) == 1):
+                    for _b in getattr(idx, "blocks", ()):
+                        if hasattr(_b, "_gpu_dp"):
+                            _b._gpu_dp = None
+                            _b._gpu_dp_tried = False
+                        if lazy_loaded and hasattr(_b, "_gpu_csr"):
+                            _b._gpu_csr = None
+                            _b._gpu_csr_tried = False
+                        if lazy_loaded and hasattr(_b, "_fm_cache"):
+                            _b._fm_cache = None
+                    import torch
+                    torch.cuda.empty_cache()
+                runner = models.acquire_runner() if lazy_loaded else models.runner
+                rep_seqs = [it_r[5] for it_r in rep_candidates]
+                s3_r, _, cf_r, _, _, prof_r = runner.encode_aa_list(
+                    rep_seqs, need_pssm=False, need_pooled=False,
+                    need_3di_prof=True, need_top2_conf=True, single_seq_batches=True,
+                )
+                if lazy_loaded:
+                    models.runner = None
+                    del runner
+                    if use_gpu:
+                        import torch
+                        torch.cuda.empty_cache()
+                accepted_rep = []
+                for k_r, (ai_f, qi_f, sb_f, kept_ids_f, st_qpos, _, cf_bar) in enumerate(rep_candidates):
+                    cf_new = cf_r[k_r]
+                    if float(np.mean(cf_new)) <= cf_bar:
+                        continue
+                    accepted_rep.append((ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_r[k_r], cf_new, prof_r[k_r]))
+
+                if accepted_rep:
+                    if not base_copied:
+                        q_3di_base = q_3di_0.copy()
+                        q_prof_base = q_prof_0.copy()
+                        q_conf_base = q_conf_0.copy()
+                        q_enc_base = q_enc_0.copy()
+                        q_alpha_rep = q_alpha_orig.copy()
+                        q_bias_rep = q_bias_cur.copy()
+                        base_copied = True
+                        if use_gpu and q_gpu is not None:
+                            import torch
+                            q_gpu_rep = {
+                                **q_gpu,
+                                "q_3di": q_gpu["q_3di"].clone(),
+                                "q_3di_prof": q_gpu["q_3di_prof"].clone(),
+                                "q_alpha": q_gpu["q_alpha"].clone(),
+                                "q_bias": q_gpu["q_bias"].clone(),
+                            }
+                    dirty_osis: set[int] = set()
+                    retrace_ai_his: set[tuple[int, int]] = set()
+                    for ai_f, qi_f, sb_f, kept_ids_f, st_qpos, s3_k, cf_k, pr_k in accepted_rep:
+                        osi_f = (qi_f << 1) | sb_f
+                        nsi_f = (ai_f << 1) | sb_f
+                        ss0_f = int(s_off_0[osi_f])
+                        as0_f = int(s_off_act[nsi_f])
+                        g_pos = ss0_f + st_qpos
+                        a_pos = as0_f + st_qpos
+                        q_3di_base[g_pos] = s3_k
+                        q_prof_base[g_pos] = pr_k
+                        q_conf_base[g_pos] = cf_k
+                        q_enc_base[g_pos] = 1
+                        q_alpha_rep[g_pos] = (
+                            ((_w3_r / _cc_r) * np.sqrt(np.clip(cf_k, 0.0, 1.0))).astype(np.float32)
+                            if t_packed_r else np.full(len(g_pos), _w3_r, dtype=np.float32)
+                        )
+                        act_3di_flat[a_pos] = s3_k
+                        act_prof_flat[a_pos] = pr_k
+                        act_conf_flat[a_pos] = cf_k
+                        act_enc_mask[a_pos] = 1
+                        dirty_osis.add(osi_f)
+                        prev_rp = wave_rep_pos.get(nsi_f)
+                        wave_rep_pos[nsi_f] = st_qpos if prev_rp is None else np.unique(np.concatenate([prev_rp, st_qpos]))
+                        for hi_k in kept_ids_f:
+                            retrace_ai_his.add((ai_f, hi_k))
+
+                    for osi_d in sorted(dirty_osis):
+                        ss0_d, ss1_d = int(s_off_0[osi_d]), int(s_off_0[osi_d + 1])
+                        sub_off = np.array([0, ss1_d - ss0_d], dtype=np.int64)
+                        sub_b = compute_3di_comp_bias_cpu(
+                            sub_off, q_aa_0[ss0_d:ss1_d], q_3di_base[ss0_d:ss1_d], MAT3DI_NATS,
+                            q_stride=3, q_3di_prof_flat=q_prof_base[ss0_d:ss1_d],
+                        )
+                        q_bias_rep[ss0_d:ss1_d] = q_enc_base[ss0_d:ss1_d].astype(np.float32) * sub_b
+                        if q_gpu_rep is not None:
+                            import torch
+                            dev_g = q_gpu_rep["q_3di"].device
+                            q_gpu_rep["q_3di"][ss0_d:ss1_d].copy_(torch.from_numpy(q_3di_base[ss0_d:ss1_d]).to(dev_g))
+                            q_gpu_rep["q_3di_prof"][ss0_d:ss1_d].copy_(torch.from_numpy(q_prof_base[ss0_d:ss1_d]).to(dev_g))
+                            q_gpu_rep["q_alpha"][ss0_d:ss1_d].copy_(torch.from_numpy(q_alpha_rep[ss0_d:ss1_d]).to(dev_g))
+                            q_gpu_rep["q_bias"][ss0_d:ss1_d].copy_(torch.from_numpy(q_bias_rep[ss0_d:ss1_d]).to(dev_g))
+
+                    sub_boxes_by_bi: dict[int, list[tuple]] = {}
+                    for bi_k, blist in boxes.items():
+                        sub_l = [bx for bx in blist if (bx[0], bx[1]) in retrace_ai_his]
+                        if sub_l:
+                            sub_boxes_by_bi[bi_k] = sub_l
+                    if sub_boxes_by_bi:
+                        tr_rep_idx, fp_rep = _run_box_tracebacks_by_block(
+                            sub_boxes_by_bi, idx, models,
+                            s_off_0, q_aa_0, q_3di_base, q_alpha_rep, q_bias_rep, q_prof_base,
+                            CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut_bx,
+                            q_gpu=q_gpu_rep, use_gpu=use_gpu,
+                        )
+                        base_p_off = len(pools)
+                        pools.extend(fp_rep)
+                        for k_tr, (pid_r, d0_r, d1_r) in tr_rep_idx.items():
+                            traced[k_tr] = (base_p_off + pid_r, d0_r, d1_r)
+
         jobs = []
         for ai, qi, _, seeds, plan in group:
             for strand in (0, 1):
@@ -1237,9 +1475,12 @@ def build_blastx_round_profiles(
                          for h in lp[3]] for lp in plan if lp[0] == strand]
                 if loci:
                     jobs.append((int(s_off_0[old]), int(s_lens_act[new]), int(s_off_act[new]), loci))
-        _write_footprints(jobs, traced, pools, (q_aa_0, q_3di_0, q_prof_0, q_conf_0),
+        _write_footprints(jobs, traced, pools, (q_aa_0, q_3di_base, q_prof_base, q_conf_base),
                           (act_3di_flat, act_prof_flat, act_conf_flat, act_upd_mask))
+        for nsi_r, rp_pos in wave_rep_pos.items():
+            act_upd_mask[int(s_off_act[nsi_r]) + rp_pos] = 1
         del jobs, traced, pools
+    del q_gpu_rep
 
     # Exact unbeatable-pair skip set per block for blastx: ((ai << 1) | sb) << 32 | ti
     bx_skip_lists: dict[int, list[int]] = {}

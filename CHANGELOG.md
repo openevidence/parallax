@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.23.0] - 2026-12-25
+
+### Added & Changed
+- **Packed Length-Derived T5 Encoder & Zero Batch-Neighbor Drift on CUDA (`src/parallax/_lt.py`, `src/parallax/_relative.py`, `src/parallax/_checkpoint.py`, `src/parallax/esm3di.py`, `src/parallax/cli.py`, `src/parallax/engine.py` — Pure Python/Triton, Zero C++/CUDA/ABI Changes):**
+  - Pins cuBLASLt BF16 projection algorithms to fixed length-derived capacities using persistent per-device handles, memoized `projection_key`, 32 MiB older-PyTorch workspace fallback (honoring `CUBLAS_WORKSPACE_CONFIG=:0:0`), and load-time multi-shape plan checks (`rows = 16, 17, 194`) with clean `release_turbo_scratch()` fallback to `turbo_padded`.
+  - Pre-reserves shared packed transformer scratch, pads head tiles to a fixed geometry, groups SM8x 64-key Triton attention reductions into 8×8, aligns per-row subwindow summation order (`<= 6e-8`) across packed and fallback paths, and overlaps mandatory checkpoint SHA-256 hashing with library imports.
+  - Eliminates batch-neighbor encoding drift on the packed Triton CUDA path (0 label diffs across 47,751 residues alone, reversed, or batched; 0 `tblastn` query-batch diffs across 50 vs. 400 queries on GPU).
+- **Pass-1-Guided Frameshift-Repaired Locus Re-Encoding (`src/parallax/_iterative.py`, `src/parallax/engine.py`, `src/parallax/esm3di.py` — No New Sensitive Constant):**
+  - Runs inside bounded `_profile_groups` waves with lazy per-chunk base copies, dirty-slice GPU tensor updates, post-Henikoff `act_upd_mask` restoration, and synced `act_*_flat` arrays.
+  - Selects one canonical guide per non-overlapping aligned span (99/100, 100/100, 100/100 close-gene operons tried at 0/20/40-nt gaps), re-encodes stitched peptides via packed Triton batches on CUDA, accepts repairs strictly when mean confidence exceeds both prior tokens and the best single reading frame (95% GC3 5%-indel SF 0.4989), and evicts single-block GPU DP buffers during lazy CLI runner reload so CLI *Sulfolobus* active VRAM stays 6.90 == 6.90 GB (reserved 19.01 → 7.87 GB).
+
+### Benchmark Highlights & Honest Tradeoffs (Paired vs. v0.22.0, `benchmarks/v0230_paired_summary.json`)
+- **Frameshift Homology Breakthrough (H100 3× Alternating):** `CATH40-fs5` (official 500q) strict non-self SF AUC1 0.2728 → 0.3273 (+5.45 pp), default SF 0.3354 → 0.5168 (+18.14 pp, F1@1e-3 0.7367 → 0.8754; 499 loci tried / 477 accepted); real *Synechocystis* 5% fs pairs@1e-3 109,111 → 133,885 (+22.7%); 10,000 noisy 3%-indel reads vs. 558k +39,401 pairs@1e-3 (+7.56%, 0 reads lost, 140.33 → 138.43 s, flat 9.15 GB active VRAM, reserved 24.42 → 10.68 GB).
+- **Speed & GPU Memory (H100 3× Alternating):** `10k × 558k` encoding 1.25× faster (14.24 → 11.43 s), wall 39.25 → 36.43 s, allocator reservation 22.49 → 9.58 GB (active VRAM flat at 8.83 GB, SHA-256 exact); `makedb` 5k 7.54 → 6.29 s, active VRAM 6.59 → 4.90 GB (-1.69 GB), reserved 13.57 → 5.19 GB; `Dev EVE` 113.27 → 102.03 s (-11.2 s), active VRAM 6.96 → 5.17 GB (-1.79 GB), host `VmHWM` 7,343.1 → 7,293.6 MB; suite host `VmHWM` 8,445.5 → 8,214.7 MB.
+- **Nulls, Parity & Verification:** `260 passed, 1 skipped, 0 failed` pytest (including `test_encode_invariance.py` and strict packed-path assertion in `test_packed_schedule.py`); H100 `blastp`, CATH40 150 bp / 300 bp reads, and all 4 `--fast` 4-CDS runs are SHA-256 bit-identical to v0.22.0 (intact `blastx` genes rewrite a small share of loci, e.g., 75/1,000 CATH40 and 148/2,317 *Sulfolobus*, matching v0.22.0 byte-for-byte with repair off); valid non-decoy reversed-read nulls (75/100/150/300 nt) give 0 false calls at 1e-3 and 1e-5 on both versions; paired 5-seed stability `0.0 == 0.0`; all 3 structureless sizes identical (`0` @1e-3/1e-5, homopolymer 12.5× faster); `1` vs. `40 kb` chunks 0 diffs@1e-3 on 250 fs5 + 250 300 bp; `0` C++/CUDA diff (`ABI 17/6/10` unchanged).
+
 ## [0.22.1] - 2026-12-25
 
 ### Fixed

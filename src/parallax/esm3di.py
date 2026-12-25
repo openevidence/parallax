@@ -148,9 +148,9 @@ class ParallaxProstT5(nn.Module):
 
 def _load_encoder(raw, head, device, dtype):
     if str(device).startswith("cuda"):
-        from ._relative import RelativeEncoder, make_config, supported, verify_relative_encoder_bitwise
+        from ._relative import RelativeEncoder, inference_config, supported, verify_relative_encoder_bitwise
         if supported(device, dtype):
-            parsed = make_config(dict(raw))
+            parsed = inference_config(dict(raw), device)
             if parsed is not None and verify_relative_encoder_bitwise(
                 str(device),
                 parsed.relative_attention_num_buckets,
@@ -391,6 +391,48 @@ class FastESM3DiRunner:
                 return "relative_bf16"
         return "hf_backbone"
 
+    def _head_tiles(self, h_b, mask, max_win, need_pssm, pool, need_top2_conf, exp_m3di_t):
+        """Fix numerical geometry through the final rounded profile.
+
+        Different row counts can select different convolution algorithms,
+        reduction trees and FP32 matrix kernels.  Use the existing packed-token
+        budget even for the last partial tile. Only heads see this padding;
+        transformer blocks still compute on real, distinct tokens only.
+        """
+        from ._relative import PACKED_ROWS, PACKED_TOKENS
+
+        batch, length, _ = h_b.shape
+        width = max(length, min(max_win, PACKED_TOKENS))
+        rows = max(1, min(PACKED_ROWS, PACKED_TOKENS // width))
+        top, confidences, profiles, scores, sums = [], [], [], [], []
+        for start in range(0, batch, rows):
+            sl = slice(start, start + rows)
+            n = min(rows, batch - start)
+            pad = (0, width - length, 0, rows - n)
+            hidden = F.pad(h_b[sl], (0, 0, *pad))
+            keep = F.pad(mask[sl], pad)
+            pssm, pred = self.model.forward_heads_only(hidden, keep, need_pssm=need_pssm)
+            with torch.amp.autocast("cuda", enabled=False):
+                logits = pred.float()
+                if need_top2_conf or exp_m3di_t is not None:
+                    prob = F.softmax(logits, dim=-1)
+                if need_top2_conf:
+                    entropy = -(prob * torch.log(prob.clamp_min(1e-9))).sum(dim=-1)
+                    confidences.append((1.0 - entropy / LN20).clamp(0.0, 1.0)[:n, :length])
+                    labels = torch.topk(logits, k=2, dim=-1).indices
+                else:
+                    labels = logits.argmax(dim=-1)
+                top.append(labels.to(torch.uint8)[:n, :length])
+                if exp_m3di_t is not None:
+                    profile = torch.log((prob @ exp_m3di_t).clamp_min(1e-6)) * PROF_3DI_SCALE
+                    profiles.append(profile.round().clamp(-127.0, 127.0).to(torch.int8)[:n, :length])
+                if pssm is not None:
+                    scores.append(pssm[:n, :length].float())
+                if pool is not None:
+                    pm = F.pad(pool[sl], pad)
+                    sums.append((hidden.float() * pm.unsqueeze(-1)).sum(dim=1)[:n])
+        return tuple(torch.cat(parts) if parts else None
+                     for parts in (top, confidences, profiles, scores, sums))
 
     @torch.no_grad()
     def _run_window_batches_varlen_turbo(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None, exp_m3di_t=None, need_top2_conf: bool = True):
@@ -402,20 +444,38 @@ class FastESM3DiRunner:
 
         flat_wins = [w for b in batches for w in b]
         w_lens = np.array([len(w[3]) for w in flat_wins], dtype=np.int32)
-        t_lens = w_lens + 2
-        tot_tok = int(t_lens.sum())
+        tot_tok = int(w_lens.sum()) + 2 * len(flat_wins)
         all_ids = np.empty(tot_tok, dtype=np.int64)
         aa_map = self.aa_map
         cls_id = self.cls_id
         eos_id = self.eos_id
         p_cur = 0
-        for wi, w in enumerate(flat_wins):
-            lw = int(w_lens[wi])
-            all_ids[p_cur] = cls_id
-            all_ids[p_cur + 1 : p_cur + 1 + lw] = aa_map[np.minimum(w[3], 21)]
-            all_ids[p_cur + 1 + lw] = eos_id
-            p_cur += lw + 2
-        all_ids_pin = torch.from_numpy(all_ids).pin_memory()
+        packed = []
+        for b in batches:
+            # Only the encoder input may be shared. Every original span, confidence,
+            # and mask still goes through its own reduction and output position.
+            start = p_cur
+            seen = {}
+            src_offsets = []
+            distinct = []
+            lengths = []
+            for _, _, _, seq, _ in b:
+                tokens = aa_map[np.minimum(seq, 21)]
+                key = tokens.tobytes()
+                offset = seen.get(key)
+                if offset is None:
+                    offset = seen[key] = p_cur - start
+                    distinct.append(offset)
+                    lengths.append(len(seq) + 2)
+                    all_ids[p_cur] = cls_id
+                    all_ids[p_cur + 1 : p_cur + 1 + len(seq)] = tokens
+                    all_ids[p_cur + 1 + len(seq)] = eos_id
+                    p_cur += len(seq) + 2
+                src_offsets.append(offset)
+            packed.append((p_cur - start, np.asarray(distinct, dtype=np.int32),
+                           np.asarray(lengths, dtype=np.int32), np.asarray(src_offsets, dtype=np.int32)))
+        all_ids_pin = torch.from_numpy(all_ids[:p_cur]).pin_memory()
+        self.model.backbone.reserve_packed(max(p[0] for p in packed))
 
         pending = None
         def _drain_pending(pend):
@@ -433,13 +493,15 @@ class FastESM3DiRunner:
             ps_np = ps_c.numpy() if ps_c is not None else None
             p_sum_np = p_sum_c.numpy() if p_sum_c is not None else None
             p_cnt_np = p_cnt_c.numpy() if p_cnt_c is not None else None
-            sub_out = None
-            if sub_recs_p is not None:
-                if sub_vals_c is not None:
-                    vals_np = sub_vals_c.numpy()
-                    sub_out = [(slot, cnt, vec.copy()) for (slot, cnt), vec in zip(sub_recs_p, vals_np)]
-                else:
-                    sub_out = []
+            # Accumulate each subspan in canonical source order below. Putting
+            # the entire batch on its first row would make unrelated neighbors
+            # decide the floating-point summation order across windows.
+            sub_out = [None] * len(b_p)
+            if sub_vals_c is not None:
+                for (row, slot, cnt), vec in zip(sub_recs_p, sub_vals_c.numpy()):
+                    if sub_out[row] is None:
+                        sub_out[row] = []
+                    sub_out[row].append((slot, cnt, vec.copy()))
             for bi, (seq_i, st, en, sub, L_full) in enumerate(b_p):
                 L = en - st
                 results.append((
@@ -448,7 +510,7 @@ class FastESM3DiRunner:
                     ps_np[bi, :L].copy() if need_pssm else None,
                     p_sum_np[bi].copy() if need_pooled else None,
                     float(p_cnt_np[bi]) if need_pooled else 0.0,
-                    sub_out if bi == 0 else None,
+                    sub_out[bi],
                     prof_np[bi, :L].copy() if prof_np is not None else None,
                 ))
 
@@ -461,20 +523,16 @@ class FastESM3DiRunner:
 
         w_offset = 0
         tok_offset = 0
-        for b in batches:
+        for b, (n_btok, starts, lens, inverse) in zip(batches, packed):
             B = len(b)
             b_wl = w_lens[w_offset : w_offset + B]
-            b_tl = t_lens[w_offset : w_offset + B]
             max_wl = int(b_wl.max())
             max_tl = max_wl + 2
-            cu_np = np.zeros(B + 1, dtype=np.int32)
-            np.cumsum(b_tl, out=cu_np[1:])
-            n_btok = int(cu_np[-1])
-
             ids_pk = all_ids_pin[tok_offset : tok_offset + n_btok].to(self.device, non_blocking=True)
-            cu_t = torch.from_numpy(cu_np[:-1].copy()).to(self.device, non_blocking=True)
-            sl_t = torch.from_numpy(b_tl.copy()).to(self.device, non_blocking=True)
-            wl_t = torch.from_numpy(b_wl.copy()).to(self.device, non_blocking=True)
+            cu_t = torch.from_numpy(starts).to(self.device, non_blocking=True)
+            sl_t = torch.from_numpy(lens).to(self.device, non_blocking=True)
+            src_t = torch.from_numpy(inverse).to(self.device, non_blocking=True)
+            wl_t = torch.from_numpy(b_wl).to(self.device, non_blocking=True)
 
             pool_np = np.zeros((B, max_wl), dtype=np.float32) if need_pooled else None
             valid_np = np.zeros((B, max_wl), dtype=np.float32) if sub_spans is not None else None
@@ -490,36 +548,21 @@ class FastESM3DiRunner:
                         pool_np[bi, lo:hi] = ok if ok.any() else 1.0
 
             with torch.amp.autocast("cuda", dtype=self._amp_dtype, enabled=True):
-                h_pk = self.model.backbone.forward_packed(ids_pk, cu_t, sl_t, max_tl)
-                h_b = torch.zeros((B, max_wl, h_pk.shape[1]), dtype=h_pk.dtype, device=self.device)
-                row_ar = torch.arange(max_wl, device=self.device, dtype=torch.int64)[None, :]
-                res_mask_b = row_ar < wl_t.to(torch.int64)[:, None]
-                src_idx = (cu_t.to(torch.int64)[:, None] + 1 + row_ar)[res_mask_b]
-                h_b[res_mask_b] = h_pk[src_idx]
-                ps_b, l3_b = self.model.forward_heads_only(h_b, res_mask_b.to(torch.long), need_pssm=need_pssm)
-
-            l3_f = l3_b.float()
-            if need_top2_conf:
-                p3 = F.softmax(l3_f, dim=-1)
-                ent = -(p3 * torch.log(p3.clamp_min(1e-9))).sum(dim=-1)
-                cf_g = (1.0 - ent / LN20).clamp(0.0, 1.0)
-                top2_g = torch.topk(l3_f, k=2, dim=-1).indices.to(torch.uint8)
-            else:
-                p3 = F.softmax(l3_f, dim=-1) if exp_m3di_t is not None else None
-                cf_g = None
-                top2_g = l3_f.argmax(dim=-1).to(torch.uint8)
-            prof_g = (
-                torch.round(torch.log((p3 @ exp_m3di_t).clamp_min(1e-6)) * PROF_3DI_SCALE)
-                .clamp(-127.0, 127.0).to(torch.int8)
-                if exp_m3di_t is not None else None
-            )
-            ps_g = ps_b.float() if need_pssm else None
-            if need_pooled:
-                pm_d = torch.from_numpy(pool_np).to(self.device, non_blocking=True)
-                p_sum_g = (h_b.float() * pm_d.unsqueeze(-1)).sum(dim=1)
-                p_cnt_g = pm_d.sum(dim=1)
-            else:
-                p_sum_g = None; p_cnt_g = None
+                from ._relative import PACKED_ROWS, PACKED_TOKENS
+                h_pk = self.model.backbone.forward_packed(
+                    ids_pk, cu_t, sl_t, max_tl, plan_capacity=min(PACKED_TOKENS, max_tl * PACKED_ROWS),
+                )
+                row_ar = torch.arange(max_wl, device=self.device, dtype=torch.long)[None, :]
+                res_mask_b = row_ar < wl_t[:, None]
+                idx = torch.where(res_mask_b, src_t[:, None] + 1 + row_ar, 0)
+                h_b = h_pk[idx].masked_fill_(~res_mask_b[..., None], 0)
+                del h_pk
+                pm_d = (torch.from_numpy(pool_np).to(self.device, non_blocking=True) if need_pooled else None)
+                top2_g, cf_g, prof_g, ps_g, p_sum_g = self._head_tiles(
+                    h_b, res_mask_b.to(torch.long), max_win, need_pssm, pm_d,
+                    need_top2_conf, exp_m3di_t,
+                )
+            p_cnt_g = pm_d.sum(dim=1) if need_pooled else None
             sub_recs = None; sub_vals_c = None
             if sub_spans is not None:
                 h_f = h_b.float()
@@ -539,7 +582,7 @@ class FastESM3DiRunner:
                             if ok_sum > 0.0:
                                 seg = seg * valid_t[bi, s0:s1, None]
                             sums.append(seg.sum(dim=0))
-                            sub_recs.append((out_slot, ok_sum if ok_sum > 0.0 else float(s1 - s0)))
+                            sub_recs.append((bi, out_slot, ok_sum if ok_sum > 0.0 else float(s1 - s0)))
                 if sums:
                     sub_vals_c = _to_cpu_async(torch.stack(sums))
 
@@ -558,15 +601,20 @@ class FastESM3DiRunner:
             tok_offset += n_btok
         if pending is not None:
             _drain_pending(pending)
-        if hasattr(self.model.backbone, "release_turbo_scratch"):
-            self.model.backbone.release_turbo_scratch()
         return results
 
     @torch.no_grad()
     def _run_window_batches(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None, exp_m3di_t=None, need_top2_conf: bool = True):
         """Run a list of length-bucketed batches; pools hidden states ON-DEVICE to avoid copying L*d tensors."""
         if self._is_cuda and self.arch == "prostt5_enc" and getattr(self.model.backbone, "_turbo_ready", False):
-            return self._run_window_batches_varlen_turbo(batches, need_pssm, need_pooled, max_win, win_overlap, sub_spans=sub_spans, exp_m3di_t=exp_m3di_t, need_top2_conf=need_top2_conf)
+            with torch.cuda.device(self.device):
+                try:
+                    return self._run_window_batches_varlen_turbo(
+                        batches, need_pssm, need_pooled, max_win, win_overlap,
+                        sub_spans=sub_spans, exp_m3di_t=exp_m3di_t, need_top2_conf=need_top2_conf,
+                    )
+                finally:
+                    self.model.backbone.release_turbo_scratch()
         results = []
         dev_type = "cuda" if self._is_cuda else "cpu"
         batches = list(batches)
@@ -604,11 +652,11 @@ class FastESM3DiRunner:
             p_cnt_np = p_cnt_c.numpy() if p_cnt_c is not None else None
             sub_out = None
             if sub_recs_p is not None:
+                sub_out = [[] for _ in b_p]
                 if sub_vals_c is not None:
                     vals_np = sub_vals_c.numpy()
-                    sub_out = [(slot, cnt, vec) for (slot, cnt), vec in zip(sub_recs_p, vals_np)]
-                else:
-                    sub_out = []
+                    for (bi_s, slot, cnt), vec in zip(sub_recs_p, vals_np):
+                        sub_out[bi_s].append((slot, cnt, vec))
             for bi, (seq_i, st, en, sub, L_full) in enumerate(b_p):
                 L = en - st
                 results.append((
@@ -617,7 +665,7 @@ class FastESM3DiRunner:
                     ps_np[bi, :L].copy() if need_pssm else None,
                     p_sum_np[bi].copy() if need_pooled else None,
                     float(p_cnt_np[bi]) if need_pooled else 0.0,
-                    sub_out if bi == 0 else None,
+                    sub_out[bi] if sub_out is not None else None,
                     prof_np[bi, :L].copy() if prof_np is not None else None,
                 ))
 
@@ -689,7 +737,7 @@ class FastESM3DiRunner:
                             if ok_sum > 0.0:
                                 seg = seg * valid_t[bi, s0:s1, None]
                             sums.append(seg.sum(dim=0))
-                            sub_recs.append((out_slot, ok_sum if ok_sum > 0.0 else float(s1 - s0)))
+                            sub_recs.append((bi, out_slot, ok_sum if ok_sum > 0.0 else float(s1 - s0)))
                 if sums:
                     sub_vals_c = torch.stack(sums).to("cpu", non_blocking=True)
             # Single batched pinned-memory async DMA D2H overlapped with CPU unpack of previous batch!
@@ -733,6 +781,7 @@ class FastESM3DiRunner:
         n_sub_out: int = 0,
         need_3di_prof: bool = False,
         need_top2_conf: bool = True,
+        single_seq_batches: bool = False,
     ):
         N = len(aa_arrays)
         s3di_top1 = [np.zeros(len(a), dtype=np.uint8) for a in aa_arrays]
@@ -770,17 +819,11 @@ class FastESM3DiRunner:
         windows.sort(key=lambda x: (len(x[3]), hashlib.blake2b(x[3].tobytes(), digest_size=8).digest()))
         use_varlen = self._is_cuda and self.arch == "prostt5_enc" and getattr(self.model.backbone, "_turbo_ready", False)
         if use_varlen:
-            # Cap at 49,152 real tokens (bounds shared transformer scratch to ~1.6 GB; total search VRAM depends on index size)
-            max_tok_vl = 49152
-            max_bs_vl = 256
-            batches, cur, cur_tok = [], [], 0
-            for w in windows:
-                l = len(w[3]) + 2
-                if cur and (cur_tok + l > max_tok_vl or len(cur) >= max_bs_vl):
-                    batches.append(cur); cur = [w]; cur_tok = l
-                else:
-                    cur.append(w); cur_tok += l
-            if cur: batches.append(cur)
+            # Packed Triton path is bitwise batch-neighbor-invariant on CUDA, so
+            # batched repair encoding matches single-sequence encoding identically.
+            batches = list(self.model.backbone.packed_batches(windows))
+        elif single_seq_batches:
+            batches = [[w] for w in windows]
         else:
             is_turbo_pad = self._is_cuda and self.arch == "prostt5_enc" and getattr(self.model.backbone, "_turbo_padded_ready", False)
             max_tok = (32768 if is_turbo_pad else (16384 if self.arch == "prostt5_enc" else 48000)) if self._is_cuda else 4096

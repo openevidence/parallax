@@ -249,6 +249,17 @@ def main(argv: list[str] | None = None):
 
     args = p.parse_args(argv)
     is_light = bool(getattr(args, "fast", False) or args.cmd == "download-db")
+    # Start checksum I/O before importing torch, unless the user explicitly
+    # asked for one CPU thread. Never touch model files on the --fast path.
+    if (not is_light and args.cmd != "build-native" and args.threads != 1
+            and (args.device == "auto" or args.device.startswith("cuda"))):
+        from ._checkpoint import overlap_digest
+        with overlap_digest(args.model_dir):
+            return _run(args, is_light)
+    return _run(args, is_light)
+
+
+def _run(args, is_light):
     if getattr(args, "threads", None):
         _apply_threads(args.threads, skip_heavy_imports=is_light)
 

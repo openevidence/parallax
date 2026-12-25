@@ -1,9 +1,9 @@
 """Inference schedule for bfloat16 T5 encoder-only states with relative attention.
 
-All matrix multiplies, SDPA choices, input lengths and real-valued formulas
-are unchanged. The encoder shares one attention bias within a forward and is
-enabled only after passing a load-time bitwise twin self-test against the
-installed HuggingFace T5EncoderModel.
+The reference implementation shares one attention bias per forward and is
+verified bitwise against the installed HuggingFace T5EncoderModel. The
+packed inference path separately checks the same real-valued formulas with
+its own BF16 matrix reduction order and relative-bias attention tiles.
 """
 from __future__ import annotations
 
@@ -18,6 +18,13 @@ from torch import nn
 import torch.nn.functional as F
 
 
+# Bound shared projection scratch for packed inference; this is also the
+# geometry at which the device chooses its canonical reduction schedule.
+PACKED_TOKENS = 49152
+PACKED_ROWS = 256
+_RMS_MIN_ROWS = 16  # contract of parallax_cuda_rms1024
+
+
 def supported(device, dtype):
     """Capability guard for the narrow bfloat16 T5 encoder (no hardcoded version pins)."""
     if not str(device).startswith("cuda") or dtype != torch.bfloat16:
@@ -30,7 +37,67 @@ def supported(device, dtype):
 
 def make_config(raw):
     from transformers import T5Config
-    c = T5Config(**raw)
+    return _checked_config(T5Config(**raw))
+
+
+def inference_config(raw, device):
+    """Avoid loading the entire model library just to parse a known config.
+
+    Certify the exact JSON with the installed T5Config first.  A marker stores
+    no config data: every value used by the encoder must be present verbatim in
+    that JSON, with the same type as the framework returned.  Absent defaults,
+    normalized aliases, version/source changes and unreadable caches go through
+    the parser.  The independent numerical twin check is still mandatory.
+    """
+    import hashlib
+    import json
+
+    try:
+        marker, env = _relative_cache_path(
+            torch.device(device), raw["relative_attention_num_buckets"],
+            raw["relative_attention_max_distance"], raw["layer_norm_epsilon"],
+        )
+        payload = json.dumps(raw, allow_nan=False, separators=(",", ":"))
+        key = hashlib.sha256((env + "\n" + payload).encode()).hexdigest()
+        cert = marker.with_name(f"rel_config_{key}.ok")
+        fields = (
+            "is_decoder", "is_encoder_decoder", "use_cache", "model_type",
+            "is_gated_act", "feed_forward_proj", "dense_act_fn", "output_attentions",
+            "output_hidden_states", "return_dict", "dropout_rate", "num_layers",
+            "num_heads", "d_kv", "d_model", "d_ff", "vocab_size",
+            "relative_attention_num_buckets", "relative_attention_max_distance",
+            "layer_norm_epsilon",
+        )
+        values = {k: raw[k] for k in fields}
+        values["_experts_implementation"] = raw.get("_experts_implementation")
+    except (KeyError, TypeError, ValueError, OSError):
+        return make_config(raw)
+    try:
+        if cert.is_file() and cert.read_text().strip() == key:
+            return _checked_config(SimpleNamespace(**values))
+    except (OSError, UnicodeError):
+        pass
+    parsed = make_config(raw)
+    if parsed is not None and all(
+        type(getattr(parsed, k, None)) is type(value) and getattr(parsed, k, None) == value
+        for k, value in values.items()
+    ):
+        try:
+            cert.parent.mkdir(parents=True, exist_ok=True)
+            from tempfile import NamedTemporaryFile
+            with NamedTemporaryFile(mode="w", dir=cert.parent, delete=False) as tmp:
+                tmp.write(key)
+            try:
+                os.replace(tmp.name, cert)
+            finally:
+                from pathlib import Path
+                Path(tmp.name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return parsed
+
+
+def _checked_config(c):
     valid = (
         getattr(c, "_experts_implementation", None) is None
         and not c.is_decoder
@@ -82,7 +149,7 @@ def _try_normalize(x, gamma, eps):
         or x.is_neg()
         or gamma.is_neg()
         or (x.data_ptr() | gamma.data_ptr()) & 7
-        or not (16 * 1024 <= x.numel() < (1 << 29))
+        or not (_RMS_MIN_ROWS * 1024 <= x.numel() < (1 << 29))
         or not (math.isfinite(eps) and eps > 0.0)
         or x.device.index != torch.cuda.current_device()
         or torch.cuda.is_current_stream_capturing()
@@ -248,7 +315,7 @@ def _get_triton_varlen_kernel():
         import triton
         import triton.language as tl
 
-        @triton.jit
+        @triton.jit(do_not_specialize=["L_max"])
         def _t5_varlen_flash_fwd(
             QKV_ptr,
             Bias1d_ptr,
@@ -263,6 +330,7 @@ def _get_triton_varlen_kernel():
             D_KV: tl.constexpr,
             BLOCK_M: tl.constexpr,
             BLOCK_N: tl.constexpr,
+            GROUPED_KEYS: tl.constexpr,
         ):
             pid_m = tl.program_id(0)
             pid_bh = tl.program_id(1)
@@ -305,7 +373,13 @@ def _get_triton_varlen_kernel():
                 m_ij = tl.maximum(m_i, tl.max(qk, 1))
                 p = tl.exp(qk - m_ij[:, None])
                 alpha = tl.exp(m_i - m_ij)
-                l_i = l_i * alpha + tl.sum(p, 1)
+                if GROUPED_KEYS:
+                    # Preserve the reduction of 8 contiguous groups of 8 lanes.
+                    tl.static_assert(BLOCK_N == 64)
+                    ps = tl.reshape(p, (BLOCK_M, 8, 8))
+                    l_i = l_i * alpha + tl.sum(tl.sum(ps, 2), 1)
+                else:
+                    l_i = l_i * alpha + tl.sum(p, 1)
                 acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
                 m_i = m_ij
 
@@ -463,6 +537,18 @@ class RelativeEncoder(nn.Module):
         kern = _get_triton_varlen_kernel()
         if kern is not None and int(self.config.d_kv) in (16, 32, 64, 128):
             try:
+                from ._lt import check_packed_plans
+                check_packed_plans(
+                    self.encoder.embed_tokens.weight,
+                    self.config,
+                    capacities=(
+                        min(PACKED_TOKENS, (_RMS_MIN_ROWS + 2) * PACKED_ROWS),
+                        min(PACKED_TOKENS, (_RMS_MIN_ROWS + 3) * PACKED_ROWS),
+                        min(PACKED_TOKENS, 128 * PACKED_ROWS),
+                        PACKED_TOKENS,
+                    ),
+                    rows_samples=(_RMS_MIN_ROWS, _RMS_MIN_ROWS + 1, sum(ls)),
+                )
                 ok_v = True; min_v_cos = 1.0
                 with torch.no_grad():
                     pk_h = self.forward_packed(
@@ -483,6 +569,7 @@ class RelativeEncoder(nn.Module):
                 if not ok_v:
                     self._turbo_err = f"low_varlen_cos={min_v_cos:.6f}"
             except Exception as exc:
+                self.release_turbo_scratch()
                 self._turbo_ready = False
                 self._turbo_err = f"varlen_exc={exc}"
 
@@ -580,51 +667,105 @@ class RelativeEncoder(nn.Module):
         self._rel_bias_1d_cache = (max_len, device, tbl)
         return tbl
 
+    def packed_batches(self, windows):
+        """Pack together only rows with identical numerical projection schedules.
+
+        A full batch is constrained by both the window count and token budget.
+        Select the device plan at this capacity for each length, independent of
+        how many other inputs happen to be present. Equal plans may share an
+        unpadded GEMM; the length sort remains stable inside each group.
+        """
+        from ._lt import projection_key
+        weight = self.encoder.embed_tokens.weight
+        keys, groups = {}, {}
+        for w in windows:
+            capacity = min(PACKED_TOKENS, (len(w[3]) + 2) * PACKED_ROWS)
+            if capacity not in keys:
+                keys[capacity] = projection_key(weight, self.config, capacity)
+            groups.setdefault(keys[capacity], []).append(w)
+        for group in groups.values():
+            batch, used = [], 0
+            for w in group:
+                tokens = len(w[3]) + 2
+                if batch and (used + tokens > PACKED_TOKENS or len(batch) >= PACKED_ROWS):
+                    yield batch
+                    batch, used = [], 0
+                batch.append(w)
+                used += tokens
+            if batch:
+                yield batch
+
+    def reserve_packed(self, tokens):
+        # Allocate from the largest actual microbatch, not the ascending sequence of
+        # smaller ones. Attention, QKV and FFN each live for one layer at most.
+        weight = self.encoder.embed_tokens.weight
+        cfg = self.config
+        width = cfg.num_heads * cfg.d_kv
+        words = tokens * max(3 * width, cfg.d_ff)
+        att = getattr(self, "_pk_attn_buf", None)
+        if (att is None or att.shape[0] < tokens or att.shape[1] != width
+                or att.device != weight.device or att.dtype != weight.dtype):
+            self._pk_attn_buf = weight.new_empty((tokens, width))
+        slab = getattr(self, "_pk_big_buf", None)
+        if (slab is None or slab.numel() < words or slab.device != weight.device
+                or slab.dtype != weight.dtype):
+            self._pk_big_buf = weight.new_empty(words)
+
     def forward_packed(
         self,
         input_ids_packed: torch.Tensor,
         cu_seqlens_i32: torch.Tensor,
         seqlens_i32: torch.Tensor,
         max_seqlen: int,
+        *,
+        plan_capacity: int = PACKED_TOKENS,
     ) -> torch.Tensor:
-        if self.training:
-            raise RuntimeError("The inference-only T5 runner requires evaluation mode")
+        if self.training or torch.is_grad_enabled():
+            raise RuntimeError("Packed T5 encoding requires evaluation mode without gradients")
         kern = _get_triton_varlen_kernel()
         c = self.config
         B = int(seqlens_i32.shape[0]); H = int(c.num_heads); D_KV = int(c.d_kv); Z = H * D_KV
+        real_tokens = input_ids_packed.numel()
+        if 0 < real_tokens < _RMS_MIN_ROWS:
+            # Keep the native normalization reduction for tiny packed inputs.
+            input_ids_packed = F.pad(input_ids_packed, (0, _RMS_MIN_ROWS - real_tokens))
         x = self.encoder.embed_tokens(input_ids_packed)
         N_tok = int(x.shape[0])
         if N_tok == 0 or B == 0:
             return x
         bias_1d = self._toeplitz_rel_bias_1d(int(max_seqlen), x.device)
-        big_cols = max(3 * Z, int(c.d_ff))
-        need_big = N_tok * big_cols
-        attn_buf = getattr(self, "_pk_attn_buf", None)
-        if attn_buf is None or attn_buf.shape[0] < N_tok or attn_buf.shape[1] != Z or attn_buf.device != x.device or attn_buf.dtype != x.dtype:
-            self._pk_attn_buf = torch.empty((N_tok, Z), dtype=x.dtype, device=x.device)
-        big_buf = getattr(self, "_pk_big_buf", None)
-        if big_buf is None or big_buf.numel() < need_big or big_buf.device != x.device or big_buf.dtype != x.dtype:
-            self._pk_big_buf = torch.empty(need_big, dtype=x.dtype, device=x.device)
+        self.reserve_packed(N_tok)
         attn_out = self._pk_attn_buf[:N_tok]
+        if real_tokens < N_tok:
+            attn_out[real_tokens:].zero_()
         qkv = self._pk_big_buf[: N_tok * 3 * Z].view(N_tok, 3 * Z)
         h_ff = self._pk_big_buf[: N_tok * int(c.d_ff)].view(N_tok, int(c.d_ff))
-        blk_m = 64; blk_n = 64; n_warps = 8 if D_KV >= 128 else 4
+        blk_m = blk_n = 64
+        # SM8x (Ampere/Ada) MMA2 reduces a 128-wide head across eight 8-lane
+        # groups; preserve that grouping explicitly on the narrower 4-warp CTA.
+        # SM90+ uses native row reduction (exact on H100; minor BF16 rounding
+        # shifts on Blackwell with unchanged search accuracy).
+        grouped_keys = D_KV == 128 and torch.cuda.get_device_capability(x.device)[0] == 8
         grid = ((int(max_seqlen) + blk_m - 1) // blk_m, B * H)
-        for blk in self.encoder.block:
-            att, ff = blk.layer
-            v = att.layer_norm(x)
-            torch.mm(v, blk._w_qkv_t, out=qkv)
-            kern[grid](
-                qkv, bias_1d, cu_seqlens_i32, seqlens_i32, attn_out,
-                qkv.stride(0), attn_out.stride(0), bias_1d.stride(0), int(max_seqlen),
-                N_HEADS=H, D_KV=D_KV, BLOCK_M=blk_m, BLOCK_N=blk_n, num_warps=n_warps, num_stages=2,
-            )
-            torch.addmm(x, attn_out, blk._o_wt, out=x)
-            v2 = ff.layer_norm(x)
-            torch.mm(v2, blk._wi_wt, out=h_ff)
-            F.relu_(h_ff)
-            torch.addmm(x, h_ff, blk._wo_wt, out=x)
-        return self.encoder.final_layer_norm(x)
+        from ._lt import packed_projections
+        with packed_projections(x, c, plan_capacity) as (qkvp, op, wip, wop):
+            for blk in self.encoder.block:
+                att, ff = blk.layer
+                v = att.layer_norm(x)
+                qkvp(v, blk._w_qkv_t, qkv)
+                kern[grid](
+                    qkv, bias_1d, cu_seqlens_i32, seqlens_i32, attn_out,
+                    qkv.stride(0), attn_out.stride(0), bias_1d.stride(0), int(max_seqlen),
+                    N_HEADS=H, D_KV=D_KV, BLOCK_M=blk_m, BLOCK_N=blk_n,
+                    GROUPED_KEYS=grouped_keys, num_warps=4, num_stages=1,
+                )
+                op(attn_out, blk._o_wt, x)
+                v2 = ff.layer_norm(x)
+                wip(v2, blk._wi_wt, h_ff)
+                del v, v2
+                wop(h_ff, blk._wo_wt, x)
+        return self.encoder.final_layer_norm(x)[:real_tokens]
+
 
 def _relative_cache_path(dev, n_buckets: int, max_dist: int, eps: float):
     import hashlib

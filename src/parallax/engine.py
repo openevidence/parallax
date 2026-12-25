@@ -38,6 +38,7 @@ import numpy as np
 import torch
 
 from ._defaults import DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT
+from ._checkpoint import DEFAULT_MODEL_NAME, default_cache_dir, checked_load
 from .tables import (
     STOP_IDX, rvq_conf_scale_lut,
     BLOSUM62_KL_NATS, PROF_3DI_SCALE,
@@ -78,7 +79,6 @@ from ._host_arrays import (
 )
 
 # Pure-MIT pretrained weights archive (weights unchanged from v0.9.0; v0.10.0 calibration is bundled in _data/)
-DEFAULT_MODEL_NAME = "parallax_prostt5_v11"
 DEFAULT_MODEL_URL = (
     "https://github.com/openevidence/parallax/releases/download/v0.11.0/"
     "parallax_prostt5_v11.tar.gz"
@@ -146,14 +146,6 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
-
-
-def default_cache_dir() -> Path:
-    override = os.environ.get("PARALLAX_CACHE_DIR")
-    if override:
-        return Path(override).expanduser()
-    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    return base / "parallax"
 
 
 _KNOWN_MODEL_FILES = (
@@ -430,8 +422,11 @@ class ParallaxModels:
         _explicit_model_dir = model_dir is not None
         self.model_dir = resolve_model_dir(model_dir, quiet=quiet)
         self.device = _resolve_device(device)
-        self.model_sha256 = _sha256_file(self.model_dir / "esm3di.pt")[:16]
-        self.runner = FastESM3DiRunner(self.model_dir, device=self.device)
+        digest, self.runner = checked_load(
+            self.model_dir / "esm3di.pt", _sha256_file,
+            lambda: FastESM3DiRunner(self.model_dir, device=self.device),
+        )
+        self.model_sha256 = digest[:16]
         cb = np.load(self.model_dir / "codebooks.npz")
         self.rvq_cb = np.ascontiguousarray(cb["rvq_cb"], dtype=np.float32)
         self.aa_bg = np.ascontiguousarray((cb["aa_bg"] if "aa_bg" in cb else AA_BG_PROBS).astype(np.float32))
@@ -490,6 +485,13 @@ class ParallaxModels:
                     break
                 except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
                     continue
+
+    def acquire_runner(self):
+        """Return the live encoder runner, lazily reloading it only when needed."""
+        if self.runner is None:
+            self.runner = FastESM3DiRunner(self.model_dir, device=self.device)
+        return self.runner
+
 
 class ParallaxBlock:
     """Memory-mapped target database block (<= ~250M AA, ~1.3 GB hot DP + PQ-60).
@@ -2601,7 +2603,7 @@ def search(
             blk.release_transient()
         return merged_p
 
-    def _refine_bx_chunk(r1_hits: list[list[dict]], qdata_0: dict, qa_j_0: np.ndarray, qb_0: np.ndarray, q_gpu_0: dict | None = None, r1_seed_hits: list[list[dict]] | None = None):
+    def _refine_bx_chunk(r1_hits: list[list[dict]], qdata_0: dict, qa_j_0: np.ndarray, qb_0: np.ndarray, q_gpu_0: dict | None = None, r1_seed_hits: list[list[dict]] | None = None, release_runner_after: bool = False):
         """Run Pass 2..n_iters aligned-footprint 3Di profile refinement on a single blastx chunk."""
         if n_iters <= 1 or not use_joint_channel or qdata_0.get("q_3di_prof") is None:
             return r1_hits
@@ -2626,7 +2628,12 @@ def search(
                 act_cand, _seed_src, k_work, prev_sigs, qdata_0, qa_j_cur,
                 q3_cur, qp_cur, qb_cur, idx, models, inc_ev_eff, n_iters, seed_guar_by_q_locus,
                 q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter,
+                allow_lazy_runner=own_model,
             )
+            if own_model and release_runner_after and _it == n_iters and models.runner is not None:
+                models.runner = None
+                if use_gpu:
+                    torch.cuda.empty_cache()
             if pr is None:
                 break
             ref_q = pr["refined_q"]
@@ -2722,7 +2729,7 @@ def search(
                     qdata['reflections'] = _compact.Reflections()
                 r1_seed_c1 = [] if (n_iters > 1 and e_work > _e_seed_cap) else None
                 chained_r1 = _run_bx_pass_chunk(qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, q_gpu, seed_hits_out=r1_seed_c1)
-                chained_all = _refine_bx_chunk(chained_r1, qdata, q_alpha_joint, q_bias, q_gpu_0=q_gpu, r1_seed_hits=r1_seed_c1[0] if r1_seed_c1 else None)
+                chained_all = _refine_bx_chunk(chained_r1, qdata, q_alpha_joint, q_bias, q_gpu_0=q_gpu, r1_seed_hits=r1_seed_c1[0] if r1_seed_c1 else None, release_runner_after=exhausted)
                 del q_gpu
                 _emit_chunk(chained_all)
                 del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, chained_r1, chained_all
@@ -2740,7 +2747,7 @@ def search(
                     q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias)
                     r1_seed_c2 = [] if (n_iters > 1 and e_work > _e_seed_cap) else None
                     merged_r1 = _run_bx_pass_chunk(qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, q_gpu, seed_hits_out=r1_seed_c2)
-                    merged_all = _refine_bx_chunk(merged_r1, qdata, q_alpha_joint, q_bias, q_gpu_0=q_gpu, r1_seed_hits=r1_seed_c2)
+                    merged_all = _refine_bx_chunk(merged_r1, qdata, q_alpha_joint, q_bias, q_gpu_0=q_gpu, r1_seed_hits=r1_seed_c2, release_runner_after=True)
                     del q_gpu
                     _emit_chunk(merged_all)
                     del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, merged_r1, merged_all
@@ -3133,6 +3140,7 @@ def search(
                                         idx, models, inc_ev_eff, n_iters, seed_guar_mc[ci],
                                         q_gpu=qg_ci, use_gpu=use_gpu,
                                         use_dense_prefilter=use_dense_prefilter, defer_barycenter=True,
+                                        allow_lazy_runner=own_model,
                                     )
                                     del qg_ci
                                     if pr_ci is None:
@@ -3193,6 +3201,10 @@ def search(
                                             if len(mc_bary_seeds) >= _MC_BARY_WAVE_LOCI:
                                                 _flush_mc_bary_wave()
                                     act_cand_mc[ci] = ref_q_ci
+                                if own_model and _it == n_iters and models.runner is not None:
+                                    models.runner = None
+                                    if use_gpu:
+                                        torch.cuda.empty_cache()
                                 if not active_chunks:
                                     break
                                 _flush_mc_bary_wave()

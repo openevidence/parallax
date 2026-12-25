@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.22.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.22.1)
+[![Release](https://img.shields.io/badge/release-v0.23.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.23.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,30 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.22.0
+## What's New in v0.23.0
+
+- **Packed Length-Derived T5 Encoder (`_lt.py`, `_relative.py`, `_checkpoint.py`, `esm3di.py`):** Pins cuBLASLt BF16 projections to fixed length-derived capacities (persistent handles, memoized keys, load-time plan checks), pads head tiles, groups SM8x 64-key Triton reductions into 8×8, and aligns subwindow summation order across packed and fallback paths. On the packed Triton CUDA path, encoding is bitwise invariant to batch neighbors (**0** diffs across 47,751 residues) and eliminates GPU `tblastn` 50-vs.-400 query-batch drift (**0** differing rows).
+- **1.25× Faster Encoding & Lower GPU Memory (H100 3× Warm Alternating):** On 10,000 × 558,661 Swiss-Prot `blastp` (`-n 2`), encoding speeds up **1.25×** (14.24 → **11.43 s**), wall drops 39.25 → **36.43 s** (**274.5 q/s**), active VRAM stays 8.83 GB, and PyTorch caching-allocator reservation drops 22.49 → **9.58 GB** (-57.4%). True active VRAM drops on `makedb` 5k (6.59 → **4.90 GB**, 7.54 → **6.29 s**) and `Dev EVE` (6.96 → **5.17 GB**, 113.27 → **102.03 s**).
+- **Frameshift-Repaired Locus Re-Encoding (`_iterative.py`, `engine.py` — No New Sensitive Constant):** Reconstructs stop-free peptides per Pass-1 aligned span (**99/100**, **100/100**, **100/100** close-gene operons tried at 0/20/40-nt gaps), re-encodes them in packed Triton batches on CUDA, accepts repairs strictly when mean confidence beats both prior tokens and the best single frame (GC-rich 95% GC3 5%-indel SF **0.4989**), and keeps CLI *Sulfolobus* active VRAM flat (**6.90 == 6.90 GB**, reserved 19.01 → **7.87 GB**).
+- **Frameshift Homology Breakthrough:** On 500-query `CATH40-fs5` (H100 3× alternating), **strict non-self** superfamily AUC1 jumps 0.2728 → **0.3273** (**+5.45 pp**) and **default** jumps 0.3354 → **0.5168** (**+18.14 pp**, F1@1e-3 0.7367 → **0.8754**). Real *Synechocystis* 5% fs vs. 558k gains **+22.7%** pairs@1e-3 (**109,111 → 133,885**); 10,000 noisy 3%-indel reads gain **+39,401** pairs@1e-3 (+7.56%, **0** reads lost, 140.3 → **138.4 s**).
+- **Honest Scope & Tradeoffs:** On H100, `blastp`, CATH40 150 bp / 300 bp reads, and all 4 `--fast` 4-CDS runs are SHA-256 bit-identical to v0.22.0; frameshift repair also rewrites loci in intact `blastx` genes (e.g., 75/1,000 CATH40 and 148/2,317 *Sulfolobus* genes, changing 8 of 14 H100 outputs while matching v0.22.0 byte-for-byte with repair off). Other GPU generations (e.g., B200) can vary on ~0.39% of borderline 3Di labels at unchanged accuracy. On `CATH40-fs5`, restored sensitivity adds 1 borderline decoy@1e-3 (0 → 1, 0@1e-5; intact `CATH40-bx` drops 8 → **7**) and more wrong-fold pairs@1e-3 (strict 23 → 71, default 23 → 209); repaired runs add modest wall time (`CATH40-fs5` 4.25 → 5.07 s, *Sulfolobus* 41.29 → 43.16 s).
+
+#### Packed Encoder & Frameshift Repair Paired Benchmarks (H100 3× Warm Alternating, v0.22.0 vs. v0.23.0)
+
+| Benchmark (H100 3× Alternating Median) | v0.22.0 Wall / Active / Res. VRAM | **v0.23.0 Wall / Active / Res. VRAM** | Key Accuracy / Output Parity |
+|---|---:|---:|---:|
+| **10k × 558k `blastp` (`-n 2`)** | 39.25 s / 8.83 / 22.49 GB | **36.43 s / 8.83 / 9.58 GB** | Enc 14.24 → **11.43 s**; SHA-256 exact |
+| **Database Build (`makedb` 5k)** | 7.54 s / 6.59 / 13.57 GB | **6.29 s / 4.90 / 5.19 GB** | **-1.69 GB** active VRAM, **-8.38 GB** reserved |
+| **Dev EVE Contigs (1,500q)** | 113.27 s / 6.96 / 8.62 GB | **102.03 s / 5.17 / 5.66 GB** | AUPRC **0.2578**, Rec **0.1867**, FP **5** |
+| **SCOPe40 2.08 `blastp` (1,000q)** | 2.15 s / 6.72 / 8.02 GB | **2.08 s / 5.06 / 6.00 GB** | SF **0.6412**, F1 **0.9248** (SHA-256 exact) |
+| **CATH40 `blastp` (1,000q)** | 1.95 s / 6.59 / 7.88 GB | **1.99 s / 5.03 / 5.84 GB** | SF **0.6114**, F1 **0.9246** (SHA-256 exact) |
+| **CATH40 `blastx` Full (1,000q)** | 5.94 s / 6.52 / 14.34 GB | **6.17 s / 5.04 / 5.97 GB** | SF **0.5976**, decoys 8 → **7** |
+| **CATH40 ONT 5% fs (500q, strict)** | 4.03 s / 6.74 / 13.91 GB | **4.28 s / 5.02 / 6.28 GB** | SF 0.2728 → **0.3273** (+5.45 pp) |
+| **CATH40 ONT 5% fs (500q, default)** | 4.25 s / 6.74 / 13.91 GB | **5.07 s / 5.02 / 6.28 GB** | SF 0.3354 → **0.5168**, F1 **0.8754** |
+| ***Synechocystis* 5% fs vs. 558k** | 25.72 s / 8.38 / 18.77 GB | **27.06 s / 8.75 / 9.87 GB** | Pairs@1e-3 109,111 → **133,885** (+22.7%) |
+| ***Sulfolobus* CDS vs. 558k** | 41.29 s / 9.16 / 19.00 GB | **43.16 s / 9.16 / 10.11 GB** | Hits@1e-5 **1569**; CLI active **6.90 == 6.90 GB** |
+
+### Highlights from v0.22.0
 
 - **Posterior-Evidence `--fast` Pure-CPU Engine (`libparallax_seqcpu` ABI v10):** Replaces the fixed top-128 donor cap in direct `--fast` search with a query-length adaptive reserve and a fused, coherent leave-target-out posterior likelihood model calibrated for correlated paralog families. Across all 6 structural suites on 32 CPU threads (zero GPU), every superfamily AUC1 and F1@1e-3 rises vs. v0.21.0 (F1 +1.48 to +5.12 pp, beating DIAMOND `--ultra -F 15` on all 6/6 superfamily AUC1s and 5/6 F1@1e-3 — 11 of 12, trailing by 0.27 pp on 150 bp: 0.5556 vs. 0.5583 — with 0 strict decoys@1e-5 and fewer wrong folds) while running 1.08×–2.15× faster.
 - **Up to 5.41× Faster `--fast` Read Search & Powered Correlated-Family Nulls:** On 33,333 simulated 150-nt reads vs. 558,661 Swiss-Prot proteins (3× warm alternating 32t medians), `--fast` drops from 63.74 to **11.78 s** (**5.41×** vs. v0.21.0; **4.31×** faster than DIAMOND 2.1.3 `--ultra -F 15` at 50.78 s and **1.30×** faster than DIAMOND `--sensitive` at 15.35 s) while finding **10,315** reads@1e-5 (vs. 9,609 DIAMOND `--ultra` and 8,710 `--sensitive`). On 4-species unseen CDS, `--fast` runs **1.86×–2.39×** faster (mean wall 8.51 → **4.18 s**) at 0.5484 mean discovery@1e-5 (still ahead of DIAMOND `--ultra -F 15` 0.5429 and MMseqs2 0.4901). On 30,000 distinct shuffled Swiss-Prot genes vs. 558k Swiss-Prot (nominal 30 / 3 / 0.3 / 0.03 at 1e-3 / 1e-4 / 1e-5 / 1e-6), `--fast` gives **23 / 8 / 3 / 2** FPs (2.61× faster: 91.2 → 35.0 s; 12×–21× fewer FPs than DIAMOND `--ultra` at 1e-3..1e-5), and on 29,212 distinct reversed Swiss-Prot genes gives **51 / 18 / 8 / 2** FPs (2.67× faster: 105.4 → 39.5 s; cutting strict FPs vs. v0.21.0's 39 / 18 / 14 / 8 and 11×–52× fewer than DIAMOND `--ultra`'s 565 / 280 / 168 / 105); 60,000 shuffled proteins give **31 / 5 / 1 / 0** (nominal 60 / 6 / 0.6 / 0.06), and synthetic 200×20 paralog families give **0** strict FPs@1e-5 across all 4 query sets.
@@ -269,7 +292,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
 - **Fast CPU Platform & Option Scope:** On Linux, `--fast` uses OpenMP multi-threading; on macOS, `--fast` runs single-threaded. `--max-hsps` and `--resume` apply to default mode only, and `tblastn`/`tblastx --fast` emit one best HSP per pair. Custom `cal` dicts passed to `fast_search` must carry `"method": "sequence_b62_joint_renewal"` (legacy v0.18–v0.21 calibration dicts raise `ValueError`).
 - **Fast CPU Contigs, Memory & Repeats:** Query streaming bounds RAM across records (not within one giant chromosome), `-k` caps hits per query record, DNA queries and `--fast tblastx` subjects > 12 kb window at 12 kb / 9 kb stride (3 kb overlap guaranteeing 100% coverage up to 1,000 aa; genes > 1,000 aa centered on a window seam truncate to one shortened row with worst-case `50% + 500 / L_aa`, whereas v0.21.0 `--fast tblastx` returned subjects whole; revcomp parity holds up to 12 kb; proteins align unclipped), and long shared homopolymers (e.g. 60-aa poly-Q) can shadow a single seed anchor.
 - **Multi-Block Sharding (`--fast`):** Target-shuffle and 1-block vs. 4-block invariance are SHA-256 exact at matching block layouts.
-- **Iterative `-e` / `-k` Invariance Scope (`-n` accepts `1` or `2`):** Pass-1 seed selection, profiles, and shared hit E-values are invariant for all `-k <= 500` (0 E-value changes between `-k 50` and `-k 500` on both `blastp` and `blastx`) and `-e >= 1e-3` (0 gained hits and 0 E-value changes between `-e 1e-3` and `-e 10`, alongside 24 of 42,161 `blastp` and 18 of 40,949 `blastx` boundary losses). Above `-k 500`, the adaptive prefilter widens its Pass-1 candidate ceiling to `k_cap = max(128, k)`.
+- **Iterative `-e` / `-k` Invariance Scope (`-n` accepts `1` or `2`):** Pass-1 seed selection, profiles, and shared hit E-values are invariant for all `-k <= 500` (0 E-value changes between `-k 50` and `-k 500` on both `blastp` and `blastx`) and `-e >= 1e-3` (0 gained hits and 0 E-value changes between `-e 1e-3` and `-e 10`, alongside 23 of 42,167 `blastp` and 21 of 40,967 `blastx` boundary losses). Above `-k 500`, the adaptive prefilter widens its Pass-1 candidate ceiling to `k_cap = max(128, k)`.
 - **Encoder Training Overlap:** ProstT5-24L was pretrained on UniRef50 and AlphaFoldDB (identical to Foldseek-ProstT5).
 
 ---
@@ -281,7 +304,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.22.1},
+  version = {0.23.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

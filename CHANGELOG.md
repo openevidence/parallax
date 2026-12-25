@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.22.1] - 2026-12-25
+
+### Fixed
+- **Apple Silicon (`macos-15 / arm64`) CPU Wave-Split Bit-Exactness (`src/parallax/_fold_manifold.py`, `src/parallax/quantize.py`):** Runs the lightweight CPU-only query linear transform, PQ LUT build, and PQ score accumulation inside `dense_topk_whitened` in `float64` before rounding back to `float32`, eliminating 1-ULP Apple Accelerate / AMX row-position GEMM drift across arbitrary wave splits (`test_dense_topk_whitened_wave_split_invariant` passes bit-exact across all CPU and GPU backends). Zero changes to GPU CUDA paths or pure-CPU `--fast` paths.
+
 ## [0.22.0] - 2026-12-25
 
 ### Added & Changed

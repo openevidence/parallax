@@ -190,6 +190,14 @@ def _pq_accumulate(lut: torch.Tensor, codes_u8_bt_m: torch.Tensor, group: int) -
     # Stock flat gather fallback (fastest on CPU & non-divisible M)
     m_off = (torch.arange(n_sub, device=lut.device, dtype=torch.int64) * PQ_K).unsqueeze(0)
     t_idx_flat = codes_u8_bt_m.to(torch.int64) + m_off
+    if not lut.is_cuda:
+        lut64 = lut.to(torch.float64)
+        scores64 = torch.zeros((nq, bt), dtype=torch.float64, device=lut.device)
+        for m0 in range(0, n_sub, group):
+            m1 = min(n_sub, m0 + group)
+            idx_sl = t_idx_flat[:, m0:m1].reshape(-1)
+            scores64 += lut64[:, idx_sl].reshape(nq, bt, m1 - m0).sum(dim=2)
+        return scores64.to(torch.float32)
     scores = torch.zeros((nq, bt), dtype=torch.float32, device=lut.device)
     for m0 in range(0, n_sub, group):
         m1 = min(n_sub, m0 + group)

@@ -340,3 +340,158 @@ def test_v0190_fast_tblastn_long_chromosome_sensitivity_and_batch_invariance(tmp
     r1   = [ln for ln in (tmp_path / "b1.tsv").read_text().splitlines() if ln.startswith("p0\t")]
     r101 = [ln for ln in (tmp_path / "b101.tsv").read_text().splitlines() if ln.startswith("p0\t")]
     assert r1 == r101 and len(r1) >= 1
+
+
+def test_peer_delta_zero_weight_and_unequal_weight_order_invariance():
+    """Identical targets with zero or unequal weights must yield order-invariant
+    leave-sequence-out peer deltas without zero-weight donor poisoning."""
+    rng = np.random.default_rng(4701)
+    seq = rng.integers(0, 20, 96, dtype=np.uint8)
+    x, y = seq.copy(), seq.copy()
+    x[6::9] = (x[6::9] + 1) % 20
+    y[3::7] = (y[3::7] + 3) % 20
+    lib, ptr = fc._load_seqcpu_lib(), fc._ptr
+    model = fc._ancestry_model()
+    qo, qa = _pack([seq])
+
+    def run(targets, weights):
+        to, ta = _pack(targets)
+        n = len(targets)
+        starts = np.array([0, n], np.int64)
+        ids = np.arange(n, dtype=np.int32)
+        anchor = np.zeros(n, np.int32)
+        w = np.asarray(weights, np.float64)
+        out = np.full((n, 2), np.nan, np.float64)
+        lib.fast_cpu_peer_delta(
+            1, ptr(starts), ptr(ids), ptr(anchor), ptr(anchor), ptr(qo), ptr(qa), 1,
+            ptr(to), ptr(ta), fc.FAST_HALF_BAND, fc.FAST_GO, fc.FAST_GE, fc.FAST_FS,
+            fc.FAST_STOP_PEN, ptr(model), ptr(w), ptr(out),
+        )
+        assert np.all(np.isfinite(out))
+        return out
+
+    ref_10 = run([x, y], [1.0, 0.0])
+    ref_11 = run([x, y], [1.0, 1.0])
+    assert np.all(np.abs(ref_10[1]) > 1.0)
+
+    # Zero-weight duplicate placed before positive-weight duplicate must not poison donor voting.
+    o_100 = run([x, x, y], [1.0, 0.0, 0.0])
+    o_010 = run([x, x, y], [0.0, 1.0, 0.0])
+    np.testing.assert_array_equal(o_100, o_010)
+    np.testing.assert_array_equal(o_010[2], ref_10[1])
+
+    o_101 = run([x, x, y], [1.0, 0.0, 1.0])
+    o_011 = run([x, x, y], [0.0, 1.0, 1.0])
+    np.testing.assert_array_equal(o_101, o_011)
+    np.testing.assert_array_equal(o_011[2], ref_11[1])
+
+    # Unequal positive weights on identical sequences must deterministically use the highest weight.
+    o_hi_lo = run([x, x, y], [1.0, 0.2, 0.0])
+    o_lo_hi = run([x, x, y], [0.2, 1.0, 0.0])
+    np.testing.assert_array_equal(o_hi_lo, o_lo_hi)
+    np.testing.assert_array_equal(o_lo_hi[2], ref_10[1])
+
+
+def test_peer_delta_distinct_anchor_non_aliasing_and_cross_anchor_withholding():
+    """Identical sequences at distinct anchors must neither alias cached results
+    nor self-score across overlapping anchors, and an exact copy at one anchor
+    must not suppress a non-exact copy at another anchor."""
+    rng = np.random.default_rng(7002)
+    dom_a = rng.integers(0, 20, 80, dtype=np.uint8)
+    dom_b = rng.integers(0, 20, 80, dtype=np.uint8)
+    q_two = np.concatenate([dom_a, np.zeros(40, np.uint8), dom_b])
+    x_dom = dom_a.copy(); x_dom[5::8] = (x_dom[5::8] + 2) % 20
+    y_dom = dom_a.copy(); y_dom[2::6] = (y_dom[2::6] + 4) % 20
+    lib, ptr = fc._load_seqcpu_lib(), fc._ptr
+    model = fc._ancestry_model()
+
+    def run(qseq, targets, weights, qps, tps):
+        qo, qa = _pack([qseq])
+        to, ta = _pack(targets)
+        n = len(targets)
+        starts = np.array([0, n], np.int64)
+        ids = np.arange(n, dtype=np.int32)
+        qp = np.asarray(qps, np.int32)
+        tp = np.asarray(tps, np.int32)
+        w = np.asarray(weights, np.float64)
+        out = np.full((n, 2), np.nan, np.float64)
+        lib.fast_cpu_peer_delta(
+            1, ptr(starts), ptr(ids), ptr(qp), ptr(tp), ptr(qo), ptr(qa), 1,
+            ptr(to), ptr(ta), fc.FAST_HALF_BAND, fc.FAST_GO, fc.FAST_GE, fc.FAST_FS,
+            fc.FAST_STOP_PEN, ptr(model), ptr(w), ptr(out),
+        )
+        assert np.all(np.isfinite(out))
+        return out
+
+    # Disjoint-domain anchors: second copy at dom_b must not copy dom_a's peer delta.
+    o_two = run(q_two, [x_dom, x_dom, y_dom], [0.0, 0.0, 1.0], [10, 130, 10], [10, 10, 10])
+    ref_a = run(q_two, [x_dom, y_dom], [0.0, 1.0], [10, 10], [10, 10])
+    ref_b = run(q_two, [x_dom, y_dom], [0.0, 1.0], [130, 10], [10, 10])
+    np.testing.assert_array_equal(o_two[0], ref_a[0])
+    np.testing.assert_array_equal(o_two[1], ref_b[0])
+    assert np.all(np.abs(o_two[0]) > 1.0) and np.all(o_two[1] == 0.0)
+
+    # Overlapping shifted anchors for the same sequence must strictly withhold self-evidence.
+    o_self = run(q_two, [x_dom, x_dom], [1.0, 0.0], [10, 14], [10, 14])
+    np.testing.assert_array_equal(o_self, 0.0)
+    o_ov = run(q_two, [x_dom, x_dom, y_dom], [1.0, 0.0, 1.0], [10, 14, 10], [10, 14, 10])
+    o_ov_ref = run(q_two, [x_dom, y_dom], [0.0, 1.0], [14, 10], [14, 10])
+    np.testing.assert_allclose(o_ov[1], o_ov_ref[0], atol=1e-12, rtol=1e-12)
+
+    # Exact copy at dom_a must not prevent the non-exact alignment at dom_b from donating.
+    dom_b_sim = dom_a.copy(); dom_b_sim[4::7] = (dom_b_sim[4::7] + 1) % 20
+    q_ex = np.concatenate([dom_a, np.zeros(40, np.uint8), dom_b_sim])
+    y_b = dom_b_sim.copy(); y_b[2::5] = (y_b[2::5] + 3) % 20
+    o_ex = run(q_ex, [dom_a, dom_a, y_b], [1.0, 1.0, 0.0], [10, 130, 130], [10, 10, 10])
+    o_ex_ref = run(q_ex, [dom_a, y_b], [1.0, 0.0], [130, 130], [10, 10])
+    np.testing.assert_array_equal(o_ex[2], o_ex_ref[1])
+    assert np.all(np.abs(o_ex[2]) > 1.0)
+
+
+def test_projection_posterior_duplicate_weight_order_invariance():
+    """Duplicate targets with unequal or zero weights must yield identical
+    projection posteriors regardless of input row order, and an exact copy at
+    one anchor must not suppress a non-exact copy at another anchor."""
+    rng = np.random.default_rng(4702)
+    seq = rng.integers(0, 20, 96, dtype=np.uint8)
+    x = seq.copy(); x[6::9] = (x[6::9] + 1) % 20
+    lib, ptr = fc._load_seqcpu_lib(), fc._ptr
+    model = fc._ancestry_model()
+
+    def run(qseq, targets, weights, qps=None, tps=None):
+        qo, qa = _pack([qseq])
+        to, ta = _pack(targets)
+        n = len(targets)
+        starts = np.array([0, n], np.int64)
+        ids = np.arange(n, dtype=np.int32)
+        qp = np.zeros(n, np.int32) if qps is None else np.asarray(qps, np.int32)
+        tp = np.zeros(n, np.int32) if tps is None else np.asarray(tps, np.int32)
+        w = np.asarray(weights, np.float64)
+        surrogate = qa.copy()
+        assoc = np.zeros(len(qseq), np.float64)
+        lib.fast_cpu_projection_posterior(
+            1, ptr(starts), ptr(ids), ptr(qp), ptr(tp), ptr(qo), ptr(qa), 1,
+            ptr(to), ptr(ta), fc.FAST_HALF_BAND, fc.FAST_GO, fc.FAST_GE, fc.FAST_FS,
+            fc.FAST_STOP_PEN, ptr(model), ptr(w), ptr(surrogate), ptr(assoc),
+        )
+        assert np.all(np.isfinite(assoc))
+        return surrogate, assoc
+
+    s_ref, a_ref = run(seq, [x], [1.0])
+    assert float(a_ref.sum()) > 10.0
+    s_hi, a_hi = run(seq, [x, x], [1.0, 0.2])
+    s_lo, a_lo = run(seq, [x, x], [0.2, 1.0])
+    s_z, a_z = run(seq, [x, x], [0.0, 1.0])
+    for s_out, a_out in ((s_hi, a_hi), (s_lo, a_lo), (s_z, a_z)):
+        np.testing.assert_array_equal(s_out, s_ref)
+        np.testing.assert_array_equal(a_out, a_ref)
+
+    # Exact copy at dom_a must not suppress non-exact copy at dom_b.
+    dom_a = rng.integers(0, 20, 80, dtype=np.uint8)
+    dom_b = dom_a.copy(); dom_b[4::7] = (dom_b[4::7] + 1) % 20
+    q_ex = np.concatenate([dom_a, np.zeros(40, np.uint8), dom_b])
+    s_ex, a_ex = run(q_ex, [dom_a, dom_a], [1.0, 1.0], qps=[10, 130], tps=[10, 10])
+    s_b, a_b = run(q_ex, [dom_a], [1.0], qps=[130], tps=[10])
+    np.testing.assert_array_equal(s_ex, s_b)
+    np.testing.assert_array_equal(a_ex, a_b)
+    assert float(a_ex.sum()) > 10.0

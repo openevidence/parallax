@@ -2467,6 +2467,24 @@ struct PosteriorColumn {
     size_t observed = 0;
 };
 
+struct PeerAnchorKey {
+    std::string_view seq;
+    i32 qp;
+    i32 tp;
+    bool operator==(const PeerAnchorKey& o) const {
+        return qp == o.qp && tp == o.tp && seq == o.seq;
+    }
+};
+
+struct PeerAnchorKeyHash {
+    size_t operator()(const PeerAnchorKey& k) const {
+        size_t h = std::hash<std::string_view>{}(k.seq);
+        h ^= (size_t)(u32)k.qp * (size_t)0x9e3779b97f4a7c15ULL + (size_t)0x9e3779b9U + (h << 6) + (h >> 2);
+        h ^= (size_t)(u32)k.tp * (size_t)0xbf58476d1ce4e5b9ULL + (size_t)0x9e3779b9U + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
 extern "C" void fast_cpu_peer_delta(i64 ns, const i64* starts, const i32* pt, const i32* qp, const i32* tp,
                                     const i64* qo, const u8* qa, int stride, const i64* to, const u8* ta,
                                     int band, int go, int ge, int fs, int stop_pen, const double* model,
@@ -2492,29 +2510,58 @@ extern "C" void fast_cpu_peer_delta(i64 ns, const i64* starts, const i32* pt, co
                 std::none_of(weight + first, weight + stop, [](double w) { return w > 0; }))
                 continue;
             const u8* q = qa + qo[s];
-            std::vector<PosteriorColumn> count((size_t)(qo[s + 1] - qo[s]));
-            std::vector<Path> path(stop - first);
-            std::vector<i64> unique(stop - first);
-            std::vector<double> dose(stop - first, 0.0);
-            std::unordered_map<std::string_view, i64> seen;
-            // Trace only the potential donors first. Identical sequences have
-            // the same best anchor and path; give that observation one vote.
-            bool any = false;
+            const size_t qlen = (size_t)(qo[s + 1] - qo[s]);
+            const size_t nrows = (size_t)(stop - first);
+            std::vector<PosteriorColumn> count(qlen);
+            std::vector<Path> path(nrows);
+            std::vector<u8> traced(nrows, 0);
+            auto seq_of = [&](i64 k) {
+                const i64 len = to[pt[k] + 1] - to[pt[k]];
+                return std::string_view((const char*)(ta + to[pt[k]]), (size_t)len);
+            };
+            // Order positive-weight candidates deterministically so identical
+            // target sequences give one vote from their highest-weight non-exact
+            // copy, regardless of input row ordering or earlier zero-weight copies.
+            std::vector<i64> pos_k;
+            pos_k.reserve(nrows);
             for (i64 k = first; k < stop; ++k) {
-                const i64 id = k - first;
-                const i64 length = to[pt[k] + 1] - to[pt[k]];
-                const u8* t = ta + to[pt[k]];
-                auto hit = seen.emplace(std::string_view((const char*)t, length), k);
-                unique[id] = hit.first->second;
-                if (!hit.second || weight[k] <= 0)
+                if (weight[k] > 0)
+                    pos_k.push_back(k);
+            }
+            std::sort(pos_k.begin(), pos_k.end(), [&](i64 a, i64 b) {
+                if (weight[a] != weight[b])
+                    return weight[a] > weight[b];
+                if (qp[a] != qp[b])
+                    return qp[a] < qp[b];
+                if (tp[a] != tp[b])
+                    return tp[a] < tp[b];
+                const std::string_view sa = seq_of(a), sb = seq_of(b);
+                if (sa != sb)
+                    return sa < sb;
+                return a < b;
+            });
+            std::unordered_map<std::string_view, i64> seq_donor;
+            seq_donor.reserve(pos_k.size());
+            std::unordered_map<PeerAnchorKey, u8, PeerAnchorKeyHash> exact_skip;
+            bool any = false;
+            for (i64 k : pos_k) {
+                const std::string_view seq = seq_of(k);
+                if (seq_donor.find(seq) != seq_donor.end())
                     continue;
+                const PeerAnchorKey akey{seq, qp[k], tp[k]};
+                if (exact_skip.find(akey) != exact_skip.end())
+                    continue;
+                const size_t id = (size_t)(k - first);
                 i32 dst[10]{};
                 trace((i32)s, pt[k], qp[k], tp[k], dst, &path[id]);
+                traced[id] = 1;
                 // An exact copy supplies no information beyond the query.
-                if (dst[5] == (int)path[id].size())
+                if (dst[5] == (int)path[id].size()) {
+                    exact_skip.emplace(akey, (u8)1);
                     continue;
+                }
                 any = true;
-                dose[id] = weight[k];
+                seq_donor.emplace(seq, k);
                 for (auto p : path[id]) {
                     if (q[p.i] >= 20 || p.a >= 20)
                         continue;
@@ -2526,48 +2573,108 @@ extern "C" void fast_cpu_peer_delta(i64 ns, const i64* starts, const i32* pt, co
             }
             if (!any)
                 continue;
+            std::unordered_map<PeerAnchorKey, i64, PeerAnchorKeyHash> eval_cache;
+            eval_cache.reserve(nrows);
+            std::vector<u8> donor_col;
             for (i64 k = first; k < stop; ++k) {
-                const i64 id = k - first;
+                const size_t id = (size_t)(k - first);
                 double* out = result + 2 * k;
-                if (unique[id] != k) {
-                    std::copy_n(result + 2 * unique[id], 2, out);
+                const std::string_view seq = seq_of(k);
+                const PeerAnchorKey akey{seq, qp[k], tp[k]};
+                auto cached = eval_cache.emplace(akey, k);
+                if (!cached.second) {
+                    std::copy_n(result + 2 * cached.first->second, 2, out);
                     continue;
                 }
-                if (weight[k] <= 0) {
-                    i32 dst[10]{};
-                    trace((i32)s, pt[k], qp[k], tp[k], dst, &path[id]);
+                auto dit = seq_donor.find(seq);
+                const i64 dk = (dit != seq_donor.end()) ? dit->second : -1;
+                const bool same_donor_anchor = (dk >= 0 && qp[dk] == qp[k] && tp[dk] == tp[k]);
+                const Path* p_use = nullptr;
+                if (same_donor_anchor) {
+                    p_use = &path[(size_t)(dk - first)];
+                } else {
+                    if (!traced[id]) {
+                        i32 dst[10]{};
+                        trace((i32)s, pt[k], qp[k], tp[k], dst, &path[id]);
+                        traced[id] = 1;
+                    }
+                    p_use = &path[id];
                 }
-                const double self = dose[id];
-                for (auto p : path[id]) {
-                    const int x = q[p.i], y = p.a;
-                    if (x >= 20 || y >= 20)
-                        continue;
-                    const auto& c = count[p.i];
-                    if (c.observed == (size_t)(self > 0))
-                        continue;
-                    // Posterior over the ancestor using only the other sequences.
-                    double post[20], mx = -INFINITY;
-                    for (int j = 0; j < 20; ++j) {
-                        post[j] = lpi[j] + c.odds[j] - self * lr[20 * y + j];
-                        mx = std::max(mx, post[j]);
+                if (dk < 0 || same_donor_anchor) {
+                    const double self = (dk >= 0) ? weight[dk] : 0.0;
+                    for (auto p : *p_use) {
+                        const int x = q[p.i], y = p.a;
+                        if (x >= 20 || y >= 20)
+                            continue;
+                        const auto& c = count[p.i];
+                        if (c.observed == (size_t)(self > 0))
+                            continue;
+                        // Posterior over the ancestor using only the other sequences.
+                        double post[20], mx = -INFINITY;
+                        for (int j = 0; j < 20; ++j) {
+                            post[j] = lpi[j] + c.odds[j] - self * lr[20 * y + j];
+                            mx = std::max(mx, post[j]);
+                        }
+                        double sx = 0, sy = 0, xy = 0, sum = 0;
+                        for (int j = 0; j < 20; ++j) {
+                            const double z = std::exp(post[j] - mx);
+                            const double u = z * root[20 * x + j], v = root[20 * y + j];
+                            sx += u;
+                            sy += z * v;
+                            xy += u * v;
+                            sum += z;
+                        }
+                        // Posterior odds of one ancestry vs independent donors,
+                        // before either tested residue enters. One denominator per
+                        // possible unrelated endpoint, relative to the direct pair.
+                        const double ev = mx + std::log(sum);
+                        const double r = ev >= 0 ? 1 / (1 + std::exp(-ev)) : std::exp(ev) / (1 + std::exp(ev));
+                        const double direct = pair[20 * x + y];
+                        out[0] += std::log1p(r * (xy / (sx * direct) - 1));
+                        out[1] += std::log1p(r * (xy / (sy * direct) - 1));
                     }
-                    double sx = 0, sy = 0, xy = 0, sum = 0;
-                    for (int j = 0; j < 20; ++j) {
-                        const double z = std::exp(post[j] - mx);
-                        const double u = z * root[20 * x + j], v = root[20 * y + j];
-                        sx += u;
-                        sy += z * v;
-                        xy += u * v;
-                        sum += z;
+                } else {
+                    // Exact column-level withholding when an identical sequence donated
+                    // from a distinct anchor on the same strand.
+                    if (donor_col.empty())
+                        donor_col.assign(qlen, (u8)255);
+                    const Path& dpath = path[(size_t)(dk - first)];
+                    const double dw = weight[dk];
+                    for (auto dp : dpath) {
+                        if (q[dp.i] < 20 && dp.a < 20)
+                            donor_col[dp.i] = dp.a;
                     }
-                    // Posterior odds of one ancestry vs independent donors,
-                    // before either tested residue enters. One denominator per
-                    // possible unrelated endpoint, relative to the direct pair.
-                    const double ev = mx + std::log(sum);
-                    const double r = ev >= 0 ? 1 / (1 + std::exp(-ev)) : std::exp(ev) / (1 + std::exp(ev));
-                    const double direct = pair[20 * x + y];
-                    out[0] += std::log1p(r * (xy / (sx * direct) - 1));
-                    out[1] += std::log1p(r * (xy / (sy * direct) - 1));
+                    for (auto p : *p_use) {
+                        const int x = q[p.i], y = p.a;
+                        if (x >= 20 || y >= 20)
+                            continue;
+                        const u8 da = donor_col[p.i];
+                        const bool donated_here = (da < 20);
+                        const auto& c = count[p.i];
+                        if (c.observed == (size_t)donated_here)
+                            continue;
+                        double post[20], mx = -INFINITY;
+                        for (int j = 0; j < 20; ++j) {
+                            post[j] = lpi[j] + c.odds[j] - (donated_here ? dw * lr[20 * (int)da + j] : 0.0);
+                            mx = std::max(mx, post[j]);
+                        }
+                        double sx = 0, sy = 0, xy = 0, sum = 0;
+                        for (int j = 0; j < 20; ++j) {
+                            const double z = std::exp(post[j] - mx);
+                            const double u = z * root[20 * x + j], v = root[20 * y + j];
+                            sx += u;
+                            sy += z * v;
+                            xy += u * v;
+                            sum += z;
+                        }
+                        const double ev = mx + std::log(sum);
+                        const double r = ev >= 0 ? 1 / (1 + std::exp(-ev)) : std::exp(ev) / (1 + std::exp(ev));
+                        const double direct = pair[20 * x + y];
+                        out[0] += std::log1p(r * (xy / (sx * direct) - 1));
+                        out[1] += std::log1p(r * (xy / (sy * direct) - 1));
+                    }
+                    for (auto dp : dpath)
+                        donor_col[dp.i] = (u8)255;
                 }
             }
         }
@@ -2889,7 +2996,9 @@ extern "C" void fast_cpu_projection_posterior(i64 ns, const i64* starts, const i
         TraceOne trace{qo, qa, to, ta, stride, band, go, ge, fs, stop_pen};
         Path path;
         std::vector<PosteriorColumn> count;
+        std::vector<i64> pos_k;
         std::unordered_map<std::string_view, bool> seen;
+        std::unordered_map<PeerAnchorKey, u8, PeerAnchorKeyHash> exact_skip;
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 1)
 #endif
@@ -2900,18 +3009,43 @@ extern "C" void fast_cpu_projection_posterior(i64 ns, const i64* starts, const i
             int ql = (int)(qo[s + 1] - qo[s]);
             count.assign((size_t)ql, PosteriorColumn{});
             seen.clear();
-        for (i64 k = starts[s]; k < starts[s + 1]; ++k) {
-            if (weights[k] <= 0)
+            exact_skip.clear();
+            pos_k.clear();
+            for (i64 k = starts[s]; k < starts[s + 1]; ++k) {
+                if (weights[k] > 0)
+                    pos_k.push_back(k);
+            }
+            auto seq_of = [&](i64 k) {
+                const i64 tl = to[pt[k] + 1] - to[pt[k]];
+                return std::string_view((const char*)(ta + to[pt[k]]), (size_t)tl);
+            };
+            std::sort(pos_k.begin(), pos_k.end(), [&](i64 a, i64 b) {
+                if (weights[a] != weights[b])
+                    return weights[a] > weights[b];
+                if (qp[a] != qp[b])
+                    return qp[a] < qp[b];
+                if (tp[a] != tp[b])
+                    return tp[a] < tp[b];
+                const std::string_view sa = seq_of(a), sb = seq_of(b);
+                if (sa != sb)
+                    return sa < sb;
+                return a < b;
+            });
+        for (i64 k : pos_k) {
+            const std::string_view seq = seq_of(k);
+            if (seen.find(seq) != seen.end())
                 continue;
-            const u8* t = ta + to[pt[k]];
-            const int tl = (int)(to[pt[k] + 1] - to[pt[k]]);
-            if (!seen.emplace(std::string_view((const char*)t, tl), true).second)
+            const PeerAnchorKey akey{seq, qp[k], tp[k]};
+            if (exact_skip.find(akey) != exact_skip.end())
                 continue;
             i32 dst[10]{};
             path.clear();
             trace((int)s, pt[k], qp[k], tp[k], dst, &path);
-            if (dst[5] == (int)path.size())
+            if (dst[5] == (int)path.size()) {
+                exact_skip.emplace(akey, (u8)1);
                 continue;
+            }
+            seen.emplace(seq, true);
             for (auto p : path) {
                 int a = p.i, b = p.a;
                 if (q[a] >= 20 || b >= 20)

@@ -13,10 +13,10 @@ try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
     _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
     if _abi_fn is None:
-        raise AttributeError("stale libparallax_arrays ABI < 6")
+        raise AttributeError("stale libparallax_arrays ABI < 7")
     _abi_fn.restype = _I
-    if int(_abi_fn()) < 6:
-        raise AttributeError("stale libparallax_arrays ABI < 6")
+    if int(_abi_fn()) < 7:
+        raise AttributeError("stale libparallax_arrays ABI < 7")
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
         ("comp_bias_batch", [_L] + [_P] * 5 + [_D, _P, _I, _D, _D, _L, _I, _I, _P]),

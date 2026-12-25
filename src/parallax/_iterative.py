@@ -415,7 +415,7 @@ def _run_box_tracebacks_by_block(
         pq_b, pt_b, pqo_b, pql_b, pto_b, ptl_b = coords[:,2:].T
         from ._execution import selected_arrays
         dev_b = q_gpu["q_aa"].device if use_gpu and q_gpu is not None else None
-        ha, t_gpu_b = selected_arrays(blk, dev_b, pt_b if len(idx.blocks) > 1 else None)
+        ha, t_gpu_b = selected_arrays(blk, dev_b, pt_b if len(idx.blocks) > 1 else None, models=models)
         cpp_res = None
         if use_gpu and q_gpu is not None:
             if t_gpu_b is not None:

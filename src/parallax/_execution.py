@@ -48,6 +48,9 @@ class _Slices:
     def __len__(self):
         return self.nbytes // self.dtype.itemsize
 
+    def view(self, dtype):
+        return _Slices(tuple(p.view(dtype) for p in self.parts))
+
     def __array__(self, dtype=None, copy=None):
         if copy is False:
             raise ValueError("Cannot expose disjoint arrays without a copy")
@@ -142,7 +145,16 @@ def _gather(src, dst, rows, old, new, dst_rows, base=0):
             dst[offset+j] = src[source+j]
 
 
-def selected_arrays(block, device, ids):
+def _call_with_models(fn, *args, models=None):
+    if models is None:
+        return fn(*args)
+    try:
+        return fn(*args, models=models)
+    except TypeError:
+        return fn(*args)
+
+
+def selected_arrays(block, device, ids, *, models=None):
     """Pack only referenced rows for one operation, keeping the original ids.
 
     Unreferenced rows have length zero in both host and device copies. Never
@@ -151,7 +163,7 @@ def selected_arrays(block, device, ids):
     if device is None:
         return block._target_views(), None
     if ids is None or block._gpu_dp is not None:
-        return block._target_views(), block.get_gpu_dp(device)
+        return block._target_views(), _call_with_models(block.get_gpu_dp, device, models=models)
     ids = np.asarray(ids)
     if not ids.size:
         return block._target_views(), None
@@ -161,7 +173,7 @@ def selected_arrays(block, device, ids):
     used[ids] = True
     rows = np.flatnonzero(used)
     if len(rows) == block.n_targets:
-        return block._target_views(), block.get_gpu_dp(device)
+        return block._target_views(), _call_with_models(block.get_gpu_dp, device, models=models)
     old = block.t_offsets
     offsets = np.zeros_like(old)
     offsets[rows + 1] = old[rows + 1] - old[rows]
@@ -186,7 +198,7 @@ def selected_arrays(block, device, ids):
             start, left = stop, right
         _drop(field)
         packed[key] = out
-    return packed, block._upload_store(device, packed)
+    return packed, _call_with_models(block._upload_store, device, packed, models=models)
 
 
 def _materialize(shape, dtype, write, mapped):

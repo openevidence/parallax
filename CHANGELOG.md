@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.25.0] - 2026-12-25
+
+### Added & Changed
+- **Memory-Bounded Globally Canonical Zero-Spill Multi-Block `makedb` (`src/parallax/_canonical_index.py`, `src/parallax/engine.py`, `src/parallax/_execution.py` — Pure Python, Zero C++/CUDA/ABI/Format Changes):**
+  - Replaces full-FASTA RAM buffering and per-block sorting in `engine.index()` with a two-pass byte-offset indexer (~32 B/sequence) for plain seekable FASTAs and 256-bucket radix partitioning for multi-block `.gz`/streams, writing physical blocks already in `_execution.py` canonical order (`execution_index(idx) is idx`, 0 B `$TMPDIR` search-time scratch spill).
+  - Fixes the off-by-one `>=` block-cut overshoot in `engine.index()` so multi-block builds satisfy `DEFAULT_BLOCK_AA_LIMIT` exactly, keeps `--resume` permutation-invariant, adds `_Slices.view(dtype)`, and preserves full backward compatibility with legacy unsorted `.pxdb` indexes.
+- **Demand-Driven Tight-VRAM Runner Parking (`src/parallax/engine.py`, `src/parallax/modes.py`, `src/parallax/_execution.py`, `src/parallax/_iterative.py`):**
+  - Adds `ParallaxModels.park_runner()` (caching `hidden_size`) and tight-VRAM/OOM retry hooks in `ParallaxBlock` GPU upload, `selected_arrays`, and CSR builders, transiently freeing encoder weights only when free CUDA memory cannot fit a target slab and reloading lazily on the next encode call (0 parks on repeated single-block calls).
+
+### Benchmark Highlights & Honest Tradeoffs (Paired vs. v0.24.0, `benchmarks/v0250_paired_summary.json`)
+- **Zero-Spill Multi-Block `makedb` & Standalone 10M-Target Scale:** Fresh 4-block, 16-block, shuffled 4-block, and `.fasta.gz` 4-block builds drop search-time `$TMPDIR` temp files from 1 → 0 (`is_identity_direct = True`) while staying 6-way SHA-256 bit-identical (`1b == 4b == 16b == shuf_4b == gz_4b == legacy_unsorted_4b`) on real ProstT5 `blastp` and `blastx`. Standalone on L4 restricted to 12.0 GiB free GPU memory (12.88 GB free), 10,055,898 targets (3.67B AA, 15 blocks) × 96 queries with a preloaded `ParallaxModels` achieves 30/30 GPU CSR builds (0 CPU fallbacks) in 123.42 s (`blastp`, 7.71 GB RAM) and 130.08 s (`blastx`, 7.40 GB RAM), SHA-256 identical to CLI (129.34 s / 133.56 s). Standalone, the canonical planner orders 10,000,000 distinct sequences in 124.92 s at +1.08 GB RSS delta.
+- **Single-Block Parity, Nulls & Verification:** All 14/14 H100 3× alternating core benchmarks (including Dev EVE: 104.8381 → 104.8453 s, 10k `-n 2`: 41.7590 → 42.1520 s) and all 4 `--fast` 4-CDS runs are 100% SHA-256 bit-identical at identical active/reserved VRAM and lower host RSS; `makedb_5k` runs in 6.6061 → 6.8230 s (+0.22 s canonical hashing overhead); all 5 null classes are 100% identical; 297 passed, 1 skipped pytest (including CPU wave-split); 0 bytes C++/CUDA diff (ABI 17/6/10).
+
 ## [0.24.0] - 2026-12-25
 
 ### Added & Changed

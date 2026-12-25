@@ -49,7 +49,8 @@ from ._host_arrays import (
 )
 from .engine import (
     _apply_multiblock_adaptive_extension, _bind_dp_confidence,
-    ParallaxIndex, ParallaxModels, ParallaxBlock, index, search,
+    ParallaxIndex,
+    _get_ban_masks, ParallaxModels, ParallaxBlock, index, search,
     iter_sequence_chunks as iter_sequence_chunks, _sequence_chunks, read_sequences, _open_text_out,
     parse_outfmt, format_hit_line, _block_fingerprint,
     SPARSE_TOP_K, MIN_UNGAPPED_SCORE, DEFAULT_CHUNK_NT,
@@ -191,7 +192,7 @@ def _blastp_chunk_against_block(
     win_q_off = np.zeros(W, dtype=np.int32)
     win_q_len = q_aa_lens[win_q_idx].astype(np.int32)
     dev = models.device
-    ha, t_gpu = selected_arrays(blk, dev if use_gpu else None, preselected[1] if preselected is not None else None)
+    ha, t_gpu = selected_arrays(blk, dev if use_gpu else None, preselected[1] if preselected is not None else None, models=models)
     set_mgf_rvq_conf_lut(_bind_dp_confidence(models, idx, dev if use_gpu else None))
     use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
 
@@ -249,7 +250,7 @@ def _blastp_chunk_against_block(
                     pair_q = pair_q[keep_sk]; pair_t = pair_t[keep_sk]
             return pair_q, pair_t
         else:
-            csr_gpu = blk.get_gpu_csr(dev) if use_gpu_blk else None
+            csr_gpu = blk.get_gpu_csr(dev, models=models) if use_gpu_blk else None
             csr = csr_gpu if csr_gpu is not None else blk.get_transient_csr()
 
 
@@ -856,12 +857,12 @@ def blastp(
             def encode():
                 start = time.perf_counter()
                 if use_joint_channel:
-                    result = models.runner.encode_aa_list(
+                    result = (models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner).encode_aa_list(
                         aa_list, need_pssm=False, need_pooled=want_pool, sub_spans=sub_spans_bp,
                         n_sub_out=n_sub_bp, need_3di_prof=True, need_top2_conf=True,
                     )
                 else:
-                    result = (*models.runner.encode_aa_list(
+                    result = (*(models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner).encode_aa_list(
                         aa_list, need_pssm=False, need_pooled=want_pool, need_top2_conf=False,
                     ), None)
                 t_accum["t_encode_s"] += time.perf_counter() - start
@@ -998,11 +999,11 @@ def blastp(
                     _max_df_g = _sp_g[4]
                     sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
                     subwindows = BlockTopK(k_sw_max)
-                    _ban_g = idx.get_global_seed_ban_masks(dev if use_gpu else None)
+                    _ban_g = _get_ban_masks(idx, dev if use_gpu else None, models)
                     for blk in idx.blocks:
-                        t_gpu_b = blk._seed_store(dev) if use_gpu else None
+                        t_gpu_b = blk._seed_store(dev, models=models) if use_gpu else None
                         ugb = use_gpu and (t_gpu_b is not None) and (p_gpu is not None)
-                        csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b) if ugb else None
+                        csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models) if ugb else None
                         csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
                         ha_b = blk._target_views() if csr_g_b is None else None
                         if W_bp > 0 and blk.n_targets > 0:
@@ -1066,7 +1067,7 @@ def blastp(
                                 _o_s = np.zeros(len(_q_s), dtype=np.int32)
                                 _l_s = p_lens[_q_s].astype(np.int32)
                                 _blk_s = idx.blocks[_bi_i]
-                                _ha_s, _tg_s = selected_arrays(_blk_s, dev if use_gpu else None, _t_s)
+                                _ha_s, _tg_s = selected_arrays(_blk_s, dev if use_gpu else None, _t_s, models=models)
                                 if use_gpu and (_tg_s is not None) and (p_gpu is not None):
                                     _se_s, _sj_s = fsw3_dual_score_batch_cuda(
                                         _q_s, _t_s, _o_s, _l_s, p_gpu, _tg_s, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,

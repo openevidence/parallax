@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.24.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.24.0)
+[![Release](https://img.shields.io/badge/release-v0.25.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.25.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,31 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.24.0
+## What's New in v0.25.0
+
+- **Zero-Spill Globally Canonical Multi-Block `makedb` (`_canonical_index.py`):** Streams FASTAs with a two-pass byte-offset indexer (~32 B/seq; 256-bucket radix for `.gz`/streams) so fresh multi-block `.pxdb` indexes land already sorted in canonical order (0 B `$TMPDIR` scratch spill, eliminating ~18.85 GB temp writes at 10M targets).
+- **Demand-Driven Tight-VRAM Runner Parking (`ParallaxModels.park_runner`):** When a caller-held `ParallaxModels` hits tight GPU memory during a multi-block sweep (or CUDA OOM on block upload), PARALLAX transiently parks encoder weights and reloads lazily on the next encode—0 parks on repeated single-block calls.
+- **10M-Target Preloaded Python API in 12 GiB Free VRAM (Standalone L4):** Searching 10,055,898 targets (3.67B AA, 15 blocks) × 96 queries with preloaded `ParallaxModels` completes **30/30 GPU posting builds (0 CPU fallbacks)** in **123.42 s** (`blastp`, 7.71 GB RAM) and **130.08 s** (`blastx`, 7.40 GB RAM), 100% SHA-256 identical to CLI (standalone measurement without a v0.24.0 pair).
+- **Full Single-Block Parity & Verification:** All 14/14 H100 3× alternating benchmarks (including Dev EVE) and all 4 `--fast` 4-CDS runs are 100% SHA-256 identical to v0.24.0 at identical VRAM; all 5 null classes are identical; 297 passed, 1 skipped pytest; pure Python (0 bytes C++/CUDA change; ABI 17/6/10).
+
+### v0.25.0 Paired Zero-Spill `makedb` & 10M-Target Summary (L40S / L4 / H100 vs. v0.24.0)
+
+| Benchmark | Previous | v0.25.0 | Notes |
+|---|---:|---:|---|
+| Fresh 4-block `makedb` `$TMPDIR` temp files | 1 | 0 | `is_identity_direct = True` (6-way SHA-256 exact) |
+| Fresh 16-block `makedb` `$TMPDIR` temp files | 1 | 0 | `is_identity_direct = True` (6-way SHA-256 exact) |
+| Fresh shuffled 4-block `makedb` `$TMPDIR` temp files | 1 | 0 | `is_identity_direct = True` (6-way SHA-256 exact) |
+| Fresh `.fasta.gz` 4-block `makedb` `$TMPDIR` temp files | 1 | 0 | 256-bucket radix, `is_identity_direct = True` |
+| 10,055,898 targets × 96 `blastp` preloaded API (L4 12 GiB free, standalone) | — | 123.42 s | 30/30 GPU CSR, 7.71 GB RAM, SHA-256 == CLI |
+| 10,055,898 targets × 96 `blastx` preloaded API (L4 12 GiB free, standalone) | — | 130.08 s | 30/30 GPU CSR, 7.40 GB RAM, SHA-256 == CLI |
+| 10,055,898 targets × 96 `blastp` CLI (L4 12 GiB free, standalone) | — | 129.34 s | 30/30 GPU CSR, 7.54 GB RAM, 7.63 GB res VRAM |
+| 10,055,898 targets × 96 `blastx` CLI (L4 12 GiB free, standalone) | — | 133.56 s | 30/30 GPU CSR, 8.18 GB RAM, 7.25 GB res VRAM |
+| 10,000,000 distinct-sequence canonical planner (CPU, standalone) | — | 124.92 s | +1.08 GB peak RSS delta (4 canonical blocks) |
+| 10k × 558k `blastp -n 2` (H100 3× alt) | 41.7590 s | 42.1520 s | SHA-256 identical (9.48 / 10.28 GB) |
+| Dev EVE 7.5 Mb (H100 3× alt) | 104.8381 s | 104.8453 s | SHA-256 identical (5.54 / 6.30 GB) |
+| 5k-protein `makedb` (H100 3× alt) | 6.6061 s | 6.8230 s | Identical VRAM (5.26 / 11.05 GB) |
+
+### Highlights from v0.24.0
 
 - **Exact Sharding & Target-Order Invariance (1 = 4 = 16 = shuffled-16 blocks):** Canonical execution units (`_execution.py`) and streaming top-K merging (`_topk.py`) make all 4 layouts 100% SHA-256 identical across 5 L40S suites (0 diffs vs. up to 1,023 in v0.23.0) while running 16-block search **1.58×–2.58× faster** (all 5 suites fit within one 250M-residue execution unit, so 16 physical files are searched as one unit).
 - **Streamed Multi-Block & Cold-Start Fixes:** Streamed 7,541-query 1-block vs. 4-block E-value drift drops **85 → 0**, and cold-start multi-block confidence-table divergence drops **148 → 0**.
@@ -328,7 +352,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.24.0},
+  version = {0.25.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

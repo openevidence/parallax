@@ -46,6 +46,116 @@ _BLASTP_STOP_PEN = -500.0
 _TEST_EXCLUDE_SELF_SEEDS_FLAG = False
 
 
+def _merge_digest_tiebreak_topk(
+    per_blk_ids: list[np.ndarray],
+    per_blk_scores: list[np.ndarray],
+    top_k: int,
+    blk_digs: list[tuple[np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Merge per-block top-K Fold-Manifold candidates globally across all blocks (including 1-block),
+    breaking 6-decimal quantized score ties strictly by full 128-bit target sequence digest (h0, h1)
+    for exact 1b == Nb and target-row permutation invariance.
+    """
+    n_b = len(per_blk_ids)
+    if n_b == 0:
+        return np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32)
+    Q = int(per_blk_ids[0].shape[0])
+    if Q == 0 or top_k <= 0:
+        return np.empty((Q, 0), dtype=np.int32), np.empty((Q, 0), dtype=np.int32)
+    b_parts, t_parts, s_parts, h0_parts, h1_parts = [], [], [], [], []
+    for bi, (ti_m, sc_m) in enumerate(zip(per_blk_ids, per_blk_scores)):
+        if ti_m.shape[1] == 0:
+            continue
+        b_parts.append(np.where(ti_m >= 0, np.int32(bi), np.int32(-1)))
+        t_parts.append(ti_m.astype(np.int32, copy=False))
+        s_parts.append(sc_m.astype(np.float32, copy=False))
+        safe_t = np.where(ti_m >= 0, ti_m, 0)
+        h0_parts.append(np.where(ti_m >= 0, blk_digs[bi][0][safe_t], np.uint64(0xFFFFFFFFFFFFFFFF)))
+        h1_parts.append(np.where(ti_m >= 0, blk_digs[bi][1][safe_t], np.uint64(0xFFFFFFFFFFFFFFFF)))
+    if not t_parts:
+        return np.empty((Q, 0), dtype=np.int32), np.empty((Q, 0), dtype=np.int32)
+    all_b = np.concatenate(b_parts, axis=1)
+    all_t = np.concatenate(t_parts, axis=1)
+    all_s = np.concatenate(s_parts, axis=1)
+    all_h0 = np.concatenate(h0_parts, axis=1)
+    all_h1 = np.concatenate(h1_parts, axis=1)
+    k_out = min(int(top_k), int(all_t.shape[1]))
+    out_b = np.full((Q, k_out), -1, dtype=np.int32)
+    out_t = np.full((Q, k_out), -1, dtype=np.int32)
+    for r in range(Q):
+        val = all_t[r] >= 0
+        if not np.any(val):
+            continue
+        vi = np.nonzero(val)[0]
+        ord_r = vi[np.lexsort((all_h1[r, vi], all_h0[r, vi], -np.round(all_s[r, vi].astype(np.float64), 6)))]
+        sel = ord_r[:k_out]
+        m = len(sel)
+        out_b[r, :m] = all_b[r, sel]
+        out_t[r, :m] = all_t[r, sel]
+    return out_b, out_t
+
+
+def _retrieve_locus_fm_barycenters(
+    bary_seed_lists: list[list[tuple[int, int, float]]],
+    idx,
+    models,
+    blk_digs: list[tuple[np.ndarray, np.ndarray]],
+    use_dense_prefilter: bool = True,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Compute whitened Fisher-Rao seed barycenters on S^{d-1} from .pxdb t_pq and retrieve global
+    top-(2*SPARSE_TOP_K) via exact asymmetric whitened PQ-LUT in block-outer order (0 ProstT5 calls,
+    0 Channel-3 B_fold change, bounded multi-block VRAM).
+    """
+    if not use_dense_prefilter or not bary_seed_lists:
+        return None
+    fm = getattr(models, "fold_manifold", None)
+    if fm is None or not all(fm.supports_block(b) for b in idx.blocks):
+        return None
+    dev = models.device if str(getattr(models, "device", "cpu")).startswith("cuda") else "cpu"
+    req_by_bi: dict[int, list[int]] = {}
+    for sl in bary_seed_lists:
+        for bi_r, lti_r, _ in sl:
+            req_by_bi.setdefault(bi_r, []).append(lti_r)
+    wt_lookup: dict[tuple[int, int], np.ndarray] = {}
+    for bi_r, ltis in req_by_bi.items():
+        u_lti = sorted(set(ltis))
+        wt_mat = fm.whiten_targets_by_idx(idx.blocks[bi_r], u_lti, device=dev)
+        for u_i, v_i in zip(u_lti, wt_mat):
+            wt_lookup[(bi_r, u_i)] = v_i
+    M = len(bary_seed_lists)
+    bary_wq = np.zeros((M, fm.dim), dtype=np.float32)
+    for m_i, sl in enumerate(bary_seed_lists):
+        acc = np.zeros(fm.dim, dtype=np.float64)
+        w_sum = 0.0
+        for bi_r, lti_r, w_s in sl:
+            v = wt_lookup.get((bi_r, lti_r))
+            if v is not None and w_s > 1e-8:
+                acc += float(w_s) * v.astype(np.float64)
+                w_sum += float(w_s)
+        if w_sum > 1e-8:
+            nrm = float(np.linalg.norm(acc))
+            if nrm > 1e-8:
+                bary_wq[m_i] = (acc / nrm).astype(np.float32)
+    from .engine import SPARSE_TOP_K
+    k_bary = min(int(idx.n_targets), 2 * int(SPARSE_TOP_K))
+    if k_bary <= 0:
+        return None
+    multi_blk = len(idx.blocks) > 1
+    ids_l, sc_l = [], []
+    for bi, blk in enumerate(idx.blocks):
+        if blk.n_targets <= 0:
+            ids_l.append(np.empty((M, 0), dtype=np.int32))
+            sc_l.append(np.empty((M, 0), dtype=np.float32))
+            continue
+        di_b, ds_b = fm.dense_topk_whitened(
+            bary_wq, blk, min(blk.n_targets, k_bary), device=dev, return_scores=True, blk_digs=blk_digs[bi],
+        )
+        ids_l.append(di_b); sc_l.append(ds_b)
+        if multi_blk:
+            blk.release_transient()
+    return _merge_digest_tiebreak_topk(ids_l, sc_l, k_bary, blk_digs)
+
+
 def default_inclusion_evalue(total_aa: int | float, total_targets: int = 1) -> float:
     """Scale-law database residue-space inclusion boundary E_inc = 1 / sqrt(max(1, N_aa, N_t))."""
     denom = max(1.0, float(total_aa), float(total_targets))
@@ -461,6 +571,7 @@ def build_blastp_round_profiles_columnar(
     q_digests_u64: tuple[np.ndarray, np.ndarray],
     q_gpu: dict | None = None,
     use_gpu: bool = False,
+    use_dense_prefilter: bool = True,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated blastp Pass-2 profile builder (excluding seed targets from Pass-2 DP!)."""
     Nq = len(q_names_all)
@@ -753,6 +864,32 @@ def build_blastp_round_profiles_columnar(
                 k64 = (all_ai[mb].astype(np.uint64) << np.uint64(32)) | all_ti[mb].astype(np.uint64)
                 skip_keys_by_bi[bi_u] = np.unique(k64)
 
+    # Per-locus whitened Fisher-Rao seed-barycenter candidate retrieval (0 ProstT5 calls, 0 Channel-3 B_fold change)
+    if use_dense_prefilter:
+        bp_bary_seeds: list[list[tuple[int, int, float]]] = []
+        bp_bary_ai: list[int] = []
+        for ai_b, _, _, sds_b, linfo_b in query_plans:
+            for loc_b in linfo_b:
+                sl_b = []
+                for hi_b in loc_b["seed_indices"]:
+                    _, _, bi_b, lti_b, _, ev_b, _, _ = sds_b[hi_b]
+                    w_b = float(_smooth_seed_weight(float(ev_b), inclusion_evalue))
+                    if w_b > 1e-6:
+                        sl_b.append((int(bi_b), int(lti_b), w_b))
+                if sl_b:
+                    bp_bary_seeds.append(sl_b)
+                    bp_bary_ai.append(int(ai_b))
+        bp_bary_merged = _retrieve_locus_fm_barycenters(
+            bp_bary_seeds, idx, models, blk_digs, use_dense_prefilter=use_dense_prefilter,
+        )
+        if bp_bary_merged is not None:
+            gb_b, gt_b = bp_bary_merged
+            for m_i, ai_b in enumerate(bp_bary_ai):
+                for c_j in range(gt_b.shape[1]):
+                    bi_c = int(gb_b[m_i, c_j]); ti_c = int(gt_b[m_i, c_j])
+                    if bi_c >= 0 and ti_c >= 0:
+                        prev_surv_by_bi[bi_c].append((ai_b, ti_c))
+
     return {
         "refined_q": [qi for _, qi, _, _, _ in query_plans],
         "self_dig_by_ai": [sd for _, _, sd, _, _ in query_plans],
@@ -784,6 +921,8 @@ def build_blastx_round_profiles(
     seed_guar_by_q_locus: list[list[tuple[int, int, int, tuple[int, int], float]]],
     q_gpu: dict | None = None,
     use_gpu: bool = False,
+    use_dense_prefilter: bool = True,
+    defer_barycenter: bool = False,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated 6-frame blastx Pass-2 profile builder (active windows only)."""
     blocks_by_id = {b.block_id: (bi, b) for bi, b in enumerate(idx.blocks)}
@@ -1177,7 +1316,46 @@ def build_blastx_round_profiles(
         "win_frame_conf": np.stack(act_win_fconf_list, axis=0) if act_win_fconf_list else np.empty((0, 3), dtype=np.float32),
     }
 
-    return {
+    # Per-locus whitened Fisher-Rao seed-barycenter candidate retrieval for active blastx windows
+    bx_bary_seeds: list[list[tuple[int, int, float]]] = []
+    bx_bary_wins: list[list[tuple[int, int, int]]] = []
+    if use_dense_prefilter:
+        win_by_nsi: dict[int, list[tuple[int, int]]] = {}
+        for nsi_w, wo_w, wl_w in zip(act_win_si, act_win_off, act_win_len):
+            win_by_nsi.setdefault(int(nsi_w), []).append((int(wo_w), int(wl_w)))
+        for ai_b, _, _, sds_b, lplan_b in query_plans:
+            if not sds_b:
+                continue
+            for sb_b, clo_b, chi_b, hids_b, _, _ in lplan_b:
+                if not hids_b:
+                    continue
+                nsi_b = (ai_b << 1) | sb_b
+                ov_wins = [(nsi_b, wo_w, wl_w) for wo_w, wl_w in win_by_nsi.get(nsi_b, ()) if int(chi_b) > wo_w and int(clo_b) < wo_w + wl_w]
+                if not ov_wins:
+                    continue
+                sl_x = []
+                for hi_b in hids_b:
+                    _, _, bi_b, lti_b, h_b, _, _, _ = sds_b[hi_b]
+                    w_b = float(_smooth_seed_weight(float(h_b["evalue"]), inclusion_evalue))
+                    if w_b > 1e-6:
+                        sl_x.append((int(bi_b), int(lti_b), w_b))
+                if sl_x:
+                    bx_bary_seeds.append(sl_x)
+                    bx_bary_wins.append(ov_wins)
+        if not defer_barycenter and bx_bary_seeds:
+            bx_bary_merged = _retrieve_locus_fm_barycenters(
+                bx_bary_seeds, idx, models, blk_digs, use_dense_prefilter=use_dense_prefilter,
+            )
+            if bx_bary_merged is not None:
+                gb_x, gt_x = bx_bary_merged
+                for m_i, ov_wins in enumerate(bx_bary_wins):
+                    for c_j in range(gt_x.shape[1]):
+                        bi_c = int(gb_x[m_i, c_j]); ti_c = int(gt_x[m_i, c_j])
+                        if bi_c >= 0 and ti_c >= 0:
+                            for nsi_w, wo_w, wl_w in ov_wins:
+                                prev_surv_by_bi[bi_c].append((nsi_w, ti_c, wo_w, wl_w))
+
+    ret_bx = {
         "refined_q": refined_q,
         "self_digs_by_ai": self_digs_by_ai,
         "qdata_act": qdata_act,
@@ -1185,3 +1363,8 @@ def build_blastx_round_profiles(
         "prev_surv_by_bi": prev_surv_by_bi,
         "skip_keys_by_bi": skip_keys_bx_by_bi,
     }
+    if defer_barycenter:
+        ret_bx["bary_seeds"] = bx_bary_seeds
+        ret_bx["bary_wins"] = bx_bary_wins
+        ret_bx["blk_digs"] = blk_digs
+    return ret_bx

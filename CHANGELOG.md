@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.20.0] - 2026-12-24
+
+### Added
+- **Per-Locus Fold-Manifold Seed-Barycenter Retrieval (`src/parallax/_fold_manifold.py`, `src/parallax/_iterative.py`, `src/parallax/modes.py`, `src/parallax/engine.py` — Pure-Python, Zero C++/CUDA/ABI Changes):**
+  - Computes smooth-weighted per-locus whitened Fisher–Rao seed barycenters on S^(d-1) directly from target `.pxdb` PQ-64 codes (zero extra ProstT5 calls, zero Channel-3 `B_fold` modification) and retrieves up to `2 × SPARSE_TOP_K = 256` Pass-2 candidates per active locus.
+  - Implements exact asymmetric whitened PQ-LUT retrieval (`v_q = W_qtr w_q`, `b_q = v_q · mu_c`, zero 1024-dim target decoding, `max_abs <= 1e-5` vs. dense decoded twin), full 128-bit target sequence digest `(h0, h1)` boundary tie-breaking across both 1-block and multi-block indexes, `_fm_cache` cleanup in `ParallaxBlock.release_transient()`, `use_dense_prefilter` gating, and `O(B)` block-outer batching for streamed multi-chunk `blastx`.
+  - Keeps single-pass `-n 1` (Pass-1 `dense_topk_windows` untouched) and `--fast` CPU (`fast_cpu.py` and `csrc/` untouched) 100% SHA-256 bit-identical to v0.19.0.
+
+### Benchmark Highlights & Honest Tradeoffs (Paired vs. v0.19.0, `benchmarks/v0200_paired_summary.json`)
+- **All 6/6 Structural Suites Improve With 0 Added Decoys (3× warm alternating H100):** CATH40 5% fs strict non-self 0.2345 → 0.2728 (+3.83 pp; default 0.2693 → 0.3354, F1 0.7047 → 0.7367), 300 bp strict 0.4294 → 0.4594 (default 0.4404 → 0.4763), 150 bp strict 0.1668 → 0.1793 (default 0.1873 → 0.2219), CATH40 `blastx` 0.5732 → 0.5976, CATH40 `blastp` 0.6036 → 0.6114, SCOPe40 0.6379 → 0.6412. 4-CDS (1,569 / 548 / 541 / 433 of 724) and Dev EVE (0.2578 / 0.1867 / 5 FP) hold exact parity; peak GPU VRAM stays flat (10k × 558k 12.58 == 12.58 GB) and peak host RAM drops 11,133.3 → 11,067.8 MB.
+- **Honest Tradeoffs:** Default `-n 2` Pass-2 barycenter retrieval increases warm H100 wall times on 10k × 558k (62.19 → 77.28 s), *Sulfolobus* CDS (67.57 → 73.39 s), and full-length structural suites (+0.4–1.3 s), and raises wrong-fold hit pairs@1e-3 on full-length suites (SCOPe40 785 → 804, CATH40 `blastp` 946 → 987, CATH40 `blastx` 794 → 876; unchanged on 300 bp 122, 150 bp 27, 5% fs 23).
+- **Verification:** `193 passed, 1 skipped, 0 failed` pytest; all 57/57 paired Class-1 & Class-4 null counts (including 34,353-target `cath40_targets_nodecoy`) and all 3 Class-5 sizes identical to v0.19.0; paired 5-seed Class 3 `0.0 == 0.0`; full-size 68k/30k target-row permutation 0/0/0; 7,541-query streamed `blastx` 1b vs. 4b 0/0/1 (`max_dec 0.0006`); `-e 10` vs. `-e 1e-3` E-value drifts 0/0; `-n 1` and `--fast` 4-CDS 100% SHA-256 bit-identical to v0.19.0.
+
 ## [0.19.0] - 2026-12-24
 
 ### Added

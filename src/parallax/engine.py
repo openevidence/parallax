@@ -779,6 +779,7 @@ class ParallaxBlock:
         self._gpu_csr = None
         self._gpu_csr_tried = False
         self._host_contig = None
+        self._fm_cache = None
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -2440,7 +2441,7 @@ def search(
             pr = build_blastx_round_profiles(
                 act_cand, _seed_src, k_work, prev_sigs, qdata_0, qa_j_cur,
                 q3_cur, qp_cur, qb_cur, idx, models, inc_ev_eff, n_iters, seed_guar_by_q_locus,
-                q_gpu=q_gpu_cur, use_gpu=use_gpu,
+                q_gpu=q_gpu_cur, use_gpu=use_gpu, use_dense_prefilter=use_dense_prefilter,
             )
             if pr is None:
                 break
@@ -2817,6 +2818,9 @@ def search(
                                 pr_meta_by_ci: dict[int, tuple] = {}
                                 prev_surv_mc: dict[int, dict] = {}
                                 skip_keys_mc: dict[int, dict] = {}
+                                mc_bary_seeds: list[list[tuple[int, int, float]]] = []
+                                mc_bary_meta: list[tuple[int, list[tuple[int, int, int]]]] = []
+                                mc_blk_digs = None
                                 pfx = f"q{_it}"
                                 hpfx = f"h{_it}"
                                 for ci in range(n_chunks):
@@ -2846,6 +2850,7 @@ def search(
                                         q3_c, qp_c, qb_c,
                                         idx, models, inc_ev_eff, n_iters, seed_guar_mc[ci],
                                         q_gpu=qg_ci, use_gpu=use_gpu,
+                                        use_dense_prefilter=use_dense_prefilter, defer_barycenter=True,
                                     )
                                     del qg_ci
                                     if pr_ci is None:
@@ -2884,9 +2889,30 @@ def search(
                                     pr_meta_by_ci[ci] = (ref_q_ci, pr_ci["loci_by_ai"], pr_ci["self_digs_by_ai"])
                                     prev_surv_mc[ci] = pr_ci["prev_surv_by_bi"]
                                     skip_keys_mc[ci] = pr_ci.get("skip_keys_by_bi", {})
+                                    if pr_ci.get("bary_seeds"):
+                                        for _sl_c, _ow_c in zip(pr_ci["bary_seeds"], pr_ci["bary_wins"]):
+                                            mc_bary_seeds.append(_sl_c)
+                                            mc_bary_meta.append((ci, _ow_c))
+                                        if mc_blk_digs is None:
+                                            mc_blk_digs = pr_ci.get("blk_digs")
                                     act_cand_mc[ci] = ref_q_ci
                                 if not active_chunks:
                                     break
+                                if mc_bary_seeds and mc_blk_digs is not None:
+                                    from ._iterative import _retrieve_locus_fm_barycenters
+                                    mc_bm = _retrieve_locus_fm_barycenters(
+                                        mc_bary_seeds, idx, models, mc_blk_digs,
+                                        use_dense_prefilter=use_dense_prefilter,
+                                    )
+                                    if mc_bm is not None:
+                                        gb_m, gt_m = mc_bm
+                                        for m_i, (ci_m, ov_w_m) in enumerate(mc_bary_meta):
+                                            ps_ci = prev_surv_mc[ci_m]
+                                            for c_j in range(gt_m.shape[1]):
+                                                bi_c = int(gb_m[m_i, c_j]); ti_c = int(gt_m[m_i, c_j])
+                                                if bi_c >= 0 and ti_c >= 0:
+                                                    for nsi_w, wo_w, wl_w in ov_w_m:
+                                                        ps_ci[bi_c].append((nsi_w, ti_c, wo_w, wl_w))
                                 _run_block_outer_pass(pfx, active_chunks, hpfx, prev_by_ci_bi=prev_surv_mc, pass2_joint_only=True, skip_by_ci_bi=skip_keys_mc)
                                 for ci in active_chunks:
                                     r1_ci = pickle.loads((td / f"h1_{ci:06d}.pkl").read_bytes())

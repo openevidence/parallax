@@ -20,7 +20,7 @@ import numpy as np
 from numba import njit, prange
 import torch
 
-from .quantize import encode_pq60, fit_pq60
+from .quantize import PQ_K, _pq_accumulate, encode_pq60, fit_pq60
 
 UNIV_FOLD_FILENAME = "univ_pq_fr_v12.npz"
 SUBWIN_AA = 350
@@ -330,6 +330,10 @@ class UniversalFoldManifold:
         proj = torch.matmul(x0, dt["U_r"]) * dt["d_r"]
         return self.c_iso * x0 + torch.matmul(proj, dt["U_r"].T)
 
+    def _apply_w_linear(self, x: torch.Tensor, dt: dict) -> torch.Tensor:
+        proj = torch.matmul(x, dt["U_r"]) * dt["d_r"]
+        return self.c_iso * x + torch.matmul(proj, dt["U_r"].T)
+
     def supports_block(self, blk) -> bool:
         if blk is None or getattr(blk, "pq_centroids", None) is None or getattr(blk, "t_pq", None) is None:
             return False
@@ -364,7 +368,7 @@ class UniversalFoldManifold:
                 xb = cb_flat[(codes + m_off).reshape(-1)].reshape(e - s, self.dim)
                 wb = self._apply_w_torch(xb, dt)
                 r_T[s:e] = torch.clamp(torch.linalg.norm(wb, dim=1), min=1e-6)
-            cache[bkey] = {"cb_flat": cb_flat, "m_off": m_off, "tpq_u8": tpq_u8, "r_T": r_T}
+            cache[bkey] = {"cb": cb, "cb_flat": cb_flat, "m_off": m_off, "tpq_u8": tpq_u8, "r_T": r_T, "inv_r_T": 1.0 / r_T}
         return dev, dt, cache[bkey]
 
     def whiten_queries(
@@ -425,6 +429,173 @@ class UniversalFoldManifold:
             if out_sc is not None:
                 best_s_ord = torch.where(val_sub.unsqueeze(1), best_s_ord, torch.full_like(best_s_ord, -1e9))
                 out_sc[qs:qe] = best_s_ord.cpu().numpy().astype(np.float32)
+        return (out_all, out_sc) if return_scores else out_all
+
+    @torch.no_grad()
+    def whiten_targets_by_idx(self, blk, lti_list: list[int] | np.ndarray, device: str | torch.device = "cuda") -> np.ndarray:
+        """Decode and whiten ONLY the requested target indices onto unit S^{d-1} (0 ProstT5 calls, 0 full-block cache)."""
+        if not self.supports_block(blk) or len(lti_list) == 0:
+            return np.zeros((len(lti_list), self.dim), dtype=np.float32)
+        dev, dt = self._get_dev(device)
+        idx_arr = np.asarray(lti_list, dtype=np.int64)
+        M, K, ds = blk.pq_centroids.shape
+        codes_np = np.ascontiguousarray(blk.t_pq[idx_arr], dtype=np.uint8)
+        cb_np = np.ascontiguousarray(blk.pq_centroids, dtype=np.float32).reshape(M * K, ds)
+        m_off = (np.arange(M, dtype=np.int64) * K)[None, :]
+        xb_np = cb_np[(codes_np.astype(np.int64) + m_off).reshape(-1)].reshape(len(idx_arr), self.dim)
+        xb = torch.from_numpy(np.ascontiguousarray(xb_np, dtype=np.float32)).to(dev)
+        wb = self._apply_w_torch(xb, dt)
+        wt = wb / torch.clamp(torch.linalg.norm(wb, dim=1, keepdim=True), min=1e-6)
+        return wt.cpu().numpy().astype(np.float32)
+
+    @torch.no_grad()
+    def dense_topk_whitened(
+        self,
+        wq_unit_np: np.ndarray,
+        blk,
+        top_k: int,
+        device: str | torch.device = "cuda",
+        return_scores: bool = False,
+        blk_digs: tuple[np.ndarray, np.ndarray] | None = None,
+    ):
+        """Exact asymmetric whitened PQ-LUT top-K retrieval on S^{d-1} (zero 1024-dim target decoding).
+
+        Uses symmetric W_qtr = c_iso*I + U_r diag(d_r) U_r^T:
+          cos(wq, W(x_b)/r_T) = ((W_qtr wq)^T x_b - (W_qtr wq)^T mu_c) / r_T
+        When blk_digs=(h0, h1) is provided, boundary ties at 6-decimal quantization are broken
+        strictly by 128-bit target sequence digest (h0, h1) for exact 1b == Nb and shuffle invariance.
+        """
+        res = self._get_blk(blk, device)
+        Nq = int(len(wq_unit_np))
+        if res is None or Nq == 0 or top_k <= 0:
+            e_i = np.empty((Nq, 0), dtype=np.int32)
+            return (e_i, np.empty((Nq, 0), dtype=np.float32)) if return_scores else e_i
+        dev, dt, bg = res
+        tpq_u8 = bg["tpq_u8"]
+        cb = bg["cb"]
+        inv_r_T = bg["inv_r_T"]
+        M, K_pq, ds = cb.shape
+        N = int(tpq_u8.shape[0])
+        k_eff = min(N, int(top_k))
+        use_gpu = (dev.type == "cuda")
+
+        wq = torch.from_numpy(np.array(wq_unit_np, dtype=np.float32, copy=True)).to(dev)
+        wn = torch.linalg.norm(wq, dim=-1, keepdim=True)
+        valid = wn.squeeze(-1) > 1e-6
+        wq = wq / torch.clamp(wn, min=1e-8)
+        v_q_all = self._apply_w_linear(wq, dt)
+        b_q_all = torch.matmul(v_q_all, dt["mu_c"])
+
+        out_all = np.full((Nq, k_eff), -1, dtype=np.int32)
+        out_sc = np.full((Nq, k_eff), -1e9, dtype=np.float32) if return_scores else None
+        h0_b = blk_digs[0] if blk_digs is not None else None
+        h1_b = blk_digs[1] if blk_digs is not None else None
+
+        t_chunk = min(N, 65_536 if use_gpu else 32_768)
+        q_chunk = max(1, min(Nq, (16_000_000 if use_gpu else 8_000_000) // max(1, t_chunk)))
+        grp = 16 if (M % 16 == 0) else 15
+
+        def _exact_tiebreak_rows(
+            cand_s_list: list[np.ndarray],
+            cand_i_list: list[np.ndarray],
+            k_need: int,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            sc_c = np.concatenate(cand_s_list)
+            id_c = np.concatenate(cand_i_list)
+            sq_c = np.round(sc_c.astype(np.float64), 6)
+            if h0_b is not None and h1_b is not None:
+                ord_c = np.lexsort((h1_b[id_c], h0_b[id_c], -sq_c))
+            else:
+                ord_c = np.argsort(-sq_c, kind="stable")
+            sel = ord_c[:k_need]
+            return sc_c[sel].astype(np.float32), id_c[sel].astype(np.int64)
+
+        for qs in range(0, Nq, q_chunk):
+            qe = min(Nq, qs + q_chunk)
+            bq = qe - qs
+            val_sub = valid[qs:qe]
+            vq_sub = v_q_all[qs:qe].reshape(bq, M, ds)
+            bq_sub = b_q_all[qs:qe].unsqueeze(1)
+            lut_flat = torch.einsum("qmd,mkd->qmk", vq_sub, cb).contiguous().reshape(bq, M * K_pq)
+
+            best_s = torch.full((bq, k_eff), -1e9, dtype=torch.float32, device=dev)
+            best_i = torch.zeros((bq, k_eff), dtype=torch.int64, device=dev)
+            for s in range(0, N, t_chunk):
+                e = min(N, s + t_chunk)
+                bt = e - s
+                s_raw = _pq_accumulate(lut_flat, tpq_u8[s:e], grp)
+                sc = (s_raw - bq_sub) * inv_r_T[s:e].unsqueeze(0)
+                kc = min(k_eff, bt)
+                cs, ci = torch.topk(sc, kc, dim=1, largest=True, sorted=False)
+                tied_rows_loc: list[int] = []
+                if h0_b is not None:
+                    sc_q = torch.round(sc * 1e6)
+                    thr_q = torch.round(cs.min(dim=1).values * 1e6)
+                    n_ge = (sc_q >= thr_q.unsqueeze(1)).sum(dim=1)
+                    if bool((n_ge > kc).any().item()):
+                        tied_rows_loc = torch.nonzero(n_ge > kc, as_tuple=False).squeeze(1).cpu().tolist()
+                ci_g = ci + s
+                if s == 0 and kc == k_eff and not tied_rows_loc:
+                    best_s, best_i = cs, ci_g
+                else:
+                    if tied_rows_loc:
+                        cs_cpu = cs.cpu().numpy()
+                        ci_cpu = ci_g.cpu().numpy()
+                        for r_l in tied_rows_loc:
+                            thr_v = float(thr_q[r_l].item())
+                            mask_r = (sc_q[r_l] >= thr_v)
+                            idx_r = (torch.nonzero(mask_r, as_tuple=False).squeeze(1) + s).cpu().numpy()
+                            sc_r = sc[r_l, mask_r].cpu().numpy()
+                            s_pick, i_pick = _exact_tiebreak_rows([sc_r], [idx_r], kc)
+                            cs_cpu[r_l] = s_pick
+                            ci_cpu[r_l] = i_pick
+                        cs = torch.from_numpy(cs_cpu).to(dev)
+                        ci_g = torch.from_numpy(ci_cpu).to(dev)
+                    if s == 0 and kc == k_eff:
+                        best_s, best_i = cs, ci_g
+                    else:
+                        ms = torch.cat([best_s, cs], dim=1)
+                        mi = torch.cat([best_i, ci_g], dim=1)
+                        if h0_b is not None:
+                            ms_q = torch.round(ms * 1e6)
+                            mv_k, mpos_k = torch.topk(ms, k_eff, dim=1, largest=True, sorted=False)
+                            mthr_q = torch.round(mv_k.min(dim=1).values * 1e6)
+                            mn_ge = (ms_q >= mthr_q.unsqueeze(1)).sum(dim=1)
+                            if bool((mn_ge > k_eff).any().item()):
+                                m_tied = torch.nonzero(mn_ge > k_eff, as_tuple=False).squeeze(1).cpu().tolist()
+                                best_s_np = mv_k.cpu().numpy()
+                                best_i_np = torch.gather(mi, 1, mpos_k).cpu().numpy()
+                                ms_np = ms.cpu().numpy()
+                                mi_np = mi.cpu().numpy()
+                                for r_l in m_tied:
+                                    s_pick, i_pick = _exact_tiebreak_rows([ms_np[r_l]], [mi_np[r_l]], k_eff)
+                                    best_s_np[r_l] = s_pick
+                                    best_i_np[r_l] = i_pick
+                                best_s = torch.from_numpy(best_s_np).to(dev)
+                                best_i = torch.from_numpy(best_i_np).to(dev)
+                            else:
+                                best_s = mv_k
+                                best_i = torch.gather(mi, 1, mpos_k)
+                        else:
+                            best_s, pos = torch.topk(ms, k_eff, dim=1, largest=True, sorted=False)
+                            best_i = torch.gather(mi, 1, pos)
+
+            bs_np = best_s.cpu().numpy().astype(np.float32)
+            bi_np = best_i.cpu().numpy().astype(np.int32)
+            val_np = val_sub.cpu().numpy()
+            for r_l in range(bq):
+                if not val_np[r_l]:
+                    out_all[qs + r_l] = -1
+                    if out_sc is not None:
+                        out_sc[qs + r_l] = -1e9
+                    continue
+                if h0_b is not None and h1_b is not None:
+                    ord_r = np.lexsort((h1_b[bi_np[r_l]], h0_b[bi_np[r_l]], -np.round(bs_np[r_l].astype(np.float64), 6)))
+                else:
+                    ord_r = np.argsort(-bs_np[r_l], kind="stable")
+                out_all[qs + r_l] = bi_np[r_l, ord_r]
+                if out_sc is not None:
+                    out_sc[qs + r_l] = bs_np[r_l, ord_r]
         return (out_all, out_sc) if return_scores else out_all
 
     def compute_pair_b_nats_blastp(

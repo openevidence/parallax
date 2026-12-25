@@ -26,7 +26,7 @@ import math
 import numpy as np
 
 from ._host_arrays import henikoff_3di_profiles_batch_fast, target_seq_digests_u64
-from .dp import _TCONF_SQRT_LUT, fsw3_trace_box_columns_batch_cuda, fsw3_trace_box_columns_batch_fast, set_rvq_conf_lut
+from .dp import _ProfileColumns, _TCONF_SQRT_LUT, fsw3_trace_box_columns_batch_cuda, fsw3_trace_box_columns_batch_fast, set_rvq_conf_lut
 from .tables import (
     BLOSUM62_NATS,
     CALIBRATED_FS_J,
@@ -178,6 +178,9 @@ def get_block_digests(blk) -> tuple[np.ndarray, np.ndarray]:
         return cached
     ha = blk._target_views()
     digs = target_seq_digests_u64(ha["t_offsets"], ha["t_aa"])
+    if getattr(blk, '_gpu_dp', None) is not None:
+        from . import _stream
+        _stream._forget(_stream._mapping(ha['t_aa']))
     blk._seq_digests_u64 = digs
     return digs
 
@@ -428,7 +431,8 @@ def _run_box_tracebacks_by_block(
     rvq_lut: np.ndarray,
     q_gpu: dict | None = None,
     use_gpu: bool = False,
-) -> tuple[dict[tuple[int, int], tuple[int, int, int]], list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+    return_columns: bool = False,
+) -> tuple[dict, list] | _ProfileColumns:
     """Run GPU/C++ box-column traceback per block with ONE vectorized flat gather per block (zero per-box allocs)."""
     tconf_sq_f32 = ((_TCONF_SQRT_LUT.astype(np.float64)) ** 2).astype(np.float32)
     index_map: dict[tuple[int, int], tuple[int, int, int]] = {}
@@ -436,12 +440,10 @@ def _run_box_tracebacks_by_block(
     for bi_r, blist in boxes_by_bi.items():
         blk = idx.blocks[bi_r]
         ha = blk._target_views()
-        pq_b = np.array([x[2] for x in blist], dtype=np.int32)
-        pt_b = np.array([x[3] for x in blist], dtype=np.int32)
-        pqo_b = np.array([x[4] for x in blist], dtype=np.int32)
-        pql_b = np.array([x[5] for x in blist], dtype=np.int32)
-        pto_b = np.array([x[6] for x in blist], dtype=np.int32)
-        ptl_b = np.array([x[7] for x in blist], dtype=np.int32)
+        # Existing translated jobs are tuples; protein jobs already have
+        # compact columns. Preserve input order for the reverse mapping.
+        coords = np.asfortranarray(blist, dtype=np.int32)
+        pq_b, pt_b, pqo_b, pql_b, pto_b, ptl_b = coords[:,2:].T
         cpp_res = None
         if use_gpu and q_gpu is not None:
             dev_b = q_gpu["q_aa"].device
@@ -453,6 +455,7 @@ def _run_box_tracebacks_by_block(
                     q_gpu, t_gpu_b,
                     models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                     go_j, ge_j, fs_j, stop_pen, q_stride=q_stride,
+                    pack_confidence=tconf_sq_f32,
                     cpu_fallback_args=(
                         s_offsets_orig, q_aa_orig, q_3di_cur, q_alpha_orig, q_bias_cur,
                         ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"], q_prof_cur,
@@ -471,36 +474,38 @@ def _run_box_tracebacks_by_block(
         t_aa_all = ha["t_aa"]
         t_3d_all = ha["t_3di"]
         pool_id = len(flat_pools)
-        if cpp_res is not None:
+        if isinstance(cpp_res, _ProfileColumns):
+            if return_columns and len(boxes_by_bi) == 1:
+                return cpp_res
+            flat_pools.append(cpp_res.columns)
+            for k, (ai, hi, *_) in enumerate(blist):
+                a, b = int(cpp_res.offsets[k]), int(cpp_res.offsets[k+1])
+                if b > a:
+                    index_map[(ai, hi)] = (pool_id, a, b)
+        elif cpp_res is not None:
             col_off, col_cnt, out_qp, out_tp = cpp_res
             # Compact ONLY valid slices (cnt > 0) into one flat array and do ONE vectorized gather!
             cnt_pos = np.maximum(0, col_cnt).astype(np.int64)
             tot_c = int(cnt_pos.sum())
             if tot_c > 0:
-                if len(blist) > 0 and int(col_off[0]) == 0 and int(col_off[-1]) == tot_c and np.all(col_cnt >= 0) and bool(np.all(col_off[1:] - col_off[:-1] == cnt_pos)):
-                    # Fast zero-copy path: col_off is already tightly packed!
-                    qp_pk = out_qp[:tot_c]
-                    tp_rel = out_tp[:tot_c]
-                    new_off = col_off
-                else:
-                    new_off = np.zeros(len(blist) + 1, dtype=np.int64)
-                    np.cumsum(cnt_pos, out=new_off[1:])
+                from ._host_arrays import gather_aligned_columns_fast
+                new_off = np.zeros(len(blist) + 1, dtype=np.int64)
+                np.cumsum(cnt_pos, out=new_off[1:])
+                packed = gather_aligned_columns_fast(
+                    pt_b, t_off, t_aa_all, t_3d_all, tconf_sq_f32, col_off, new_off, out_qp, out_tp,
+                )
+                if packed is None:
                     qp_pk = np.empty(tot_c, dtype=np.int32)
                     tp_rel = np.empty(tot_c, dtype=np.int32)
-                    # Copy per-box only for positive counts using flat indices
                     for k_i in np.nonzero(cnt_pos > 0)[0].tolist():
                         c_k = int(cnt_pos[k_i])
                         s0 = int(col_off[k_i]); d0 = int(new_off[k_i])
                         qp_pk[d0 : d0 + c_k] = out_qp[s0 : s0 + c_k]
                         tp_rel[d0 : d0 + c_k] = out_tp[s0 : s0 + c_k]
-                tp_abs = np.repeat(t_off[pt_b], cnt_pos) + tp_rel.astype(np.int64)
-                t3_r = t_3d_all[tp_abs]
-                flat_pools.append((
-                    np.ascontiguousarray(qp_pk, dtype=np.int32),
-                    np.ascontiguousarray(t_aa_all[tp_abs], dtype=np.uint8),
-                    np.ascontiguousarray(t3_r & 0x1F, dtype=np.uint8),
-                    np.ascontiguousarray(tconf_sq_f32[(t3_r >> 5) & 0x07], dtype=np.float32),
-                ))
+                    tp_abs = np.repeat(t_off[pt_b], cnt_pos) + tp_rel.astype(np.int64)
+                    t3_r = t_3d_all[tp_abs]
+                    packed = (qp_pk, t_aa_all[tp_abs], t3_r & 0x1F, tconf_sq_f32[t3_r >> 5])
+                flat_pools.append(packed)
                 for k_i, (ai_k, hi_k, _, _, _, _, _, _) in enumerate(blist):
                     c_k = int(cnt_pos[k_i])
                     if c_k > 0:
@@ -541,6 +546,185 @@ def _run_box_tracebacks_by_block(
     return index_map, flat_pools
 
 
+def _profile_groups(plans, boxes, q_gpu):
+    """Bound transient traceback coordinates by the device cache size.
+
+    Profile weights are normalized per locus, so no job may be split across
+    batches, even if one query alone exceeds the scratch target. Boxes for a
+    block arrive in active-query order, not necessarily by target length.
+    """
+    if q_gpu is None:
+        yield plans, boxes
+        return
+    from .dp import _get_cuda_l2_sm
+    capacity = _get_cuda_l2_sm(q_gpu['q_aa'].device.index)[0] // (2 * np.dtype('i4').itemsize)
+    costs = np.zeros(len(plans)+1, dtype=np.int64)
+    starts = {}
+    for b, spans in boxes.items():
+        coords = np.asarray(spans, dtype=np.int64)
+        ai = coords[:, 0]
+        np.add.at(costs[1:], ai, np.minimum(coords[:, 5], coords[:, 7]))
+        starts[b] = np.searchsorted(ai, np.arange(len(plans)+1))
+    np.cumsum(costs, out=costs)
+    start = 0
+    while start < len(plans):
+        limit = np.searchsorted(costs, costs[start] + capacity, side='right') - 1
+        stop = max(int(limit), start+1)
+        batch = {b: boxes[b][s[start]:s[stop]] for b,s in starts.items() if s[start] < s[stop]}
+        yield plans[start:stop], batch
+        start = stop
+
+
+def _write_footprints(jobs, traced, pools, original, output):
+    """Consume one bounded trace pool. Each job holds one strand's loci.
+
+    Preserve the ordered seed intervals within each locus. Single-locus jobs
+    share the native batched reducer; separate loci update only their own
+    aligned positions, using the unchanged per-locus reference calculation.
+    """
+    q_aa, q_3di, q_prof, q_conf = original
+    out_3di, out_prof, out_conf, updated = output
+    singles, multi = [], []
+    for job in jobs:
+        (singles if len(job[3]) == 1 else multi).append(job)
+    if singles:
+        seed_offsets = [0]
+        col_offsets = [0]
+        intervals = []
+        in_order = len(pools) == 1
+        for qb, length, dest, loci in singles:
+            for key, weight in loci[0]:
+                tr = traced.get(key)
+                if tr is None or weight <= 1e-6:
+                    continue
+                pid, a, b = tr
+                if a != col_offsets[-1]:
+                    in_order = False
+                intervals.append((pid, a, b, weight))
+                col_offsets.append(col_offsets[-1] + b-a)
+            seed_offsets.append(len(intervals))
+        n = col_offsets[-1]
+        if in_order and n == len(pools[0][0]):
+            qp, ta, ts, tc = pools[0]
+            w = np.asarray([x[3] for x in intervals], dtype=np.float32)
+            cp = np.repeat(w, np.diff(col_offsets)) * tc
+        else:
+            qp, ta, ts, tc, cp = (np.empty(n, dtype=dt) for dt in ('i4','u1','u1','f4','f4'))
+            for dst, (pid, a, b, weight) in zip(col_offsets, intervals):
+                end = dst + b-a
+                for dest, source in zip((qp, ta, ts, tc), pools[pid]):
+                    dest[dst:end] = source[a:b]
+                cp[dst:end] = tc[dst:end] * np.float32(weight)
+        native = henikoff_3di_profiles_batch_fast(
+            np.array([j[0] for j in singles], dtype=np.int64),
+            np.array([j[1] for j in singles], dtype=np.int32),
+            np.array([j[2] for j in singles], dtype=np.int64),
+            np.asarray(seed_offsets, dtype=np.int32), np.asarray(col_offsets, dtype=np.int64),
+            qp, ta, ts, cp, tc, *original,
+            EXP_LAM_REF_MAT3DI_NATS, float(LAM_3DI_JOINT), float(PROF_3DI_SCALE), *output,
+        )
+        if not native:
+            multi.extend(singles)
+    for qb, length, dest, loci in multi:
+        source = slice(qb, qb+length)
+        for locus in loci:
+            intervals = []
+            for key, weight in locus:
+                tr = traced.get(key)
+                if tr is not None and weight > 1e-6:
+                    pid, a, b = tr
+                    qp, ta, ts, tc = pools[pid]
+                    intervals.append((qp[a:b], ta[a:b].astype(np.int32), ts[a:b].astype(np.int32),
+                                      (weight * tc[a:b]).astype(np.float64), tc[a:b].astype(np.float64)))
+            pos, states, scores, conf = _henikoff_sparse_3di_profile_np(
+                q_aa[source], q_3di[source], q_prof[source], q_conf[source], intervals, copy_full=False,
+            )
+            if len(pos):
+                ix = dest + pos
+                out_3di[ix], out_prof[ix], out_conf[ix] = states, scores, conf
+                if updated is not None:
+                    updated[ix] = 1
+
+
+def _plan_protein_columns(selected, q_offsets, t_offsets, query_digests, target_digests,
+                          blocks, targets, ev, trace, signatures, guarantee, inclusion, rounds, requests=None):
+    """Flat (query, locus, seed) order used by both traceback and weighting.
+
+    Sort the padded intervals by left and then right end. A break occurs
+    exactly at a query boundary or where a left end exceeds every right end
+    in that query so far. Concatenated query offsets make that prefix maximum
+    independent of all preceding queries. Ties preserve the incoming order.
+    """
+    if not selected:
+        return None
+    active = np.asarray([q for q, _ in selected], dtype=np.int32)
+    if np.any(active[1:] <= active[:-1]):
+        raise ValueError('Profile query rows must be strictly increasing')
+    rows = np.concatenate([r for _, r in selected])
+    ptr = np.r_[0, np.cumsum([len(r) for _, r in selected])]
+    digest = np.empty((len(rows), 2), dtype='<u8')
+    lengths = np.empty(len(rows), dtype=np.int64)
+    for b, (h0, h1) in enumerate(target_digests):
+        s = np.flatnonzero(blocks[rows] == b)
+        t = targets[rows[s]]
+        digest[s, 0], digest[s, 1] = h0[t], h1[t]
+        lengths[s] = t_offsets[b][t+1] - t_offsets[b][t]
+    packed = np.ascontiguousarray(digest).tobytes()
+    keep = np.ones(len(active), dtype=bool)
+    for i, q in enumerate(active.tolist()):
+        sig = hashlib.blake2b(packed[16*ptr[i]:16*ptr[i+1]], digest_size=16).digest()
+        keep[i] = sig != signatures[q]
+        signatures[q] = sig
+    if not np.any(keep):
+        return None
+    counts = np.diff(ptr)
+    if not np.all(keep):
+        mask = np.repeat(keep, counts)
+        active, counts = active[keep], counts[keep]
+        digest, lengths, rows = digest[mask], lengths[mask], rows[mask]
+    ptr = np.r_[0, np.cumsum(counts)]
+    qi = np.repeat(active, counts)
+    seq = np.arange(len(qi)) - np.repeat(ptr[:-1], counts)
+    boxes = requests.expand(trace[rows]) if requests is not None else trace[rows]
+    lo = np.maximum(0, boxes[:,0] - 8)
+    hi = np.minimum(np.diff(q_offsets)[qi], boxes[:,1].astype(np.int64) + 9)
+    rank = np.lexsort((hi, lo, qi))
+    loc_q = qi[rank]
+    origin = q_offsets[loc_q]
+    end = np.maximum.accumulate(origin + hi[rank])
+    cut = (loc_q[1:] != loc_q[:-1]) | (origin[1:] + lo[rank[1:]] > end[:-1])
+    starts = np.r_[0, np.flatnonzero(cut)+1, len(rows)]
+    active_num = np.repeat(np.arange(len(active), dtype=np.int32), counts)
+    loci = [[] for _ in active]
+    hashes = list(zip(*[d.tolist() for d in digest.T]))
+    first_ev = np.maximum(ev[rows], 0.).tolist()
+    for i, q in enumerate(active.tolist()):
+        gmap = guarantee[q]
+        for j in range(ptr[i], ptr[i+1]):
+            first_ev[j] = gmap.setdefault(hashes[j], first_ev[j])
+    for a, b in zip(starts[:-1], starts[1:]):
+        r = rank[a:b]
+        i = active_num[a]
+        loci[i].append({'q_lo': int(lo[r[0]]), 'q_hi': int(end[b-1]-origin[a]),
+                        'seed_indices': seq[r].tolist(), 'seed_digests': {hashes[j] for j in r},
+                        'guarantor_floor': _smooth_floor([first_ev[j] for j in r], inclusion, rounds)})
+    # Each block uses contiguous columns in the same order as the seed jobs.
+    target_lo = np.maximum(0, boxes[:, 2] - 8)
+    target_hi = np.minimum(np.maximum(1, lengths), boxes[:, 3].astype(np.int64) + 9)
+    boxes = {}
+    for b in range(len(target_digests)):
+        r = rank[blocks[rows[rank]] == b]
+        if len(r):
+            boxes[b] = np.asfortranarray(np.column_stack((
+                active_num[r], seq[r], qi[r], targets[rows[r]], lo[r], np.maximum(0, hi[r]-lo[r]),
+                target_lo[r], np.maximum(0, target_hi[r]-target_lo[r]),
+            )), dtype=np.int32)
+    own = list(zip(*[h[active].tolist() for h in query_digests]))
+    ratio = np.maximum(0., ev[rows]) / max(1e-300, inclusion)
+    weights = np.maximum(0., (1.-ratio)/(1.+ratio))
+    return active, own, loci, boxes, ptr, weights, rank, rows
+
+
 def build_blastp_round_profiles_columnar(
     active_q_indices: list[int],
     q_names_all: list[str],
@@ -572,6 +756,7 @@ def build_blastp_round_profiles_columnar(
     q_gpu: dict | None = None,
     use_gpu: bool = False,
     use_dense_prefilter: bool = True,
+    requests=None,
 ) -> dict | None:
     """OpenMP C++ accelerated, per-locus isolated blastp Pass-2 profile builder (excluding seed targets from Pass-2 DP!)."""
     Nq = len(q_names_all)
@@ -585,30 +770,29 @@ def build_blastp_round_profiles_columnar(
     blk_toff = [b._target_views()["t_offsets"] for b in idx.blocks]
     qh0_all, qh1_all = q_digests_u64
 
-    ord_q = np.argsort(fpq, kind="mergesort")
-    fpq_s = fpq[ord_q]
-    q_starts = np.searchsorted(fpq_s, np.arange(Nq, dtype=np.int32), side="left")
-    q_ends = np.searchsorted(fpq_s, np.arange(Nq, dtype=np.int32), side="right")
+    # Seed choice depends only on scores, identities and target names. Resolve
+    # it before looking at any alignment coordinates. Queries with decimal or
+    # name ties use the same stable Python resolver as multi-block indexes.
+    from ._host_arrays import profile_seed_rows
+    simple = len(blk_digs) == 1 and not excl_self_name
+    picked = (profile_seed_rows(fpq, fpt, f_ev, f_bits, blk_digs[0], q_digests_u64,
+                                MAX_PROFILE_SEEDS, inclusion_evalue, all_names[0]) if simple else None)
+    ord_q = np.argsort(fpq, kind="mergesort") if picked is None else None
+    fpq_s = fpq[ord_q] if ord_q is not None else fpq
+    limits = np.searchsorted(fpq_s, np.arange(Nq+1, dtype=np.int32))
+    q_starts, q_ends = limits[:-1], limits[1:]
 
-    query_plans = []
-    boxes_by_bi: dict[int, list[tuple]] = {}
-    prev_surv_by_bi: dict[int, list[tuple[int, int]]] = {bi_0: [] for bi_0 in range(len(idx.blocks))}
-
-    for qi in active_q_indices:
+    def resolve(qi):
         qs_r, qe_r = int(q_starts[qi]), int(q_ends[qi])
         if qs_r >= qe_r:
-            continue
-        rows_q = ord_q[qs_r:qe_r]
+            return []
+        rows_q = ord_q[qs_r:qe_r] if ord_q is not None else np.arange(qs_r, qe_r)
         evs_q = f_ev[rows_q]
         seed_mask = evs_q < float(inclusion_evalue)
         if not np.any(seed_mask):
-            continue
+            return []
         seed_rows = rows_q[seed_mask]
         qnm = str(q_names_all[qi])
-        qs0, qs1 = int(s_offsets_orig[qi]), int(s_offsets_orig[qi + 1])
-        Lq = qs1 - qs0
-        if Lq <= 0:
-            continue
         q_self_dig = (int(qh0_all[qi]), int(qh1_all[qi]))
 
         # Fast exact tie-tier seed scan: sort numeric (ev, -bits) once, collect until we have
@@ -634,16 +818,14 @@ def build_blastp_round_profiles_columnar(
             dig = (int(blk_digs[bi_r][0][lti]), int(blk_digs[bi_r][1][lti]))
             if dig == q_self_dig:
                 continue
-            qb0 = max(0, int(tb_all[ri, 0]) - 8)
-            qb1 = min(Lq, int(tb_all[ri, 1]) + 1 + 8)
             sort_k = (tier[0], tier[1], dig[0], dig[1], sname)
-            keyed_seeds.append((sort_k, dig, bi_r, lti, ri, ev_f, qb0, qb1))
+            keyed_seeds.append((sort_k, dig, ri))
             if dig not in seen_dig_pre:
                 seen_dig_pre.add(dig)
                 if len(seen_dig_pre) == MAX_PROFILE_SEEDS and cutoff_tier is None:
                     cutoff_tier = tier
         if not keyed_seeds:
-            continue
+            return []
         keyed_seeds.sort(key=lambda x: x[0])
 
         seen_dig: set[tuple[int, int]] = set()
@@ -652,75 +834,33 @@ def build_blastp_round_profiles_columnar(
             if item[1] in seen_dig:
                 continue
             seen_dig.add(item[1])
-            seeds.append(item)
+            seeds.append(item[2])
             if len(seeds) >= MAX_PROFILE_SEEDS:
                 break
+        return seeds
 
-        # Partition blastp seeds into connected overlapping query-coordinate loci (isolates multi-domain A-B proteins!)
-        gmap = seed_guar_by_q[qi]
-        for _, dig_s, _, _, _, ev_s, _, _ in seeds:
-            if dig_s not in gmap:
-                gmap[dig_s] = ev_s
+    prev_surv_by_bi: dict[int, list[tuple[int, int]]] = {bi_0: [] for bi_0 in range(len(idx.blocks))}
 
-        idx_sorted = sorted(range(len(seeds)), key=lambda i: (seeds[i][6], seeds[i][7]))
-        raw_comps: list[tuple[int, int, list[int]]] = []
-        c_lo, c_hi, c_ids = seeds[idx_sorted[0]][6], seeds[idx_sorted[0]][7], [idx_sorted[0]]
-        for si_k in idx_sorted[1:]:
-            b0_e, b1_e = seeds[si_k][6], seeds[si_k][7]
-            if b0_e <= c_hi:
-                c_hi = max(c_hi, b1_e)
-                c_ids.append(si_k)
-            else:
-                raw_comps.append((c_lo, c_hi, c_ids))
-                c_lo, c_hi, c_ids = b0_e, b1_e, [si_k]
-        raw_comps.append((c_lo, c_hi, c_ids))
-
-        loci_info = []
-        for c_lo, c_hi, c_ids in raw_comps:
-            c_evs = [float(gmap[seeds[i][1]]) for i in c_ids]
-            c_digs = {seeds[i][1] for i in c_ids}
-            loci_info.append({
-                "q_lo": c_lo,
-                "q_hi": c_hi,
-                "seed_indices": c_ids,
-                "seed_digests": c_digs,
-                "guarantor_floor": _smooth_floor(c_evs, inclusion_evalue, n_rounds_total),
-            })
-
-        # Always refine every seeded query regardless of -k so Pass-2 profiles and Bonferroni charges stay -k invariant.
-
-        sig_b = b"".join(x[1][0].to_bytes(8, "little") + x[1][1].to_bytes(8, "little") for x in seeds)
-        sig = hashlib.blake2b(sig_b, digest_size=16).digest()
-        if sig == prev_seed_sigs[qi]:
-            continue
-        prev_seed_sigs[qi] = sig
-
-        ai = len(query_plans)
-        # Pass-2 relies strictly on profile-conditioned retrieval (prev_surv_by_bi empty for speed & -e invariance).
-
-        for hi, (_, _, bi_r, lti, ri, _, qb0, qb1) in enumerate(seeds):
-            ts0 = int(blk_toff[bi_r][lti]); ts1 = int(blk_toff[bi_r][lti + 1])
-            Lt_full = max(1, ts1 - ts0)
-            tb0 = max(0, int(tb_all[ri, 2]) - 8)
-            tb1 = min(Lt_full, int(tb_all[ri, 3]) + 1 + 8)
-            boxes_by_bi.setdefault(bi_r, []).append((ai, hi, qi, lti, qb0, max(0, qb1 - qb0), tb0, max(0, tb1 - tb0)))
-        query_plans.append((ai, qi, q_self_dig, seeds, loci_info))
-
-    if not query_plans:
-        return None
-
-    traced_idx, flat_pools = _run_box_tracebacks_by_block(
-        boxes_by_bi, idx, models,
-        s_offsets_orig, q_aa_orig, q_3di_cur, q_alpha_orig, q_bias_cur, q_prof_cur,
-        CALIBRATED_GO_J, CALIBRATED_GE_J, 500.0, _BLASTP_STOP_PEN, 1, rvq_lut,
-        q_gpu=q_gpu, use_gpu=use_gpu,
+    selected = []
+    for qi in active_q_indices:
+        if picked is not None and picked[1][qi] >= 0:
+            take = picked[0][qi, :picked[1][qi]]
+        else:
+            take = np.asarray(resolve(qi), dtype=np.int64)
+        if len(take):
+            selected.append((qi, take))
+    if selected and requests is not None:
+        requests.fill(tb_all, np.concatenate([r for _, r in selected]))
+    info = _plan_protein_columns(
+        selected, s_offsets_orig, blk_toff, q_digests_u64, blk_digs, b_ids_arr, fpt, f_ev, tb_all,
+        prev_seed_sigs, seed_guar_by_q, inclusion_evalue, n_rounds_total, requests,
     )
-
-    # Assemble ONE flat CSR batch across ALL refined queries & run OpenMP C++ True-Henikoff + beta=LAM_REF_JOINT!
-    Na = len(query_plans)
-    act_lens = np.array([int(s_offsets_orig[qi + 1] - s_offsets_orig[qi]) for _, qi, _, _, _ in query_plans], dtype=np.int32)
-    act_off = np.zeros(Na + 1, dtype=np.int64)
-    np.cumsum(act_lens, out=act_off[1:])
+    if info is None:
+        return None
+    active, own, loci, boxes_by_bi, ptr, weights, order, plan_rows = info
+    Na = len(active)
+    act_lens = np.diff(s_offsets_orig)[active].astype(np.int32)
+    act_off = np.r_[np.int64(0), np.cumsum(act_lens, dtype=np.int64)]
     tot_act = int(act_off[-1])
 
     out_3di = np.empty(tot_act, dtype=np.uint8)
@@ -729,153 +869,105 @@ def build_blastp_round_profiles_columnar(
 
     # One C++ job per (query, locus) — for single-locus proteins, 1 job == 1 query!
     # For multi-locus proteins, first initialize output with original query arrays, then apply each locus cleanly!
-    for ai, qi, _, _, _ in query_plans:
-        qs0, qs1 = int(s_offsets_orig[qi]), int(s_offsets_orig[qi + 1])
-        ao0, ao1 = int(act_off[ai]), int(act_off[ai + 1])
-        out_3di[ao0:ao1] = q_3di_orig[qs0:qs1]
-        out_prof[ao0:ao1] = q_prof_orig[qs0:qs1]
-        out_conf[ao0:ao1] = q_conf_orig[qs0:qs1]
+    original = (q_aa_orig, q_3di_orig, q_prof_orig, q_conf_orig)
+    output = (out_3di, out_prof, out_conf, None)
+    for ai, qi in enumerate(active.tolist()):
+        start, stop = int(s_offsets_orig[qi]), int(s_offsets_orig[qi + 1])
+        target = slice(act_off[ai], act_off[ai+1])
+        for src, dest in zip(original[1:], output):
+            dest[target] = src[start:stop]
 
-    # Single-locus queries go straight into one zero-copy C++ OpenMP batch!
-    # Multi-locus queries (rare) run per-locus on disjoint column spans cleanly.
-    j_qbase, j_qlen, j_obase = [], [], []
-    j_seed_off = [0]
-    s_col_off = [0]
-    sl_items: list[tuple[int, int, int, float]] = []
-    multi_locus_jobs = []
-    single_pool_in_order = (len(flat_pools) == 1)
-    expected_pos = 0
-    for ai, qi, _, seeds, loci_info in query_plans:
-        qs0, qs1 = int(s_offsets_orig[qi]), int(s_offsets_orig[qi + 1])
-        Lq = qs1 - qs0
-        if len(loci_info) == 1:
-            j_qbase.append(qs0); j_qlen.append(Lq); j_obase.append(int(act_off[ai]))
-            for hi in loci_info[0]["seed_indices"]:
-                p_h = float(_smooth_seed_weight(seeds[hi][5], inclusion_evalue))
-                tr = traced_idx.get((ai, hi))
-                if tr is not None and p_h > 1e-6:
-                    pid, d0, d1 = tr
-                    if single_pool_in_order and (pid != 0 or d0 != expected_pos):
-                        single_pool_in_order = False
-                    expected_pos = d1
-                    sl_items.append((pid, d0, d1, p_h))
-                    s_col_off.append(s_col_off[-1] + (d1 - d0))
-            j_seed_off.append(len(s_col_off) - 1)
+    one_locus = np.array([len(ll) == 1 for ll in loci])
+    def project(group, boxes, result):
+        a, z = group.start, group.stop
+        if isinstance(result, _ProfileColumns):
+            # For consecutive single-locus inputs the trace order *is* the
+            # reduction order. Columns with zero weight cannot contribute.
+            begin = ptr[a:z+1] - ptr[a]
+            job_weights = weights[order[ptr[a]:ptr[z]]]
+            job_weights = np.where(job_weights > 1e-6, job_weights, 0.).astype(np.float32)
+            qp, ta, ts, tc = result.columns
+            cp = np.repeat(job_weights, np.diff(result.offsets)) * tc
+            ok = henikoff_3di_profiles_batch_fast(
+                s_offsets_orig[active[a:z]], act_lens[a:z], act_off[a:z], begin.astype(np.int32),
+                result.offsets, qp, ta, ts, cp, tc, *original,
+                EXP_LAM_REF_MAT3DI_NATS, float(LAM_3DI_JOINT), float(PROF_3DI_SCALE), *output,
+            )
+            del qp, ta, ts, tc, cp
+            if ok:
+                return
+            traced = {}
+            for i, (ai, hi) in enumerate(next(iter(boxes.values()))[:, :2]):
+                lo, end = result.offsets[i:i+2]
+                if lo < end:
+                    traced[(ai, hi)] = (0, lo, end)
+            pools = [result.columns]
         else:
-            single_pool_in_order = False
-            multi_locus_jobs.append((ai, qi, seeds, loci_info))
+            traced, pools = result
+        jobs = []
+        for ai in group:
+            jobs.append((int(s_offsets_orig[active[ai]]), int(act_lens[ai]), int(act_off[ai]), [
+                [((ai, h), float(weights[ptr[ai] + h])) for h in loc['seed_indices']] for loc in loci[ai]
+            ]))
+        _write_footprints(jobs, traced, pools, original, output)
+        del jobs, traced, pools, result
 
-    if j_qbase:
-        tot_cols = s_col_off[-1]
-        if single_pool_in_order and tot_cols > 0 and tot_cols == len(flat_pools[0][0]):
-            c_qp, c_ta, c_ts, c_tc = flat_pools[0]
-            w_each = np.array([x[3] for x in sl_items], dtype=np.float32)
-            lens_each = np.array([x[2] - x[1] for x in sl_items], dtype=np.int64)
-            c_cp = (np.repeat(w_each, lens_each) * c_tc).astype(np.float32, copy=False)
-        else:
-            c_qp = np.empty(tot_cols, dtype=np.int32)
-            c_ta = np.empty(tot_cols, dtype=np.uint8)
-            c_ts = np.empty(tot_cols, dtype=np.uint8)
-            c_tc = np.empty(tot_cols, dtype=np.float32)
-            c_cp = np.empty(tot_cols, dtype=np.float32)
-            cur = 0
-            for pid, d0, d1, p_h in sl_items:
-                n_c = d1 - d0
-                p_qp, p_ta, p_ts, p_tc = flat_pools[pid]
-                c_qp[cur : cur + n_c] = p_qp[d0:d1]
-                c_ta[cur : cur + n_c] = p_ta[d0:d1]
-                c_ts[cur : cur + n_c] = p_ts[d0:d1]
-                tc_s = p_tc[d0:d1]
-                c_tc[cur : cur + n_c] = tc_s
-                c_cp[cur : cur + n_c] = tc_s * np.float32(p_h)
-                cur += n_c
-        ok_cpp = henikoff_3di_profiles_batch_fast(
-            np.array(j_qbase, dtype=np.int64), np.array(j_qlen, dtype=np.int32), np.array(j_obase, dtype=np.int64),
-            np.array(j_seed_off, dtype=np.int32), np.array(s_col_off, dtype=np.int64),
-            c_qp, c_ta, c_ts, c_cp, c_tc,
-            q_aa_orig, q_3di_orig, q_prof_orig, q_conf_orig,
-            EXP_LAM_REF_MAT3DI_NATS, float(LAM_3DI_JOINT), float(PROF_3DI_SCALE),
-            out_3di, out_prof, out_conf, None,
-        )
-        if not ok_cpp:
-            for ai, qi, _, seeds, loci_info in query_plans:
-                if len(loci_info) != 1:
-                    continue
-                qs0, qs1 = int(s_offsets_orig[qi]), int(s_offsets_orig[qi + 1])
-                ao0, ao1 = int(act_off[ai]), int(act_off[ai + 1])
-                ivs = []
-                for hi in loci_info[0]["seed_indices"]:
-                    p_h = float(_smooth_seed_weight(seeds[hi][5], inclusion_evalue))
-                    tr = traced_idx.get((ai, hi))
-                    if tr is not None and p_h > 1e-6:
-                        pid, d0, d1 = tr
-                        p_qp, p_ta, p_ts, p_tc = flat_pools[pid]
-                        tc_a = p_tc[d0:d1]
-                        ivs.append((p_qp[d0:d1], p_ta[d0:d1].astype(np.int32), p_ts[d0:d1].astype(np.int32), (p_h * tc_a).astype(np.float64), tc_a.astype(np.float64)))
-                u3, up, uc, _ = _henikoff_sparse_3di_profile_np(q_aa_orig[qs0:qs1], q_3di_orig[qs0:qs1], q_prof_orig[qs0:qs1], q_conf_orig[qs0:qs1], ivs, copy_full=True)
-                out_3di[ao0:ao1] = u3; out_prof[ao0:ao1] = up; out_conf[ao0:ao1] = uc
+    # The projection writes exactly the query range that owns these
+    # columns. Stage one subsequent trace while the host projects it;
+    # never submit a new job until the previous projection completed.
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    with (ThreadPoolExecutor(max_workers=1) if use_gpu else nullcontext()) as pool:
+        pending = None
+        for group, boxes in _profile_groups(range(Na), boxes_by_bi, q_gpu if use_gpu else None):
+            a, z = group.start, group.stop
+            linear = len(boxes) == 1 and one_locus[a:z].all()
+            result = _run_box_tracebacks_by_block(
+                boxes, idx, models, s_offsets_orig, q_aa_orig, q_3di_cur, q_alpha_orig, q_bias_cur, q_prof_cur,
+                CALIBRATED_GO_J, CALIBRATED_GE_J, 500.0, _BLASTP_STOP_PEN, 1, rvq_lut,
+                q_gpu=q_gpu, use_gpu=use_gpu, return_columns=linear,
+            )
+            if pending is not None:
+                pending.result()
+            if pool is None:
+                project(group, boxes, result)
+            else:
+                pending = pool.submit(project, group, boxes, result)
+            del result
+        if pending is not None:
+            pending.result()
 
-    for ai, qi, seeds, loci_info in multi_locus_jobs:
-        qs0, qs1 = int(s_offsets_orig[qi]), int(s_offsets_orig[qi + 1])
-        ao0, ao1 = int(act_off[ai]), int(act_off[ai + 1])
-        for loc in loci_info:
-            ivs = []
-            for hi in loc["seed_indices"]:
-                p_h = float(_smooth_seed_weight(seeds[hi][5], inclusion_evalue))
-                tr = traced_idx.get((ai, hi))
-                if tr is not None and p_h > 1e-6:
-                    pid, d0, d1 = tr
-                    p_qp, p_ta, p_ts, p_tc = flat_pools[pid]
-                    tc_a = p_tc[d0:d1]
-                    ivs.append((p_qp[d0:d1], p_ta[d0:d1].astype(np.int32), p_ts[d0:d1].astype(np.int32), (p_h * tc_a).astype(np.float64), tc_a.astype(np.float64)))
-            uc_idx, u3, up, uc = _henikoff_sparse_3di_profile_np(q_aa_orig[qs0:qs1], q_3di_orig[qs0:qs1], q_prof_orig[qs0:qs1], q_conf_orig[qs0:qs1], ivs, copy_full=False)
-            if len(uc_idx) > 0:
-                out_3di[ao0 + uc_idx] = u3; out_prof[ao0 + uc_idx] = up; out_conf[ao0 + uc_idx] = uc
-
-    # Exact unbeatable-pair skip set per block: (ai << 32) | ti for any seed OR single-locus pair with n_rounds*E_1 <= g_floor!
-    skip_keys_by_bi: dict[int, np.ndarray] = {}
-    qi_to_ai_s = np.full(Nq, -1, dtype=np.int32)
-    qi_to_ai_s[[qp[1] for qp in query_plans]] = np.arange(Na, dtype=np.int32)
-    single_gfl = np.full(Na, -1.0, dtype=np.float64)
-    for ai_s, _, _, _, linfo in query_plans:
-        if len(linfo) == 1:
-            single_gfl[ai_s] = float(linfo[0]["guarantor_floor"])
-    row_ai = qi_to_ai_s[fpq]
-    r_idx = np.nonzero(row_ai >= 0)[0]
-    if len(r_idx) > 0:
-        r_ai = row_ai[r_idx]
-        gfl_r = single_gfl[r_ai]
-        unbeat = (gfl_r >= 0.0) & (float(n_rounds_total) * f_ev[r_idx] <= gfl_r)
-        u_idx = r_idx[unbeat]
-        u_bi = b_ids_arr[u_idx]; u_ai = row_ai[u_idx]; u_ti = fpt[u_idx]
-        seed_bi_l, seed_ai_l, seed_ti_l = [], [], []
-        for ai_s, _, _, sds, _ in query_plans:
-            for s_it in sds:
-                seed_bi_l.append(s_it[2]); seed_ai_l.append(ai_s); seed_ti_l.append(s_it[3])
-        if seed_bi_l:
-            all_bi = np.concatenate([u_bi, np.array(seed_bi_l, dtype=np.int32)])
-            all_ai = np.concatenate([u_ai, np.array(seed_ai_l, dtype=np.int32)])
-            all_ti = np.concatenate([u_ti, np.array(seed_ti_l, dtype=np.int32)])
-        else:
-            all_bi, all_ai, all_ti = u_bi, u_ai, u_ti
-        for bi_u in range(len(idx.blocks)):
-            mb = (all_bi == bi_u)
-            if np.any(mb):
-                k64 = (all_ai[mb].astype(np.uint64) << np.uint64(32)) | all_ti[mb].astype(np.uint64)
-                skip_keys_by_bi[bi_u] = np.unique(k64)
+    # Retain precisely the seed targets and unbeatable single-locus hits.
+    # -1 denotes an inactive query; no multi-locus hit uses a single floor.
+    mapped = np.full(Nq, -1, dtype=np.int32)
+    mapped[active] = np.arange(Na, dtype=np.int32)
+    row_ai = mapped[fpq]
+    floors = np.array([info[0]['guarantor_floor'] if len(info) == 1 else -1. for info in loci] + [-1.])
+    unbeatable = np.flatnonzero((f_ev * float(n_rounds_total)) <= floors[row_ai])
+    skip = {}
+    for b in range(len(idx.blocks)):
+        bb = boxes_by_bi.get(b, np.empty((0,8), dtype=np.int32))
+        use = unbeatable[b_ids_arr[unbeatable] == b]
+        if not len(bb) and not len(use):
+            continue
+        ai = np.concatenate((bb[:, 0], row_ai[use]))
+        ti = np.concatenate((bb[:, 3], fpt[use]))
+        skip[b] = np.unique((ai.astype(np.uint64) << np.uint64(32)) | ti.astype(np.uint64))
 
     # Per-locus whitened Fisher-Rao seed-barycenter candidate retrieval (0 ProstT5 calls, 0 Channel-3 B_fold change)
     if use_dense_prefilter:
         bp_bary_seeds: list[list[tuple[int, int, float]]] = []
         bp_bary_ai: list[int] = []
-        for ai_b, _, _, sds_b, linfo_b in query_plans:
+        for ai_b, linfo_b in enumerate(loci):
+            p0_b = int(ptr[ai_b])
             for loc_b in linfo_b:
                 sl_b = []
                 for hi_b in loc_b["seed_indices"]:
-                    _, _, bi_b, lti_b, _, ev_b, _, _ = sds_b[hi_b]
-                    w_b = float(_smooth_seed_weight(float(ev_b), inclusion_evalue))
+                    idx_b = p0_b + int(hi_b)
+                    w_b = float(weights[idx_b])
                     if w_b > 1e-6:
-                        sl_b.append((int(bi_b), int(lti_b), w_b))
+                        ri_b = int(plan_rows[idx_b])
+                        sl_b.append((int(b_ids_arr[ri_b]), int(fpt[ri_b]), w_b))
                 if sl_b:
                     bp_bary_seeds.append(sl_b)
                     bp_bary_ai.append(int(ai_b))
@@ -889,18 +981,11 @@ def build_blastp_round_profiles_columnar(
                     bi_c = int(gb_b[m_i, c_j]); ti_c = int(gt_b[m_i, c_j])
                     if bi_c >= 0 and ti_c >= 0:
                         prev_surv_by_bi[bi_c].append((ai_b, ti_c))
-
     return {
-        "refined_q": [qi for _, qi, _, _, _ in query_plans],
-        "self_dig_by_ai": [sd for _, _, sd, _, _ in query_plans],
-        "loci_by_ai": [li for _, _, _, _, li in query_plans],
-        "act_off": act_off,
-        "act_lens": act_lens,
-        "act_3di": out_3di,
-        "act_prof": out_prof,
-        "act_conf": out_conf,
-        "prev_surv_by_bi": prev_surv_by_bi,
-        "skip_keys_by_bi": skip_keys_by_bi,
+        "refined_q": active.tolist(), "self_dig_by_ai": own, "loci_by_ai": loci,
+        "act_off": act_off, "act_lens": act_lens, "act_3di": out_3di,
+        "act_prof": out_prof, "act_conf": out_conf,
+        "prev_surv_by_bi": prev_surv_by_bi, "skip_keys_by_bi": skip,
     }
 
 
@@ -952,7 +1037,8 @@ def build_blastx_round_profiles(
         win_slots_by_si.setdefault(si_0, []).append(wi_0)
 
     for qi in active_q_indices:
-        hits_q = merged_hits[qi]
+        hits_q = (merged_hits.expand(qi, inclusion_evalue) if hasattr(merged_hits, 'expand')
+                  else merged_hits[qi])
         if not hits_q:
             continue
         qnm = str(qdata_orig["q_names"][qi])
@@ -1097,7 +1183,8 @@ def build_blastx_round_profiles(
         ai = len(query_plans)
         # Pass-2 relies strictly on profile-conditioned retrieval (prev_surv_by_bi empty for speed & -e invariance).
 
-        for hi, (_, _, bi_r, lti, h, st_bit, qb0, qb1) in enumerate(seeds):
+        for hi in (j for loc in loci_plan for j in loc[3]):
+            _, _, bi_r, lti, h, st_bit, qb0, qb1 = seeds[hi]
             orig_si = (qi << 1) | st_bit
             ts0 = int(blk_toff[bi_r][lti]); ts1 = int(blk_toff[bi_r][lti + 1])
             Lt_f = max(1, ts1 - ts0)
@@ -1108,13 +1195,6 @@ def build_blastx_round_profiles(
 
     if not query_plans:
         return None
-
-    traced_bx_idx, flat_pools_bx = _run_box_tracebacks_by_block(
-        boxes_by_bi, idx, models,
-        s_off_0, q_aa_0, q_3di_cur, q_alpha_orig, q_bias_cur, q_prof_cur,
-        CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut_bx,
-        q_gpu=q_gpu, use_gpu=use_gpu,
-    )
 
     strand_lens = [
         int(s_off_0[((qi_p << 1) | sb_p) + 1] - s_off_0[(qi_p << 1) | sb_p])
@@ -1143,100 +1223,23 @@ def build_blastx_round_profiles(
             act_conf_flat[as0:as1] = q_conf_0[ss0:ss1]
             act_enc_mask[as0:as1] = q_enc_0[ss0:ss1]
 
-    # Batch single-locus strands straight into OpenMP C++ henikoff_3di_profiles_batch_fast (flat pool, zero concat)!
-    j_qbase, j_qlen, j_obase = [], [], []
-    j_seed_off = [0]
-    s_col_off = [0]
-    sl_items_x: list[tuple[int, int, int, float]] = []
-    multi_locus_strands = []
-    for ai, qi, _, seeds, loci_plan in query_plans:
-        for sb in (0, 1):
-            sb_loci = [lp for lp in loci_plan if lp[0] == sb]
-            if not sb_loci:
-                continue
-            osi = (qi << 1) | sb; nsi = (ai << 1) | sb
-            ss0, ss1 = int(s_off_0[osi]), int(s_off_0[osi + 1])
-            as0 = int(s_off_act[nsi])
-            if len(sb_loci) == 1:
-                j_qbase.append(ss0); j_qlen.append(ss1 - ss0); j_obase.append(as0)
-                for hi_g in sb_loci[0][3]:
-                    p_h = float(_smooth_seed_weight(float(seeds[hi_g][4]["evalue"]), inclusion_evalue))
-                    tr = traced_bx_idx.get((ai, hi_g))
-                    if tr is not None and p_h > 1e-6:
-                        pid, d0, d1 = tr
-                        sl_items_x.append((pid, d0, d1, p_h))
-                        s_col_off.append(s_col_off[-1] + (d1 - d0))
-                j_seed_off.append(len(s_col_off) - 1)
-            else:
-                multi_locus_strands.append((ai, qi, sb, seeds, sb_loci))
-
-    if j_qbase:
-        tot_cx = s_col_off[-1]
-        c_qp = np.empty(tot_cx, dtype=np.int32)
-        c_ta = np.empty(tot_cx, dtype=np.uint8)
-        c_ts = np.empty(tot_cx, dtype=np.uint8)
-        c_tc = np.empty(tot_cx, dtype=np.float32)
-        c_cp = np.empty(tot_cx, dtype=np.float32)
-        cur = 0
-        for pid, d0, d1, p_h in sl_items_x:
-            n_c = d1 - d0
-            p_qp, p_ta, p_ts, p_tc = flat_pools_bx[pid]
-            c_qp[cur : cur + n_c] = p_qp[d0:d1]
-            c_ta[cur : cur + n_c] = p_ta[d0:d1]
-            c_ts[cur : cur + n_c] = p_ts[d0:d1]
-            tc_s = p_tc[d0:d1]
-            c_tc[cur : cur + n_c] = tc_s
-            c_cp[cur : cur + n_c] = tc_s * np.float32(p_h)
-            cur += n_c
-        ok_cpp = henikoff_3di_profiles_batch_fast(
-            np.array(j_qbase, dtype=np.int64), np.array(j_qlen, dtype=np.int32), np.array(j_obase, dtype=np.int64),
-            np.array(j_seed_off, dtype=np.int32), np.array(s_col_off, dtype=np.int64),
-            c_qp, c_ta, c_ts, c_cp, c_tc,
-            q_aa_0, q_3di_0, q_prof_0, q_conf_0,
-            EXP_LAM_REF_MAT3DI_NATS, float(LAM_3DI_JOINT), float(PROF_3DI_SCALE),
-            act_3di_flat, act_prof_flat, act_conf_flat, act_upd_mask,
+    for group, boxes in _profile_groups(query_plans, boxes_by_bi, q_gpu if use_gpu else None):
+        traced, pools = _run_box_tracebacks_by_block(
+            boxes, idx, models, s_off_0, q_aa_0, q_3di_cur, q_alpha_orig, q_bias_cur, q_prof_cur,
+            CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, CALIBRATED_STOP_PEN, 3, rvq_lut_bx,
+            q_gpu=q_gpu, use_gpu=use_gpu,
         )
-        if not ok_cpp:
-            for ai, qi, _, seeds, loci_plan in query_plans:
-                for sb in (0, 1):
-                    sb_loci = [lp for lp in loci_plan if lp[0] == sb]
-                    if len(sb_loci) != 1:
-                        continue
-                    osi = (qi << 1) | sb; nsi = (ai << 1) | sb
-                    ss0, ss1 = int(s_off_0[osi]), int(s_off_0[osi + 1])
-                    as0 = int(s_off_act[nsi])
-                    ivs = []
-                    for hi_g in sb_loci[0][3]:
-                        p_h = float(_smooth_seed_weight(float(seeds[hi_g][4]["evalue"]), inclusion_evalue))
-                        tr = traced_bx_idx.get((ai, hi_g))
-                        if tr is not None and p_h > 1e-6:
-                            pid, d0, d1 = tr
-                            p_qp, p_ta, p_ts, p_tc = flat_pools_bx[pid]
-                            tc_a = p_tc[d0:d1]
-                            ivs.append((p_qp[d0:d1], p_ta[d0:d1].astype(np.int32), p_ts[d0:d1].astype(np.int32), (p_h * tc_a).astype(np.float64), tc_a.astype(np.float64)))
-                    uc_i, u3, up, uc = _henikoff_sparse_3di_profile_np(q_aa_0[ss0:ss1], q_3di_0[ss0:ss1], q_prof_0[ss0:ss1], q_conf_0[ss0:ss1], ivs, copy_full=False)
-                    if len(uc_i) > 0:
-                        act_3di_flat[as0 + uc_i] = u3; act_prof_flat[as0 + uc_i] = up
-                        act_conf_flat[as0 + uc_i] = uc; act_upd_mask[as0 + uc_i] = 1
-
-    for ai, qi, sb, seeds, sb_loci in multi_locus_strands:
-        osi = (qi << 1) | sb; nsi = (ai << 1) | sb
-        ss0, ss1 = int(s_off_0[osi]), int(s_off_0[osi + 1])
-        as0 = int(s_off_act[nsi])
-        for lp in sb_loci:
-            ivs = []
-            for hi_g in lp[3]:
-                p_h = float(_smooth_seed_weight(float(seeds[hi_g][4]["evalue"]), inclusion_evalue))
-                tr = traced_bx_idx.get((ai, hi_g))
-                if tr is not None and p_h > 1e-6:
-                    pid, d0, d1 = tr
-                    p_qp, p_ta, p_ts, p_tc = flat_pools_bx[pid]
-                    tc_a = p_tc[d0:d1]
-                    ivs.append((p_qp[d0:d1], p_ta[d0:d1].astype(np.int32), p_ts[d0:d1].astype(np.int32), (p_h * tc_a).astype(np.float64), tc_a.astype(np.float64)))
-            uc_i, u3, up, uc = _henikoff_sparse_3di_profile_np(q_aa_0[ss0:ss1], q_3di_0[ss0:ss1], q_prof_0[ss0:ss1], q_conf_0[ss0:ss1], ivs, copy_full=False)
-            if len(uc_i) > 0:
-                act_3di_flat[as0 + uc_i] = u3; act_prof_flat[as0 + uc_i] = up
-                act_conf_flat[as0 + uc_i] = uc; act_upd_mask[as0 + uc_i] = 1
+        jobs = []
+        for ai, qi, _, seeds, plan in group:
+            for strand in (0, 1):
+                old, new = qi*2 + strand, ai*2 + strand
+                loci = [[((ai, h), _smooth_seed_weight(float(seeds[h][4]['evalue']), inclusion_evalue))
+                         for h in lp[3]] for lp in plan if lp[0] == strand]
+                if loci:
+                    jobs.append((int(s_off_0[old]), int(s_lens_act[new]), int(s_off_act[new]), loci))
+        _write_footprints(jobs, traced, pools, (q_aa_0, q_3di_0, q_prof_0, q_conf_0),
+                          (act_3di_flat, act_prof_flat, act_conf_flat, act_upd_mask))
+        del jobs, traced, pools
 
     # Exact unbeatable-pair skip set per block for blastx: ((ai << 1) | sb) << 32 | ti
     bx_skip_lists: dict[int, list[int]] = {}
@@ -1251,6 +1254,10 @@ def build_blastx_round_profiles(
             for s_it in sds_s:
                 if s_it[5] == sb_s:
                     bx_skip_lists.setdefault(s_it[2], []).append(hi_prefix | int(s_it[3]))
+            if hasattr(merged_hits, 'skip_targets'):
+                skip = merged_hits.skip_targets(qi_s, sb_s, float(n_rounds_total), gfl_s)
+                bx_skip_lists.setdefault(0, []).extend(hi_prefix | t for t in skip.tolist())
+                continue
             for h_s in merged_hits[qi_s]:
                 if "block_id" in h_s and int(h_s.get("strand", 0)) == sb_s:
                     if float(n_rounds_total) * float(h_s["evalue"]) <= gfl_s:

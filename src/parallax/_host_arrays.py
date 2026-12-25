@@ -13,10 +13,10 @@ try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
     _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
     if _abi_fn is None:
-        raise AttributeError("stale libparallax_arrays ABI < 5")
+        raise AttributeError("stale libparallax_arrays ABI < 6")
     _abi_fn.restype = _I
-    if int(_abi_fn()) < 5:
-        raise AttributeError("stale libparallax_arrays ABI < 5")
+    if int(_abi_fn()) < 6:
+        raise AttributeError("stale libparallax_arrays ABI < 6")
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
         ("comp_bias_batch", [_L] + [_P] * 5 + [_D, _P, _I, _D, _D, _L, _I, _I, _P]),
@@ -248,6 +248,8 @@ def write_blastp_def12_tsv_fast(
         tb_c.ctypes.data, ev_c.ctypes.data, bs_c.ctypes.data,
         q_buf, q_off.ctypes.data, t_buf, t_off.ctypes.data, blk_base.ctypes.data,
     ))
+    if rc == -2:
+        raise OSError('Could not finish writing tabular output')
     return rc == 0
 
 
@@ -368,3 +370,199 @@ def henikoff_3di_profiles_batch_fast(
         ptr(out_3di), ptr(out_prof), ptr(out_conf), um_ptr,
     )
     return True
+
+
+def merge_profile_hits_fast(first, previous, refined, active, profile, digests, rounds, cutoff, k, final_names=None):
+    """Reduce sorted hit columns by query without materializing a pooled traceback matrix."""
+    fn = getattr(lib, "merge_profile_hits", None)
+    if fn is None or not array(active, 'i4') or k <= 0:
+        return None
+    nq, na = len(active), len(profile["refined_q"])
+    if nq >= 2**31 or len(digests) >= 2**31 or not np.array_equal(active[active >= 0], np.arange(na)):
+        return None
+    # The native table is a plain array of eight pointers per source, including
+    # prefix starts. Hold each of its NumPy owners until the native call returns.
+    def starts(sizes):
+        out = np.zeros(len(sizes)+1, dtype=np.int64)
+        np.cumsum(sizes, dtype=np.int64, out=out[1:])
+        return out
+
+    width = first[5].shape[1]
+    if width not in (4, 9):
+        return None
+
+    def allocate(n):
+        return tuple(np.empty((n, width) if i == 5 else n, dtype=dt)
+                     for i, dt in enumerate(('i4', 'i4', 'i4', 'f8', 'f4', 'i4', 'i4')))
+
+    def group(h, n):
+        if h is None:
+            h = allocate(0)
+        q, b, t, ev, bits, tb, length = h[:7]
+        if not (all(array(a, 'i4', len(q)) for a in (q,b,t,length)) and array(ev,'f8',len(q))
+                and array(bits,'f4',len(q)) and tb.shape == (len(q),width) and tb.dtype == np.int32
+                and tb.flags.c_contiguous and tb.flags.aligned and bounded(q, n)
+                and not np.any(q[1:] < q[:-1]) and np.all(np.isfinite(ev)) and np.all(np.isfinite(bits))):
+            return None
+        return (np.searchsorted(q, np.arange(n+1, dtype=np.int32)).astype(np.int64), *h[:7])
+
+    old = group(first, nq)
+    prev = old if previous[0] is first[0] else group(previous, nq)
+    new = group(refined, na)
+    if old is None or prev is None or new is None:
+        return None
+    sizes = np.diff(prev[0]); use = active >= 0
+    sizes[use] = np.diff(old[0])[use] + np.diff(new[0])
+    off = starts(np.minimum(sizes, k))
+    out = allocate(int(off[-1]))
+    sources = (_P * 24)(*map(ptr, (*prev, *old, *new)))
+    dest = (_P * 8)(*map(ptr, (off, *out)))
+    target_off = starts([len(d[0]) for d in digests])
+    if not all(array(v, 'u8', len(d[0])) for d in digests for v in d):
+        return None
+    h0, h1 = digests[0] if len(digests) == 1 else (np.concatenate(c) for c in zip(*digests))
+    loci = profile['loci_by_ai']
+    loc_off = starts([len(v) for v in loci])
+    bounds = np.asarray([(s['q_lo'],s['q_hi']) for v in loci for s in v], dtype=np.int32)
+    floors = np.asarray([s['guarantor_floor'] for v in loci for s in v], dtype=np.float64)
+    seeds = []
+    seed_off = [0]
+    for v, sd in zip(loci, profile['self_dig_by_ai']):
+        seeds.append(sd)
+        for loc in v:
+            seeds.extend(loc['seed_digests'])
+        seed_off.append(len(seeds))
+    if len(seed_off) != na + 1 or len(loc_off) != na + 1:
+        return None
+    seed_off = np.asarray(seed_off, dtype=np.int64)
+    hashes = np.asarray(seeds, dtype=np.uint64)
+    args = (active, target_off, h0, h1, seed_off, hashes, loc_off, bounds, floors)
+    if final_names is not None:
+        if len(digests) != 1 or len(final_names) != len(h0):
+            return None
+        buf, index = _encode_names_cached(final_names, cache_it=True)
+    else:
+        buf = index = None
+    fn.argtypes = [_I, _I, _I, _D, _D] + [_P]*11 + [C.c_char_p, _P]
+    fn.restype = _L
+    n_out = fn(nq, len(digests), width, rounds, cutoff, *map(ptr, args), sources, dest,
+               buf, ptr(index) if index is not None else 0)
+    return tuple(a[:n_out] for a in out) if n_out >= 0 else None
+
+
+def gather_aligned_columns_fast(target, offsets, aa, states, lut, source, dest, q, t):
+    """Gather ragged traceback slots; `source` need not be monotone."""
+    fn = getattr(lib, 'gather_aligned_columns', None)
+    n = len(target)
+    if (fn is None or not array(target, 'i4') or not offsets_ok(offsets, len(aa))
+            or not array(aa, 'u1') or not array(states, 'u1', len(aa)) or not array(lut, 'f4', 8)
+            or not array(q, 'i4') or not array(t, 'i4', len(q)) or not array(source, 'i8', n+1)
+            or not array(dest, 'i8', n+1) or not offsets_ok(dest) or dest[0] != 0):
+        return None
+    out = tuple(np.empty(int(dest[-1]), dtype=dt) for dt in ('i4', 'u1', 'u1', 'f4'))
+    fn.argtypes = [_L] * 3 + [_P] * 13
+    fn.restype = _I
+    if fn(n, len(offsets)-1, len(q), *map(ptr, (offsets, aa, states, lut, target, source, dest, q, t, *out))):
+        raise ValueError('Invalid aligned column span or target position')
+    return out
+
+
+def partition_bounds(q, bound, nq, k):
+    """Stable query-local upper-bound partition for reverse scoring."""
+    fn = getattr(lib, 'partition_bounds', None)
+    if (fn is not None and 0 < nq < 2**31-1 and 0 < k < 2**63
+            and array(q, 'i4') and array(bound, 'f8', len(q))):
+        order = np.empty(len(q), dtype=np.int64)
+        fn.argtypes = [_L, _I, _L, _P, _P, _P]
+        fn.restype = _L
+        split = fn(len(q), nq, k, ptr(q), ptr(bound), ptr(order))
+        if split == len(q):
+            return None
+        if split >= 0:
+            return order[:split], order[split:]
+    counts = np.bincount(q, minlength=nq)
+    if len(q) == 0 or int(counts.max()) <= k:
+        return None
+    order = np.lexsort((bound, q))
+    starts = np.cumsum(counts, dtype=np.int64) - counts
+    first = np.arange(len(q)) - starts[q[order]] < k
+    return order[first], order[~first]
+
+def merge_translated_hits_fast(first, previous, refined, qi, profile, digests, rounds, cutoff, k, hsps):
+    from ._compact import Chains
+    fn = getattr(lib, 'merge_translated_hits', None)
+    tables = previous, first, refined
+    if fn is None or not all(isinstance(t, Chains) for t in tables):
+        return None
+    nq, na, nt = len(first), len(qi), len(first.block.names)
+    if not (0 < nq < 2**31 and 0 < nt < 2**31 and 0 < hsps and 0 < k and hsps*k < 2**63):
+        return None
+    if (len(previous) != nq or len(refined) != na or len(profile['loci_by_ai']) != na
+            or len(profile['self_digs_by_ai']) != na or not na or not bounded(np.asarray(qi), nq)
+            or len(set(qi)) != na or not all(array(h, 'u8', nt) for h in digests)):
+        return None
+    def matrix(x, dtype, width, n):
+        return x.dtype == np.dtype(dtype) and x.shape == (n, width) and x.flags.c_contiguous and x.flags.aligned
+    for h in tables:
+        n = len(h.rows)
+        if (h.block is not first.block or not offsets_ok(h.starts, n) or len(h.starts) != len(h)+1
+                or not matrix(h.rows, 'i4', 15, n) or not matrix(h.scores, 'f8', 2, n)
+                or not np.all(np.isfinite(h.scores))):
+            return None
+    active = np.full(nq, -1, dtype=np.int32)
+    active[qi] = np.arange(na, dtype=np.int32)
+    lengths = np.ascontiguousarray(first.lengths, dtype=np.int64)
+    if not array(lengths, 'i8', nq) or not bounded(lengths, 2**32):
+        return None
+    loc_off = [0]; seed_off = [0]; seeds = []; bounds = []; floor = []
+    for loci, own in zip(profile['loci_by_ai'], profile['self_digs_by_ai']):
+        for locus in loci:
+            bounds.append((locus['strand'], locus['s_lo'], locus['s_hi']))
+            floor.append(locus['guarantor_floor'])
+            seeds.extend(own); seeds.extend(locus['seed_digests'])
+            seed_off.append(len(seeds))
+        loc_off.append(len(bounds))
+    b = np.asarray(bounds, dtype=np.int64)
+    d = np.asarray(seeds, dtype=np.uint64)
+    if b.shape != (len(bounds), 3) or (seeds and d.shape != (len(seeds), 2)):
+        return None
+    names, names_off = _encode_names_cached(first.block.names, cache_it=True)
+    sizes = np.diff(previous.starts)
+    sizes[qi] = np.minimum(k*hsps, np.diff(first.starts)[qi] + np.diff(refined.starts))
+    cap = np.zeros(nq+1, dtype=np.int64); np.cumsum(sizes, out=cap[1:])
+    starts = np.empty_like(cap)
+    rows = np.empty((cap[-1], 15), dtype=np.int32)
+    scores = np.empty((cap[-1], 2), dtype=np.float64)
+    args = (active, lengths, np.asarray(loc_off, dtype=np.int64), b, np.asarray(floor, dtype=np.float64),
+            np.asarray(seed_off, dtype=np.int64), d, *digests)
+    inputs = (_P * 9)(*(ptr(x) for h in tables for x in (h.starts,h.rows,h.scores)))
+    fn.argtypes = [_I, _I, _L, _L, _D, _D] + [_P]*9 + [C.c_char_p] + [_P]*6
+    fn.restype = _L
+    n = fn(nq, nt, k, hsps, rounds, cutoff, *map(ptr, args), names, ptr(names_off), inputs,
+           ptr(cap), ptr(starts), ptr(rows), ptr(scores))
+    if n < 0:
+        return None
+    return Chains(first.block, first.names, lengths, starts, rows[:n], scores[:n])
+
+def profile_seed_rows(q, target, ev, bits, h, query_digest, cap, inclusion, names):
+    """Exact row identities for grouped, single-block profiles; -1 counts mean retry."""
+    fn = getattr(lib, 'profile_seed_rows', None)
+    nq, nt = len(query_digest[0]), len(h[0])
+    if (fn is None or not (0 < nq < 2**31 and 0 < nt < 2**31 and 0 < cap < 2**31)
+            or not array(q, 'i4') or not bounded(q, nq) or np.any(q[1:] < q[:-1])
+            or not array(target, 'i4', len(q)) or not array(ev, 'f8', len(q)) or not array(bits, 'f4', len(q))
+            or not np.all(np.isfinite(bits)) or not np.all(np.isfinite(ev))
+            or len(h) != 2 or len(query_digest) != 2 or not all(array(a, 'u8', nt) for a in h)
+            or not all(array(a, 'u8', nq) for a in query_digest)):
+        return None
+    starts = np.searchsorted(q, np.arange(nq+1, dtype=np.int32)).astype(np.int64)
+    rows = np.empty((nq, cap), dtype=np.int64)
+    counts = np.empty(nq, dtype=np.int32)
+    fn.restype = None
+    if len(names) != nt:
+        return None
+    buf, off = _encode_names_cached(names, cache_it=True)
+    fn.argtypes = [_I, _I, _I, _D] + [_P]*8 + [C.c_char_p, _P, _P, _P]
+    fn(nq, nt, cap, inclusion, *map(ptr, (starts, target, ev, bits, *h, *query_digest)),
+       buf, ptr(off), ptr(rows), ptr(counts))
+    return rows, counts

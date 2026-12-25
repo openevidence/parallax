@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include <utility>
 
 using std::max;
 using std::min;
@@ -17,7 +18,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 5; }
+extern "C" i32 parallax_arrays_abi_version() { return 6; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -1266,6 +1267,36 @@ extern "C" void joint_mgf_target_solve_cpp(
 }
 
 
+
+// Formatting is part of the observable result: fixed percentages/bit scores,
+// two scientific decimal places, one line per row. C++17 floating to_chars
+// is unavailable in some deployment toolchains; keep the portable writer.
+#if defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11
+#include <charconv>
+#endif
+static int default_fields(char* first, size_t space, double pid, const i32* tb,
+                          double ev, double bits) {
+#if defined(_GLIBCXX_RELEASE) && _GLIBCXX_RELEASE >= 11
+    char* p = first;
+    char* const end = first + space;
+    auto tab = [&]() { if (p < end) *p++ = '\t'; };
+    tab(); p = std::to_chars(p, end, pid, std::chars_format::fixed, 2).ptr;
+    for (i64 x : {i64(tb[4]),i64(tb[6]),i64(tb[7]),i64(tb[0])+1,i64(tb[1])+1,i64(tb[2])+1,i64(tb[3])+1}) {
+        tab(); p = std::to_chars(p, end, x).ptr;
+    }
+    tab(); p = std::to_chars(p, end, ev, std::chars_format::scientific, 2).ptr;
+    tab(); p = std::to_chars(p, end, bits, std::chars_format::fixed, 1).ptr;
+    if (p == end) return -1;
+    *p++ = '\n';
+    return int(p-first);
+#else
+    const int n = std::snprintf(first,space,
+        "\t%.2f\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%lld\t%.2e\t%.1f\n",
+        pid,tb[4],tb[6],tb[7],1LL+tb[0],1LL+tb[1],1LL+tb[2],1LL+tb[3],ev,bits);
+    return n >= 0 && size_t(n) < space ? n : -1;
+#endif
+}
+
 // Fast OpenMP-parallel native C++ writer for standard 12-column BLAST tabular output (100% byte-identical to Python format_hit_line!).
 extern "C" int32_t write_blastp_def12_tsv(
     const char* out_path, int32_t append_mode,
@@ -1292,20 +1323,19 @@ extern "C" int32_t write_blastp_def12_tsv(
         const int64_t wn = w1 - w0;
         const int use_t = (wn >= 16384) ? n_thr : 1;
 
+        // The runtime can start fewer workers than requested. Assign logical
+        // lanes rather than deriving the output slices from physical thread IDs.
+        int failure = 0;
 #ifdef _OPENMP
-        #pragma omp parallel num_threads(use_t)
+        #pragma omp parallel for num_threads(use_t) reduction(|:failure)
 #endif
-        {
-            int tid = 0;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-#endif
+        for (int tid = 0; tid < use_t; ++tid) {
             const int64_t r0 = w0 + (wn * tid) / use_t;
             const int64_t r1 = w0 + (wn * (tid + 1)) / use_t;
             auto& buf = tbufs[(size_t)tid];
             buf.clear();
             buf.reserve((size_t)std::max<int64_t>(4096, (r1 - r0) * 96));
-            char num_tmp[160];
+            char num_tmp[512];  // includes any finite FP64 bit score in fixed notation
             for (int64_t r = r0; r < r1; ++r) {
                 const int32_t qi = q_idx[r];
                 const int32_t ti_loc = t_idx[r];
@@ -1313,16 +1343,11 @@ extern "C" int32_t write_blastp_def12_tsv(
                 const int32_t* tb = tb9 + r * 9;
                 const int32_t al = tb[4];
                 if (al <= 0) continue;
-                const int32_t qs = tb[0] + 1, qe = tb[1] + 1, ts = tb[2] + 1, te = tb[3] + 1;
-                const int32_t nid = tb[5], mm = tb[6], go = tb[7];
-                const double pid = 100.0 * (double)nid / (double)al;
+                const double pid = 100.0 * (double)tb[5] / (double)al;
                 const int64_t q0 = q_name_off[qi], qlen = q_name_off[qi + 1] - q0;
                 const int64_t t0 = t_name_off[ti], tlen = t_name_off[ti + 1] - t0;
-                const int n_num = std::snprintf(
-                    num_tmp, sizeof(num_tmp),
-                    "\t%.2f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.2e\t%.1f\n",
-                    pid, al, mm, go, qs, qe, ts, te, ev_arr[r], bits_arr[r]
-                );
+                const int n_num = default_fields(num_tmp, sizeof(num_tmp), pid, tb, ev_arr[r], bits_arr[r]);
+                if (n_num < 0) { failure = 1; continue; }
                 const size_t old_sz = buf.size();
                 const size_t add_sz = (size_t)qlen + 1u + (size_t)tlen + (size_t)(n_num > 0 ? n_num : 0);
                 buf.resize(old_sz + add_sz);
@@ -1333,6 +1358,7 @@ extern "C" int32_t write_blastp_def12_tsv(
                 if (n_num > 0) std::memcpy(dst, num_tmp, (size_t)n_num);
             }
         }
+        if (failure) { std::fclose(fp); return -2; }
         for (int t = 0; t < use_t; ++t) {
             const auto& buf = tbufs[(size_t)t];
             if (!buf.empty() && std::fwrite(buf.data(), 1, buf.size(), fp) != buf.size()) {
@@ -1341,8 +1367,7 @@ extern "C" int32_t write_blastp_def12_tsv(
             }
         }
     }
-    std::fclose(fp);
-    return 0;
+    return std::fclose(fp) == 0 ? 0 : -2;
 }
 
 // Parallel OpenMP per-query top-K ranker (100% bit-exact stable tie-breaking vs _compact.rank_hits!).
@@ -1661,5 +1686,425 @@ extern "C" void henikoff_3di_profiles_batch_cpp(
 
             for (i32 ci = 0; ci < C; ++ci) col_map[act_cols[ci]] = -1;
         }
+    }
+}
+
+
+// UTF-8 code unit order agrees with Python's Unicode scalar order. Only
+// consult names *after* the numeric rank cutoff, except for identical seeds.
+static int compare_name(const char* names, const i64* off, i32 a, i32 b) {
+    const i64 na = off[a+1] - off[a], nb = off[b+1] - off[b];
+    const int cmp = std::memcmp(names + off[a], names + off[b], (size_t)min(na,nb));
+    return cmp ? cmp : ((na>nb) - (na<nb));
+}
+
+// Round merging is independent by query. Inputs are grouped by original (first,
+// previous) or active (next) query. Only one query's row references and digest
+// set are needed per worker, not an array of every pooled hit or its traceback.
+namespace {
+struct ProfileHits {
+    const i64* start;
+    i32* query;
+    i32* block;
+    i32* target;
+    double* e;
+    float* bits;
+    i32* trace;
+    i32* length;
+};
+struct RoundHit {
+    double e;
+    i64 row;
+    float bits;
+    i32 block, target, pass;
+};
+using SeqHash = std::pair<uint64_t, uint64_t>;
+}
+
+extern "C" i64 merge_profile_hits(
+    i32 nq, i32 nblocks, i32 width, double rounds, double cutoff, const i32* active,
+    const i64* targets, const uint64_t* h0, const uint64_t* h1,
+    const i64* seed_off, const uint64_t* seeds,
+    const i64* loc_off, const i32* bounds, const double* floors,
+    const ProfileHits* input, ProfileHits* out, const char* names, const i64* names_off
+) {
+    // A query's output slice is bounded by both its input count and K. Repack
+    // once in ascending query order after deduplication has fixed the sizes.
+    std::vector<i64> count;
+    try { count.resize(nq); } catch (...) { return -1; }
+    int failed = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic) reduction(|:failed)
+#endif
+    for (i32 q = 0; q < nq; ++q) {
+        try {
+            const i32 a = active[q];
+            std::vector<SeqHash> excluded;
+            if (a >= 0) {
+                excluded.reserve(seed_off[a+1] - seed_off[a]);
+                for (i64 s = seed_off[a]; s < seed_off[a+1]; ++s)
+                    excluded.emplace_back(seeds[2*s], seeds[2*s+1]);
+                std::sort(excluded.begin(), excluded.end());
+            }
+            std::vector<RoundHit> rows;
+            for (int pass = a < 0 ? 0 : 1; pass <= (a < 0 ? 0 : 2); ++pass) {
+                const auto& h = input[pass];
+                const i32 group = pass == 2 ? a : q;
+                for (i64 i = h.start[group]; i < h.start[group+1]; ++i) {
+                    const i32 b = h.block[i], t = h.target[i];
+                    if ((uint32_t)b >= (uint32_t)nblocks || t < 0 || t >= targets[b+1] - targets[b]) {
+                        failed = 1; continue;
+                    }
+                    double ev = h.e[i];
+                    if (a >= 0) {
+                        const i64 pos = targets[b] + t;
+                        if (std::binary_search(excluded.begin(), excluded.end(), SeqHash{h0[pos],h1[pos]})) {
+                            if (pass == 2) continue;
+                        } else {
+                            const i64 lo = loc_off[a], hi = loc_off[a+1];
+                            i64 best = lo;
+                            if (hi - lo != 1) {
+                                best = -1;
+                                i64 max_overlap = 0;
+                                const i64 start = h.trace[i*width], end = (i64)h.trace[i*width+1] + 1;
+                                for (i64 s = lo; s < hi; ++s) {
+                                    const i64 overlap = min<i64>(end, bounds[2*s+1]) - max<i64>(start, bounds[2*s]);
+                                    if (overlap > max_overlap) { best = s; max_overlap = overlap; }
+                                }
+                            }
+                            if (best < 0) {
+                                if (pass == 2) continue;
+                            } else {
+                                ev = min(1e300, ev * rounds);
+                                if (pass == 2) ev = max(ev, floors[best]);
+                                if (ev > cutoff) continue;
+                            }
+                        }
+                    }
+                    rows.push_back({ev, i, h.bits[i], b, t, pass});
+                }
+            }
+            auto by_rank = [](const RoundHit& x, const RoundHit& y) {
+                if (x.e != y.e) return x.e < y.e;
+                if (x.bits != y.bits) return x.bits > y.bits;
+                if (x.block != y.block) return x.block < y.block;
+                if (x.target != y.target) return x.target < y.target;
+                if (x.pass != y.pass) return x.pass < y.pass;
+                return x.row < y.row;
+            };
+            // Sort by target then score, so the original pass wins tied hits.
+            std::sort(rows.begin(), rows.end(), [&](const RoundHit& x, const RoundHit& y) {
+                if (x.block != y.block) return x.block < y.block;
+                if (x.target != y.target) return x.target < y.target;
+                return by_rank(x,y);
+            });
+            auto end = std::unique(rows.begin(), rows.end(), [](const RoundHit& x, const RoundHit& y) {
+                return x.block == y.block && x.target == y.target;
+            });
+            const i64 base = out->start[q];
+            const i64 n = min<i64>(end - rows.begin(), out->start[q+1] - base);
+            if (n < end - rows.begin()) std::nth_element(rows.begin(), rows.begin()+n, end, by_rank);
+            std::sort(rows.begin(), rows.begin()+n, [&](const RoundHit& x, const RoundHit& y) {
+                if (names && x.e == y.e && x.bits == y.bits) {
+                    int cmp = compare_name(names, names_off, x.target, y.target);
+                    if (cmp) return cmp < 0;
+                }
+                return by_rank(x,y);
+            });
+            count[q] = n;
+            for (i64 j = 0; j < n; ++j) {
+                const i64 dst = base + j;
+                const auto& r = rows[j];
+                const auto& h = input[r.pass];
+                out->query[dst] = q; out->block[dst] = r.block; out->target[dst] = r.target;
+                out->e[dst] = r.e; out->bits[dst] = r.bits; out->length[dst] = h.length[r.row];
+                std::memcpy(out->trace + dst*width, h.trace + r.row*width, width*sizeof(i32));
+            }
+        } catch (...) { failed = 1; }
+    }
+    if (failed) return -1;
+    i64 pos = 0;
+    for (i32 q = 0; q < nq; ++q) {
+        const i64 from = out->start[q], n = count[q];
+        if (pos != from && n) {
+            auto move = [=](auto* p, int stride = 1) {
+                std::memmove(p + pos*stride, p + from*stride, n*stride*sizeof(*p));
+            };
+            move(out->query); move(out->block); move(out->target);
+            move(out->e); move(out->bits); move(out->trace, width); move(out->length);
+        }
+        pos += n;
+    }
+    return pos;
+}
+
+// Column spans come back from the GPU in size-sorted slots. Each seed writes
+// one disjoint packed span in original order; never build a 64-bit target
+// address for every aligned residue on the host.
+extern "C" int gather_aligned_columns(
+    i64 n, i64 nt, i64 capacity, const i64* offsets, const u8* aa, const u8* state,
+    const float* confidence, const i32* target, const i64* source, const i64* dest,
+    const i32* q, const i32* t, i32* qp, u8* ta, u8* ts, float* tc
+) {
+    int failed = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(|:failed)
+#endif
+    for (i64 s = 0; s < n; ++s) {
+        const i64 j = target[s], count = dest[s+1] - dest[s];
+        if (j < 0 || j >= nt || source[s] < 0 || count < 0 || source[s] > capacity-count) {
+            failed = 1; continue;
+        }
+        const i64 base = offsets[j], size = offsets[j+1] - base;
+        for (i64 k = 0; k < count; ++k) {
+            const i64 a = source[s] + k, b = dest[s] + k, pos = t[a];
+            if (pos < 0 || pos >= size) { failed = 1; break; }
+            const u8 v = state[base+pos];
+            qp[b] = q[a]; ta[b] = aa[base+pos]; ts[b] = v & 31;
+            tc[b] = confidence[v >> 5];
+        }
+    }
+    return failed;
+}
+
+// Split the stable (query, bound) sort into top-k and remainder in one
+// output array. Every query owns disjoint slices; no per-hit rank vector.
+extern "C" i64 partition_bounds(i64 n, i32 nq, i64 k, const i32* q,
+                                const double* bound, i64* order) {
+    if (n <= 0 || nq <= 0 || k <= 0) return -1;
+    std::vector<i64> begin(nq+1, 0), top(nq+1, 0);
+    for (i64 j=0; j<n; ++j) {
+        if ((unsigned)q[j] >= (unsigned)nq || (j && q[j] < q[j-1]) || !std::isfinite(bound[j])) return -1;
+        ++begin[q[j]+1];
+    }
+    for (i32 i=0; i<nq; ++i) {
+        top[i+1] = top[i] + min(k, begin[i+1]);
+        begin[i+1] += begin[i];
+    }
+    const i64 split = top[nq];
+    if (split == n) return n;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 32)
+#endif
+    for (i32 i=0; i<nq; ++i) {
+        const i64 size = begin[i+1]-begin[i], take = top[i+1]-top[i];
+        if (!size) continue;
+        std::vector<i64> indices(size);
+        for (i64 j=0; j<size; ++j) indices[j] = begin[i]+j;
+        std::sort(indices.begin(), indices.end(), [=](i64 x, i64 y) {
+            return bound[x] == bound[y] ? x < y : bound[x] < bound[y];
+        });
+        std::copy_n(indices.data(), take, order+top[i]);
+        std::copy_n(indices.data()+take, size-take, order+split+(begin[i]-top[i]));
+    }
+    return split;
+}
+
+// HSP rows: local target, strand index, window (start,length), channel,
+// traceback offset, then nine traceback integers. Scores: E, bit score.
+namespace {
+constexpr int hsp_width = 15;
+struct HspTable { const i64* begin; const i32* row; const double* score; };
+struct HspRef {
+    const i32* data;
+    double e, bits;
+    i64 lo, hi, serial;
+};
+struct HspGroup { i64 offset, count, serial; };
+}
+
+extern "C" i64 merge_translated_hits(
+    i32 nq, i32 nt, i64 k, i64 hsps, double rounds, double cutoff,
+    const i32* active, const i64* lengths, const i64* loc_off, const i64* loci, const double* floor,
+    const i64* digest_off, const uint64_t* digests, const uint64_t* h0, const uint64_t* h1,
+    const char* names, const i64* names_off, const HspTable* input,
+    const i64* capacity, i64* starts, i32* out, double* scores
+) {
+    int failed = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic) reduction(|:failed)
+#endif
+    for (i32 q = 0; q < nq; ++q) {
+        try {
+            const i32 a = active[q];
+            const i64 base = capacity[q];
+            i64 dst = base;
+            auto emit = [&](const i32* data, double e, double bits) {
+                if (dst >= capacity[q+1]) { failed = 1; return; }
+                std::copy_n(data, hsp_width, out + hsp_width*dst);
+                scores[2*dst] = e; scores[2*dst+1] = bits; ++dst;
+            };
+            if (a < 0) {
+                const auto& prev = input[0];
+                for (i64 i = prev.begin[q]; i < prev.begin[q+1]; ++i)
+                    emit(prev.row+i*hsp_width, prev.score[2*i], prev.score[2*i+1]);
+                starts[q+1] = dst - base;
+                continue;
+            }
+            std::vector<HspRef> hits;
+            for (int pass = 1; pass <= 2; ++pass) {
+                const auto& h = input[pass];
+                const i32 group = pass == 1 ? q : a;
+                for (i64 i = h.begin[group]; i < h.begin[group+1]; ++i) {
+                    const i32* r = h.row+i*hsp_width;
+                    const i32 t = r[0], strand = r[1] & 1;
+                    if (t < 0 || t >= nt) { failed = 1; continue; }
+                    const i64 lo = i64(r[5]) + r[6], hi = i64(r[5]) + r[7] + 3;
+                    i64 best = -1, max_overlap = 0;
+                    for (i64 j = loc_off[a]; j < loc_off[a+1]; ++j) {
+                        if (loci[3*j] != strand) continue;
+                        const i64 overlap = min(hi,loci[3*j+2]) - max(lo,loci[3*j+1]);
+                        if (overlap > max_overlap) { best = j; max_overlap = overlap; }
+                    }
+                    double ev = h.score[2*i];
+                    if (best < 0) {
+                        if (pass == 2) continue;
+                    } else {
+                        bool excluded = false;
+                        for (i64 s = digest_off[best]; s < digest_off[best+1]; ++s) {
+                            if (h0[t] == digests[2*s] && h1[t] == digests[2*s+1]) { excluded = true; break; }
+                        }
+                        if (excluded) {
+                            if (pass == 2) continue;
+                        } else {
+                            ev = min(1e300, rounds * ev);
+                            if (pass == 2) ev = max(ev, floor[best]);
+                            if (ev > cutoff) continue;
+                        }
+                    }
+                    const i64 x = strand ? lengths[q]-lo : lo+1;
+                    const i64 y = strand ? lengths[q]+1-hi : hi;
+                    hits.push_back({r, ev, h.score[2*i+1], min(x,y), max(x,y), i64(hits.size())});
+                }
+            }
+            // First choose non-overlapping HSPs *within* each target. Preserve
+            // first encounter for two distinct targets with equal score and name.
+            std::sort(hits.begin(), hits.end(), [](const HspRef& x, const HspRef& y) {
+                if (x.data[0] != y.data[0]) return x.data[0] < y.data[0];
+                if (x.e != y.e) return x.e < y.e;
+                if (x.bits != y.bits) return x.bits > y.bits;
+                if (x.lo != y.lo) return x.lo < y.lo;
+                return x.serial < y.serial;
+            });
+            std::vector<HspGroup> groups;
+            for (i64 i=0; i<i64(hits.size()); ) {
+                const i64 start = i;
+                i64 count = 0, serial = hits[i].serial;
+                while (i<i64(hits.size()) && hits[i].data[0] == hits[start].data[0]) {
+                    const HspRef h = hits[i++];
+                    serial = min(serial, h.serial);
+                    if (count >= hsps) continue;
+                    bool overlap = false;
+                    for (i64 j=0; j<count; ++j) {
+                        const auto& b = hits[start+j];
+                        if (2*(min(h.hi,b.hi) - max(h.lo,b.lo) + 1) >= min(h.hi-h.lo,b.hi-b.lo) + 1) {
+                            overlap = true; break;
+                        }
+                    }
+                    if (!overlap) hits[start+count++] = h;
+                }
+                groups.push_back({start,count,serial});
+            }
+            std::sort(groups.begin(), groups.end(), [&](const HspGroup& g, const HspGroup& h) {
+                const auto& x = hits[g.offset]; const auto& y = hits[h.offset];
+                if (x.e != y.e) return x.e < y.e;
+                if (x.bits != y.bits) return x.bits > y.bits;
+                const i32 a = x.data[0], b = y.data[0];
+                const int cmp = compare_name(names, names_off, a, b);
+                return cmp ? cmp < 0 : g.serial < h.serial;
+            });
+            for (i64 i=0; i<min<i64>(k,groups.size()); ++i) {
+                const auto& g = groups[i];
+                for (i64 j=0; j<g.count; ++j) {
+                    const auto& h = hits[g.offset+j];
+                    emit(h.data,h.e,h.bits);
+                }
+            }
+            starts[q+1] = dst - base;
+        } catch (...) { failed = 1; }
+    }
+    if (failed) return -1;
+    starts[0] = 0;
+    for (i32 q=0; q<nq; ++q) {
+        const i64 from = capacity[q], to = starts[q], n = starts[q+1];
+        if (n && from != to) {
+            std::memmove(out+to*hsp_width,out+from*hsp_width,n*hsp_width*sizeof(i32));
+            std::memmove(scores+to*2,scores+from*2,n*2*sizeof(double));
+        }
+        starts[q+1] += to;
+    }
+    return starts[nq];
+}
+
+// Return only the row numbers used for profiling, in digest tie order.
+// A negative count leaves this query with the reference decimal/tie resolver.
+extern "C" void profile_seed_rows(
+    i32 nq, i32 nt, i32 cap, double inclusion, const i64* begin, const i32* target,
+    const double* e, const float* bits, const uint64_t* h0, const uint64_t* h1,
+    const uint64_t* q0, const uint64_t* q1, const char* names, const i64* names_off,
+    i64* rows, i32* count
+) {
+    using Tier = std::pair<double,double>;
+    struct Candidate { i64 row; Tier tier; SeqHash digest; };
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic,32)
+#endif
+    for (i32 q=0; q<nq; ++q) {
+        count[q] = -1;
+        try {
+            std::vector<i64> seeds;
+            for (i64 i=begin[q]; i<begin[q+1]; ++i) if (e[i] < inclusion) seeds.push_back(i);
+            if (i64(seeds.size()) > cap) {
+                std::sort(seeds.begin(), seeds.end(), [=](i64 a, i64 b) {
+                    if (e[a] != e[b]) return e[a] < e[b];
+                    if (bits[a] != bits[b]) return bits[a] > bits[b];
+                    return a < b;
+                });
+            }
+            std::vector<Candidate> keyed;
+            std::vector<SeqHash> unique;
+            bool retry = false;
+            Tier last;
+            for (i64 r : seeds) {
+                // The decimal tier is round(log10(E), 6), -round(bits, 5).
+                // A binary64 scaling can touch, but cannot jump past, a
+                // representable half integer. Defer that case to Python.
+                double a = std::log10(max(1e-300, e[r])) * 1e6;
+                double b = -double(bits[r]) * 1e5;
+                if (std::abs(b) >= 0x1p52 || a-std::floor(a) == 0.5) {
+                    retry = true; break;
+                }
+                // Multiplication of finite FP32 bits by 100000 fits in FP64
+                // without rounding. Python rounds an exact tie to even.
+                const double f = std::floor(b);
+                const double rounded = b-f == 0.5 ? f+double(i64(f)&1) : std::round(b);
+                const Tier tier{std::round(a), rounded};
+                if (i64(unique.size()) == cap && tier > last) break;
+                const i32 t = target[r];
+                if (t < 0 || t >= nt) { retry = true; break; }
+                const SeqHash digest{h0[t], h1[t]};
+                if (digest == SeqHash(q0[q], q1[q])) continue;
+                keyed.push_back({r, tier, digest});
+                if (i64(unique.size()) < cap && std::find(unique.begin(), unique.end(), digest) == unique.end()) {
+                    unique.push_back(digest);
+                    if (i64(unique.size()) == cap) last = tier;
+                }
+            }
+            if (retry) continue;
+            std::stable_sort(keyed.begin(), keyed.end(), [&](const Candidate& a, const Candidate& b) {
+                if (a.tier != b.tier) return a.tier < b.tier;
+                if (a.digest != b.digest) return a.digest < b.digest;
+                return compare_name(names, names_off, target[a.row], target[b.row]) < 0;
+            });
+            unique.clear();
+            for (size_t i=0; i<keyed.size(); ++i) {
+                const auto& s = keyed[i];
+                if (std::find(unique.begin(), unique.end(), s.digest) != unique.end()) continue;
+                rows[i64(q)*cap + unique.size()] = s.row;
+                unique.push_back(s.digest);
+                if (i64(unique.size()) == cap) break;
+            }
+            if (!retry) count[q] = i32(unique.size());
+        } catch (...) { count[q] = -1; }
     }
 }

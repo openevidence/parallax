@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
     constexpr int V = 9, W = 2;
     constexpr int width=V*32;
     constexpr int S=QS_STEP;
-    static_assert(V%S==0,"whole recurrence periods");
+    static_assert(V%S==0 && (S==1 || V>=4),"whole periods and a complete border");
     __shared__ float sh_evo[W][22][64];
     __shared__ unsigned profiles[W][V][5][32];
     __shared__ float2 state[W][64];
@@ -202,7 +202,7 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
             for(int a=0;a<22;++a)sh_evo[warp][a][32+lane]=0.f;
             state[warp][32+lane]=z;type[warp][32+lane]=0;
             __syncwarp();
-            float2 h[V],e[V],carry[S],border[4],prev[4];
+            float2 h[V],e[V],carry[S],border[4],prev[4], edge[S==1?2:7];
             #pragma unroll
             for(int c=0;c<V;++c)h[c]=e[c]=z;
             #pragma unroll
@@ -216,6 +216,12 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                 if((u&31)==0){
                     __syncwarp();
                     const int v=u+lane;
+                    // Prefetch 32 consecutive columns of the incoming
+                    // stripe frontier. Lane zero consumes column u
+                    // before lane 31 overwrites column u - 31.
+                    #pragma unroll
+                    for(int k=0;k<(S==1?2:7);++k)
+                        edge[k]=(!first&&v<Lt)?bounds[(S==1?2:8)*v+k]:z;
                     const int64_t t=ts+(v<Lt?(reverse_target?Lt-1-v:v):0);
                     const int a=v<Lt?t_aa_flat[t]:20;
                     const int rv=t_rvq_flat[t],b=t_3di_flat[t];
@@ -244,12 +250,18 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                 for(int k=0;k<(S==1?1:4);++k){
                     diagonal[k]=prev[k];
                     prev[k]=_f2_shfl_up(border[k],1);
-                    if(lane==0)prev[k]=(!first&&live)?bounds[(S==1?2:8)*j+k]:z;
+                    const auto source=edge[k];
+                    const auto b=make_float2(__shfl_sync(0xffffffffu,source.x,u&31),
+                                             __shfl_sync(0xffffffffu,source.y,u&31));
+                    if(lane==0)prev[k]=b;
                 }
                 #pragma unroll
                 for(int k=0;k<S;++k){
                     carry[k]=_f2_shfl_up(carry[k],1);
-                    if(lane==0)carry[k]=(!first&&live)?bounds[(S==1?2:8)*j+k+(S==1?1:4)]:z;
+                    const auto source=edge[k+(S==1?1:4)];
+                    const auto b=make_float2(__shfl_sync(0xffffffffu,source.x,u&31),
+                                             __shfl_sync(0xffffffffu,source.y,u&31));
+                    if(lane==0)carry[k]=b;
                 }
                 #pragma unroll
                 for(int c=0;c<V;++c){
@@ -344,7 +356,7 @@ __global__ void __launch_bounds__(64) fsw3_walk_kernel(
     constexpr int V = 6, W = 2;
     constexpr int width=V*32;
     constexpr int S=1;
-    static_assert(V%S==0,"whole recurrence periods");
+    static_assert(V%S==0 && (S==1 || V>=4),"whole periods and a complete border");
     __shared__ float sh_evo[W][22][64];
     __shared__ unsigned profiles[W][V][5][32];
     __shared__ float2 state[W][64];
@@ -1520,76 +1532,113 @@ __global__ void pref_prep_tasks_kernel(
 }
 
 
-__device__ __forceinline__ float _gpu_ungapped_smem(
-    const float* __restrict__ sh_b62, const float* __restrict__ sh_m3di,
-    const uint16_t* __restrict__ sh_qa20, const uint16_t* __restrict__ sh_q320,
-    const float* __restrict__ sh_qal, const float* __restrict__ sh_q1ma, const float* __restrict__ sh_qbi_h,
-    int q_len, int q_pos, int q_step,
-    const uint32_t* __restrict__ tp32, int64_t ts, int t_len, int t_pos, bool has_tbias
-) {
-    float ble = 0.0f, blj = 0.0f, sce = 0.0f, scj = 0.0f;
-    int qi = q_pos, tj = t_pos;
-    while (qi >= 0 && tj >= 0) {
-        uint32_t packet[4];
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) { const int j = tj - k; packet[k] = (j >= 0) ? __ldg(&tp32[ts + j]) : 0u; }
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            if (!(qi >= 0 && tj >= 0)) break;
-            uint32_t q20 = sh_qa20[qi]; uint32_t v = packet[k];
-            uint32_t ta = v & 255u;
-            float se, sj;
-            if (q20 >= 400u || ta >= 20u) { se = -2.0f; sj = -2.0f; }
-            else {
-                se = sh_b62[q20 + ta];
-                float al = sh_qal[qi];
-                if (al > 0.0f) {
-                    uint32_t t3 = (v >> 8) & 31u;
-                    float bv = has_tbias ? (sh_qbi_h[qi] + (float)((v >> 16) & 255u) * 0.01f) : sh_qbi_h[qi];
-                    sj = (t3 < 20u && sh_q320[qi] < 400u) ? (sh_q1ma[qi] * se + al * (sh_m3di[sh_q320[qi] + t3] - bv)) : se;
-                } else sj = se;
-            }
-            sce += se; scj += sj;
-            if (sce > ble) ble = sce;
-            if (scj > blj) blj = scj;
-            if ((ble - sce > 5.5f) && (blj - scj > 5.5f)) goto left_done_s;
-            qi -= q_step; --tj;
+// Pack query weights next to 21-wide table offsets, including the
+// invalid-symbol sentinel. Vector loads are aligned only in the interior;
+// packet scores are accumulated in the original order until the first drop.
+// Seven records (5 amino-acid bits, 5 state bits, 8 bias bits each)
+// fit in a naturally aligned vector. Keep the low 16 bits in consecutive
+// halfwords and the two remaining bits in the eighth halfword. Values
+// outside the 20-letter alphabets compare exactly as sentinel 20. This
+// transient representation never reaches the on-disk index.
+constexpr int PACK = 7;
+struct alignas(16) Packet {
+    unsigned words[4];
+    __device__ __forceinline__ unsigned symbol(int k) const {
+        const unsigned lo = (words[k / 2] >> (16 * (k & 1))) & 65535u;
+        return lo | (((words[3] >> (16 + 2 * k)) & 3u) << 16);
+    }
+};
+static_assert(sizeof(Packet) == sizeof(uint4));
+
+__global__ void pack_target_packet_kernel(int64_t n, const uint8_t* aa, const uint8_t* state,
+                                          const uint8_t* bias, Packet* packets) {
+    int64_t row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row * PACK >= n) return;
+    Packet packet = {};
+    #pragma unroll
+    for (int k = 0; k < PACK; ++k) {
+        const int64_t i = row * PACK + k;
+        if (i < n) {
+            const unsigned b = bias ? bias[i] : 0;
+            const unsigned value = min(unsigned(aa[i]), 20u) | (min(state[i] & 31u, 20u) << 5) | (b << 10);
+            packet.words[k / 2] |= (value & 65535u) << (16 * (k & 1));
+            packet.words[3] |= (value >> 16) << (16 + 2 * k);
         }
     }
-    left_done_s:;
-    float bre = 0.0f, brj = 0.0f; sce = 0.0f; scj = 0.0f;
-    qi = q_pos + q_step; tj = t_pos + 1;
-    while (qi < q_len && tj < t_len) {
-        uint32_t packet[4];
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) { const int j = tj + k; packet[k] = (j < t_len) ? __ldg(&tp32[ts + j]) : 0u; }
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            if (!(qi < q_len && tj < t_len)) break;
-            uint32_t q20 = sh_qa20[qi]; uint32_t v = packet[k];
-            uint32_t ta = v & 255u;
-            float se, sj;
-            if (q20 >= 400u || ta >= 20u) { se = -2.0f; sj = -2.0f; }
-            else {
-                se = sh_b62[q20 + ta];
-                float al = sh_qal[qi];
-                if (al > 0.0f) {
-                    uint32_t t3 = (v >> 8) & 31u;
-                    float bv = has_tbias ? (sh_qbi_h[qi] + (float)((v >> 16) & 255u) * 0.01f) : sh_qbi_h[qi];
-                    sj = (t3 < 20u && sh_q320[qi] < 400u) ? (sh_q1ma[qi] * se + al * (sh_m3di[sh_q320[qi] + t3] - bv)) : se;
-                } else sj = se;
-            }
-            sce += se; scj += sj;
-            if (sce > bre) bre = sce;
-            if (scj > brj) brj = scj;
-            if ((bre - sce > 5.5f) && (brj - scj > 5.5f)) goto right_done_s;
-            qi += q_step; ++tj;
-        }
-    }
-    right_done_s:;
-    return fmaxf(ble + bre, blj + brj);
+    packets[row] = packet;
 }
 
+extern "C" int parallax_cuda_pack_target_packets(int64_t n, const uint8_t* aa, const uint8_t* state,
+                                                  const uint8_t* bias, Packet* out, cudaStream_t stream) {
+    if (n <= 0) return 0;
+    if (uint64_t(n) > 0xffffffffULL) return int(cudaErrorInvalidValue);
+    const unsigned blocks = unsigned((n + 256 * PACK - 1) / (256 * PACK));
+    pack_target_packet_kernel<<<blocks, 256, 0, stream>>>(n, aa, state, bias, out);
+    return int(cudaGetLastError());
+}
+
+template<bool PACKETS>
+__device__ __forceinline__ unsigned target_word(const uint32_t* data, int64_t i) {
+    if constexpr (!PACKETS) return __ldg(data + i);
+    const auto* packets = reinterpret_cast<const Packet*>(data);
+    const unsigned v = packets[unsigned(i) / PACK].symbol(unsigned(i) % PACK);
+    return (v & 31u) | (((v >> 5) & 31u) << 8) | ((v >> 10) << 16);
+}
+
+struct alignas(16) QRecord {unsigned row; float al, om, bh;};
+
+// For a query stride of three the first and last aligned packets may
+// extend six codons past either end. Padding the query in shared memory
+// allows uniform loads; no padded element enters the score recurrence.
+constexpr int HALO = 3 * (PACK - 1);
+__device__ __forceinline__ float packet_extension(
+    const float* __restrict__ b62, const float* __restrict__ m3di,
+    const QRecord* __restrict__ rec, int q_len, int q_pos, int q_step,
+    const uint32_t* data, int64_t ts, int t_len, int t_pos, bool has_tbias
+) {
+    const auto* packets = reinterpret_cast<const Packet*>(data);
+    float emax[2] = {}, jmax[2] = {};
+    const int lq = (q_step == 1 ? q_pos : q_pos / 3) + 1;
+    const int rq = (q_step == 1 ? q_len - q_pos - 1 : (q_len - q_pos - 1) / 3);
+    #pragma unroll
+    for (int dir = 0; dir < 2; ++dir) {
+        const int sign = dir ? 1 : -1, stride = q_step * sign;
+        int left = dir ? min(rq, t_len - t_pos - 1) : min(lq, t_pos + 1);
+        if (left <= 0) continue;
+        const unsigned at = unsigned(ts) + t_pos + dir;
+        int p = at / PACK;
+        int skip = dir ? at % PACK : PACK - 1 - at % PACK;
+        int qi = q_pos + dir * q_step - skip * stride;
+        left += skip;
+        float e = 0.f, j = 0.f, be = 0.f, bj = 0.f;
+        while (left > 0) {
+            const Packet packet = packets[p];
+            float se[PACK], sj[PACK];
+            #pragma unroll
+            for (int m = 0; m < PACK; ++m) {
+                const unsigned v = packet.symbol(dir ? m : PACK - 1 - m);
+                const unsigned a = v & 31u, t = (v >> 5) & 31u;
+                const QRecord q = rec[qi + stride * m];
+                const float bi = q.bh + (has_tbias ? float(v >> 10) * .01f : 0.f);
+                se[m] = b62[(q.row & 65535u) + a];
+                const float sp = m3di[(q.row >> 16) + t];
+                sj[m] = (a < 20 && t < 20) ? q.om * se[m] + q.al * (sp - bi) : se[m];
+            }
+            #pragma unroll
+            for (int m = 0; m < PACK; ++m) {
+                if ((m < skip) | (m >= left)) continue;
+                e += se[m]; j += sj[m]; be = fmaxf(be, e); bj = fmaxf(bj, j);
+                if ((be - e > 5.5f) & (bj - j > 5.5f)) { left = 0; break; }
+            }
+            skip = 0;
+            left -= PACK; qi += stride * PACK; p += sign;
+        }
+        emax[dir] = be; jmax[dir] = bj;
+    }
+    return fmaxf(emax[0] + emax[1], jmax[0] + jmax[1]);
+}
+
+template<bool PACKETS>
 __device__ __forceinline__ float _gpu_ungapped_packed(
     const float* __restrict__ sh_b62, const float* __restrict__ sh_m3di,
     const uint8_t* __restrict__ qa_w, const uint8_t* __restrict__ q3_w,
@@ -1602,7 +1651,7 @@ __device__ __forceinline__ float _gpu_ungapped_packed(
     while (qi >= 0 && tj >= 0) {
         uint32_t packet[4];
         #pragma unroll
-        for (int k = 0; k < 4; ++k) { const int j = tj - k; packet[k] = (j >= 0) ? __ldg(&tp32[ts + j]) : 0u; }
+        for (int k = 0; k < 4; ++k) { const int j = tj - k; packet[k] = (j >= 0) ? target_word<PACKETS>(tp32, ts + j) : 0u; }
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             if (!(qi >= 0 && tj >= 0)) break;
@@ -1630,7 +1679,7 @@ __device__ __forceinline__ float _gpu_ungapped_packed(
     while (qi < q_len && tj < t_len) {
         uint32_t packet[4];
         #pragma unroll
-        for (int k = 0; k < 4; ++k) { const int j = tj + k; packet[k] = (j < t_len) ? __ldg(&tp32[ts + j]) : 0u; }
+        for (int k = 0; k < 4; ++k) { const int j = tj + k; packet[k] = (j < t_len) ? target_word<PACKETS>(tp32, ts + j) : 0u; }
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             if (!(qi < q_len && tj < t_len)) break;
@@ -1656,8 +1705,8 @@ __device__ __forceinline__ float _gpu_ungapped_packed(
     return fmaxf(ble + bre, blj + brj);
 }
 
-template <int PASS>
-__global__ void __launch_bounds__(256, 4) pref_pass_multi_kernel(
+template <int PASS, bool PACKETS>
+__global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
     int32_t w_base, int32_t s_win, int32_t g_ctas,
     const int32_t* __restrict__ wq, const int32_t* __restrict__ wo, const int32_t* __restrict__ wl,
     const int64_t* __restrict__ qo, const uint8_t* __restrict__ qa_f, const uint8_t* __restrict__ q3_f,
@@ -1674,29 +1723,37 @@ __global__ void __launch_bounds__(256, 4) pref_pass_multi_kernel(
     int32_t nt_w = n_tasks[sw];
     if (nt_w <= 0 || nt_w > max_tpw) return;
 
-    __shared__ float sh_b62[400], sh_m3di[400];
-    __shared__ uint16_t sh_qa20[1088], sh_q320[1088];
-    __shared__ float sh_qal[1088], sh_q1ma[1088], sh_qbi_h[1088];
+    __shared__ float sh_b62[441], sh_m3di[441];
+    __shared__ QRecord window[1088 + 2 * HALO];
+    QRecord* rec = window + HALO;
+
 
     int32_t wi = w_base + sw;
     int64_t qs = qo[wq[wi]] + wo[wi];
     int32_t q_len = wl[wi];
-    const bool q_in_smem = (q_len <= 1088);
+    const bool q_in_smem = PACKETS && q_len <= 1088 && q_step <= 3;
     const bool htb_init = (has_tbias != 0);
-    for (int i = threadIdx.x; i < 400; i += 256) { sh_b62[i] = c_b62_T[i]; sh_m3di[i] = c_m3di[i]; }
+    for (int i = threadIdx.x; i < 441; i += 256) {
+        int row=i/21, col=i%21;
+        if (!q_in_smem) { if (i<400){sh_b62[i]=c_b62_T[i];sh_m3di[i]=c_m3di[i];} continue; }
+        bool ok=row<20 && col<20;
+        sh_b62[i]=ok?c_b62_T[row*20+col]:-2.f;
+        sh_m3di[i]=ok?c_m3di[row*20+col]:0.f;
+    }
     if (q_in_smem && (PASS == 0 || nt_w > replay_tiles)) {
-        for (int i = threadIdx.x; i < q_len; i += 256) {
-            uint8_t a = qa_f[qs + i];
-            sh_qa20[i] = (a < 20u) ? (uint16_t)(a * 20u) : (uint16_t)400u;
-            sh_q320[i] = (uint16_t)((q3_f[qs + i] & 0x1Fu) * 20u);
-            float al = qal_f[qs + i];
-            sh_qal[i] = al;
-            sh_q1ma[i] = 1.0f - al;
-            float bi = qbi_f[qs + i];
-            sh_qbi_h[i] = htb_init ? (0.5f * bi) : bi;
+        if (threadIdx.x < HALO) {
+            rec[int(threadIdx.x) - HALO] = {0, 0, 1, 0};
+            rec[q_len + threadIdx.x] = {0, 0, 1, 0};
+        }
+        for (int i=threadIdx.x; i<q_len; i+=256) {
+            unsigned a=qa_f[qs+i],t=q3_f[qs+i]&31u;
+            bool ok=(t<20)&(a<20)&(qal_f[qs+i]>0.f);
+            float alpha=ok?qal_f[qs+i]:0.f, bias=qbi_f[qs+i];
+            rec[i]={21u*min(20u,a)+((21u*min(20u,t))<<16),alpha,1.f-alpha,htb_init?.5f*bias:bias};
         }
     }
     __syncthreads();
+
 
     const uint8_t* qa = qa_f + qs;
     const uint8_t* q3 = q3_f + qs;
@@ -1736,7 +1793,7 @@ __global__ void __launch_bounds__(256, 4) pref_pass_multi_kernel(
             if constexpr (PASS == 0) {
                 int64_t ts = tp.pages ? (int64_t)page.y : __ldg(&t_offsets[t_id]);
                 int64_t te = tp.pages ? ts + (int64_t)page.z : __ldg(&t_offsets[t_id + 1]);
-                float u = q_in_smem ? _gpu_ungapped_smem(sh_b62, sh_m3di, sh_qa20, sh_q320, sh_qal, sh_q1ma, sh_qbi_h, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb) : _gpu_ungapped_packed(sh_b62, sh_m3di, qa, q3, qal, qbi, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb);
+                float u = q_in_smem ? packet_extension(sh_b62, sh_m3di, rec, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb) : _gpu_ungapped_packed<PACKETS>(sh_b62, sh_m3di, qa, q3, qal, qbi, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb);
                 if (cache) values[off] = u;
                 if (u >= 2.0f) {
                     uint64_t pack = ((uint64_t)_f2u_pos(u) << 32) | (uint64_t)(uint32_t)(diag + 0x40000000);
@@ -1751,7 +1808,7 @@ __global__ void __launch_bounds__(256, 4) pref_pass_multi_kernel(
                 else { if (dd == 0 || ((dd % 3) == 0 && dd <= 9) || dd > 180) continue; }
                 int64_t ts = tp.pages ? (int64_t)page.y : __ldg(&t_offsets[t_id]);
                 int64_t te = tp.pages ? ts + (int64_t)page.z : __ldg(&t_offsets[t_id + 1]);
-                float u = cache ? values[off] : (q_in_smem ? _gpu_ungapped_smem(sh_b62, sh_m3di, sh_qa20, sh_q320, sh_qal, sh_q1ma, sh_qbi_h, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb) : _gpu_ungapped_packed(sh_b62, sh_m3di, qa, q3, qal, qbi, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb));
+                float u = cache ? values[off] : (q_in_smem ? packet_extension(sh_b62, sh_m3di, rec, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb) : _gpu_ungapped_packed<PACKETS>(sh_b62, sh_m3di, qa, q3, qal, qbi, q_len, pos, q_step, tp32, ts, (int32_t)(te - ts), tpos, htb));
                 if (u >= 2.0f) { uint32_t u_u = _f2u_pos(u); if (u_u > s_b2[t_id]) atomicMax(&s_b2[t_id], u_u); }
             }
         }
@@ -2192,14 +2249,27 @@ int parallax_cuda_prefilter_cache(
             w_m11, n_m11, w_3di, n_3di, q_step, 128, max_tpw,
             (SeedTask*)tasks_buf, n_tasks, cursors, g_hist, g_nfin, d_overflow
         );
-        pref_pass_multi_kernel<0><<<sw * g_ctas, 256, 0, stream>>>(
-            wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
-            n_targets, q_step, has_tbias, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles
-        );
-        pref_pass_multi_kernel<1><<<sw * g_ctas, 256, 0, stream>>>(
-            wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
-            n_targets, q_step, has_tbias, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles
-        );
+        // A packed view is advertised only by the packet encoder.
+        // Legacy callers pass 0 (plain) or 1 (plain with bias).
+        if (has_tbias & 2) {
+            pref_pass_multi_kernel<0,true><<<sw * g_ctas, 256, 0, stream>>>(
+                wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
+                n_targets, q_step, has_tbias & 1, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles
+            );
+            pref_pass_multi_kernel<1,true><<<sw * g_ctas, 256, 0, stream>>>(
+                wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
+                n_targets, q_step, has_tbias & 1, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles
+            );
+        } else {
+            pref_pass_multi_kernel<0,false><<<sw * g_ctas, 256, 0, stream>>>(
+                wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
+                n_targets, q_step, has_tbias, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles
+            );
+            pref_pass_multi_kernel<1,false><<<sw * g_ctas, 256, 0, stream>>>(
+                wb, sw, g_ctas, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, tp,
+                n_targets, q_step, has_tbias, (SeedTask*)tasks_buf, n_tasks, max_tpw, cursors, s_b1, s_b2, replay, replay_tiles
+            );
+        }
         pref_topk_hist_kernel<<<sw * g_tk, 256, 0, stream>>>(sw, g_tk, n_targets, min_u_score, s_b1, s_b2, g_hist);
         pref_topk_collect_kernel<<<sw * g_tk, 256, 0, stream>>>(sw, g_tk, n_targets, top_k_out, max_fin, s_b2, g_hist, g_nfin, g_fin_tid, g_fin_sc);
         pref_topk_finalize_kernel<<<sw, 512, 0, stream>>>(wb, sw, n_targets, top_k_out, max_fin, s_b2, g_nfin, g_fin_tid, g_fin_sc, cand_t, cand_s);
@@ -2272,7 +2342,7 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 16; }
+int32_t parallax_native_abi_version() { return 17; }
 
 } // extern "C"
 
@@ -2400,7 +2470,7 @@ __global__ void __launch_bounds__(220) mgf_target_evo_cuda_kernel(
 
     for (int64_t j0 = ts; j0 < te; j0 += 256) {
         const int cnt = (int)min((int64_t)256, te - j0);
-        for (int k = tid; k < cnt; k += 220) {
+        for (int k = tid; k < cnt; k += blockDim.x) {
             sh_ta[k] = t_aa_flat[j0 + k];
             if (has_rvq) { sh_rvq[k] = t_rvq_flat[j0 + k]; sh_t3[k] = t_3di_flat ? t_3di_flat[j0 + k] : 0; }
         }
@@ -2462,7 +2532,7 @@ __global__ void mgf_solve_evo_cuda_kernel(
     const int64_t* __restrict__ pair_t_inv, const double* __restrict__ PI_Q,
     const uint8_t* __restrict__ Q_OK, const double* __restrict__ E_T,
     const double* __restrict__ lam_grid, double lam_ref, double lam0,
-    float* __restrict__ out
+    float* __restrict__ out, double guard
 ) {
     const int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= P) return;
@@ -2477,6 +2547,14 @@ __global__ void mgf_solve_evo_cuda_kernel(
         double s = 0.0;
         #pragma unroll 4
         for (int a = 0; a < 20; ++a) s += piq[a] * etg[a];
+        if (guard > 0.0) {
+            // A sparse stencil has the original first point, then a contiguous
+            // bracket and an extra point for interpolation. Do not interpolate
+            // over a gap or cross an unverified prefix. A negative result is a
+            // request to replay this pair with the original full grid.
+            if (g < 2 && !(s < 1.0 - guard)) { out[k] = -1.0f; return; }
+            if (g == G - 1) { out[k] = -1.0f; return; }
+        }
         if (g == 0) {
             if (s > 1.0) { lam_star = lam_grid[0] * 0.5; break; }
             prev_m = s;
@@ -2629,11 +2707,11 @@ __global__ void __launch_bounds__(320) mgf_target_joint_cuda_kernel(
 
     for (int64_t j0 = ts; j0 < te; j0 += 256) {
         const int cnt = (int)min((int64_t)256, te - j0);
-        if (tid < cnt) {
-            sh_ta[tid] = t_aa_flat[j0 + tid];
-            sh_t3[tid] = t_3di_flat[j0 + tid];
-            if (has_rvq) sh_rvq[tid] = t_rvq_flat[j0 + tid];
-            if (has_tb) sh_tb[tid] = t_bias_flat[j0 + tid];
+        for (int p = tid; p < cnt; p += blockDim.x) {
+            sh_ta[p] = t_aa_flat[j0 + p];
+            sh_t3[p] = t_3di_flat[j0 + p];
+            if (has_rvq) sh_rvq[p] = t_rvq_flat[j0 + p];
+            if (has_tb) sh_tb[p] = t_bias_flat[j0 + p];
         }
         __syncthreads();
         for (int k = 0; k < cnt; ++k) {
@@ -2694,7 +2772,7 @@ __global__ void mgf_solve_joint_cuda_kernel(
     const double* __restrict__ E_Q3, const uint8_t* __restrict__ Q_OK,
     const double* __restrict__ E_Ta, const double* __restrict__ P_T3,
     const double* __restrict__ lam_grid, double lam_ref,
-    float* __restrict__ out_y3
+    float* __restrict__ out_y3, double guard
 ) {
     const int64_t k = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= P) return;
@@ -2711,6 +2789,14 @@ __global__ void mgf_solve_joint_cuda_kernel(
         double ma = 0.0, m3 = 0.0;
         for (int a = 0; a < 20; ++a) { ma += piq[a] * eta[goff + a]; m3 += eq3[goff + a] * pt3[goff + a]; }
         const double cur_m = ma * m3;
+        if (guard > 0.0) {
+            // A sparse stencil has the original first point, then a contiguous
+            // bracket and an extra point for interpolation. Do not interpolate
+            // over a gap or cross an unverified prefix. A negative result is a
+            // request to replay this pair with the original full grid.
+            if (g < 2 && !(cur_m < 1.0 - guard)) { out_y3[k] = -1.0f; return; }
+            if (g == G - 1) break;
+        }
         if (g == 0) {
             if (cur_m > 1.0) { lam_star = lam_grid[0] * 0.5; break; }
             prev_m = cur_m;
@@ -2818,6 +2904,79 @@ __global__ void tau_3di_combine_cuda_kernel(
     out_ratio[k] = (float)(yv / sqrt(fmax(1.0, tau)));
 }
 
+// Check the same two moments as the host screen. The uploaded tables are
+// calculated in host libm order, so all that moves is the accumulation loop.
+__global__ void mgf_screen_kernel(
+    int64_t P, int G, const int64_t* iq, const int64_t* it,
+    const double* pi, const uint8_t* ok, const double* et,
+    const double* limits, const double* need, double bound, uint8_t* retain
+) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= P) return;
+    const int64_t q = iq[i], t = it[i];
+    bool keep = true;
+    if (ok[q]) for (int g = 0; g < G; ++g) {
+        if (need[i] > limits[g]) {
+            double s = 0;
+            #pragma unroll
+            for (int a = 0; a < 20; ++a) s += pi[q*20+a] * et[(t*G+g)*20+a];
+            if (s > bound) { keep = false; break; }
+        }
+    }
+    retain[i] = keep;
+}
+
+extern "C" int parallax_cuda_evo_screen(
+    int64_t P, int64_t UQ, int64_t UT, int G,
+    const int64_t* iq, const int64_t* it,
+    const int32_t* uq_idx, const int32_t* uq_off, const int32_t* uq_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat,
+    const int64_t* uniq_t, const int64_t* t_offsets, const uint8_t* t_aa_flat,
+    const uint8_t* t_3di_flat, const uint16_t* t_rvq_flat, int has_rvq,
+    const double* Eb, const double* Er0, const double* Er1, const double* Er2, const double* Er3,
+    const double* bg_mgf, const double* aa_bg, const double* limits, const double* need,
+    double bound, int protein, double* pi, uint8_t* ok, double* et, uint8_t* retain, cudaStream_t stream
+) {
+    if (G != 2) return (int)cudaErrorInvalidValue;
+    if (P <= 0 || UQ <= 0 || UT <= 0) return 0;
+    mgf_query_evo_cuda_kernel<<<(UQ + 255) / 256, 256, 0, stream>>>(
+        UQ, uq_idx, uq_off, uq_len, q_offsets, q_aa_flat, aa_bg, protein, pi, ok);
+    mgf_target_evo_cuda_kernel<<<UT, 64, 0, stream>>>(
+        UT, G, uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, has_rvq,
+        Eb, Er0, Er1, Er2, Er3, bg_mgf, exp(25.), et);
+    mgf_screen_kernel<<<(P + 255) / 256, 256, 0, stream>>>(
+        P, G, iq, it, pi, ok, et, limits, need, bound, retain);
+    return (int)cudaGetLastError();
+}
+
+extern "C" int parallax_cuda_evo_mgf_grid(
+    int64_t P, int64_t UQ, int64_t UT, int32_t G,
+    const int64_t* pair_q_inv, const int64_t* pair_t_inv,
+    const int32_t* uq_idx, const int32_t* uq_off, const int32_t* uq_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat,
+    const int64_t* uniq_t, const int64_t* t_offsets, const uint8_t* t_aa_flat,
+    const uint8_t* t_3di_flat, const uint16_t* t_rvq_flat, int32_t has_rvq,
+    const double* Eb, const double* Er0, const double* Er1, const double* Er2, const double* Er3,
+    const double* bg_mgf, const double* aa_bg, const double* lam_grid,
+    double lam_ref, double lam0, int32_t is_protein,
+    double* PI_Q, uint8_t* Q_OK, double* E_T, float* out, cudaStream_t stream,
+    double guard
+) {
+    if (P <= 0 || UQ <= 0 || UT <= 0 || G <= 0) return 0;
+    const double exp25 = exp(25.0);
+    mgf_query_evo_cuda_kernel<<<(unsigned)((UQ + 255) / 256), 256, 0, stream>>>(
+        UQ, uq_idx, uq_off, uq_len, q_offsets, q_aa_flat, aa_bg, is_protein, PI_Q, Q_OK
+    );
+    mgf_target_evo_cuda_kernel<<<(unsigned)UT, (G < 11 ? 20*G : 220), 0, stream>>>(
+        UT, G, uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, has_rvq,
+        Eb, Er0, Er1, Er2, Er3, bg_mgf, exp25, E_T
+    );
+    mgf_solve_evo_cuda_kernel<<<(unsigned)((P + 255) / 256), 256, 0, stream>>>(
+        P, G, pair_q_inv, pair_t_inv, PI_Q, Q_OK, E_T, lam_grid, lam_ref, lam0, out, guard
+    );
+    return (int)cudaGetLastError();
+}
+
 extern "C" int parallax_cuda_evo_mgf(
     int64_t P, int64_t UQ, int64_t UT, int32_t G,
     const int64_t* pair_q_inv, const int64_t* pair_t_inv,
@@ -2830,19 +2989,11 @@ extern "C" int parallax_cuda_evo_mgf(
     double lam_ref, double lam0, int32_t is_protein,
     double* PI_Q, uint8_t* Q_OK, double* E_T, float* out, cudaStream_t stream
 ) {
-    if (P <= 0 || UQ <= 0 || UT <= 0 || G <= 0) return 0;
-    const double exp25 = exp(25.0);
-    mgf_query_evo_cuda_kernel<<<(unsigned)((UQ + 255) / 256), 256, 0, stream>>>(
-        UQ, uq_idx, uq_off, uq_len, q_offsets, q_aa_flat, aa_bg, is_protein, PI_Q, Q_OK
+    return parallax_cuda_evo_mgf_grid(
+        P, UQ, UT, G, pair_q_inv, pair_t_inv, uq_idx, uq_off, uq_len, q_offsets, q_aa_flat, uniq_t, t_offsets,
+        t_aa_flat, t_3di_flat, t_rvq_flat, has_rvq, Eb, Er0, Er1, Er2, Er3, bg_mgf, aa_bg, lam_grid, lam_ref,
+        lam0, is_protein, PI_Q, Q_OK, E_T, out, stream, 0.0
     );
-    mgf_target_evo_cuda_kernel<<<(unsigned)UT, 220, 0, stream>>>(
-        UT, G, uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, has_rvq,
-        Eb, Er0, Er1, Er2, Er3, bg_mgf, exp25, E_T
-    );
-    mgf_solve_evo_cuda_kernel<<<(unsigned)((P + 255) / 256), 256, 0, stream>>>(
-        P, G, pair_q_inv, pair_t_inv, PI_Q, Q_OK, E_T, lam_grid, lam_ref, lam0, out
-    );
-    return (int)cudaGetLastError();
 }
 
 extern "C" int parallax_cuda_joint_mgf_query(
@@ -2870,6 +3021,38 @@ extern "C" int parallax_cuda_joint_mgf_query(
     return (int)cudaGetLastError();
 }
 
+extern "C" int parallax_cuda_joint_mgf_tile_grid(
+    int64_t P, int64_t UT, int32_t G, int32_t kmax,
+    const int64_t* pair_q_inv, const int64_t* pair_t_inv,
+    const double* PI_Q, const double* E_Q3, const uint8_t* Q_OK,
+    const int32_t* q_nres, const double* RQ,
+    const int64_t* uniq_t, const int64_t* t_offsets, const uint8_t* t_aa_flat,
+    const uint8_t* t_3di_flat, const uint16_t* t_rvq_flat, int32_t has_rvq,
+    const uint8_t* t_bias_flat, int32_t has_tb,
+    const double* Eb, const double* Er0, const double* Er1, const double* Er2, const double* Er3,
+    const double* Etb, const double* bg_aa, const double* bg3, const double* lam_grid,
+    double lam_ref,
+    double* E_Ta, double* P_T3, const int64_t* t_starts, const int32_t* t_lens,
+    double* RT, float* tmp_y3, float* out_ratio, cudaStream_t stream,
+    double guard
+) {
+    if (P <= 0 || UT <= 0 || G <= 0) return 0;
+    mgf_target_joint_cuda_kernel<<<(unsigned)UT, (G < 16 ? 20*G : 320), 0, stream>>>(
+        UT, G, uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, has_rvq,
+        t_bias_flat, has_tb, Eb, Er0, Er1, Er2, Er3, Etb, bg_aa, bg3, exp(25.0), E_Ta, P_T3
+    );
+    mgf_solve_joint_cuda_kernel<<<(unsigned)((P + 255) / 256), 256, 0, stream>>>(
+        P, G, pair_q_inv, pair_t_inv, PI_Q, E_Q3, Q_OK, E_Ta, P_T3, lam_grid, lam_ref, tmp_y3, guard
+    );
+    tau_3di_seq_rho_cuda_kernel<<<(unsigned)((UT + 127) / 128), 128, 0, stream>>>(
+        UT, t_starts, t_lens, t_3di_flat, 1, kmax, RT
+    );
+    tau_3di_combine_cuda_kernel<<<(unsigned)((P + 255) / 256), 256, 0, stream>>>(
+        P, kmax, pair_q_inv, pair_t_inv, q_nres, t_lens, RQ, RT, tmp_y3, out_ratio
+    );
+    return (int)cudaGetLastError();
+}
+
 extern "C" int parallax_cuda_joint_mgf_tile(
     int64_t P, int64_t UT, int32_t G, int32_t kmax,
     const int64_t* pair_q_inv, const int64_t* pair_t_inv,
@@ -2884,21 +3067,11 @@ extern "C" int parallax_cuda_joint_mgf_tile(
     double* E_Ta, double* P_T3, const int64_t* t_starts, const int32_t* t_lens,
     double* RT, float* tmp_y3, float* out_ratio, cudaStream_t stream
 ) {
-    if (P <= 0 || UT <= 0 || G <= 0) return 0;
-    mgf_target_joint_cuda_kernel<<<(unsigned)UT, 320, 0, stream>>>(
-        UT, G, uniq_t, t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, has_rvq,
-        t_bias_flat, has_tb, Eb, Er0, Er1, Er2, Er3, Etb, bg_aa, bg3, exp(25.0), E_Ta, P_T3
+    return parallax_cuda_joint_mgf_tile_grid(
+        P, UT, G, kmax, pair_q_inv, pair_t_inv, PI_Q, E_Q3, Q_OK, q_nres, RQ, uniq_t, t_offsets, t_aa_flat,
+        t_3di_flat, t_rvq_flat, has_rvq, t_bias_flat, has_tb, Eb, Er0, Er1, Er2, Er3, Etb, bg_aa, bg3, lam_grid,
+        lam_ref, E_Ta, P_T3, t_starts, t_lens, RT, tmp_y3, out_ratio, stream, 0.0
     );
-    mgf_solve_joint_cuda_kernel<<<(unsigned)((P + 255) / 256), 256, 0, stream>>>(
-        P, G, pair_q_inv, pair_t_inv, PI_Q, E_Q3, Q_OK, E_Ta, P_T3, lam_grid, lam_ref, tmp_y3
-    );
-    tau_3di_seq_rho_cuda_kernel<<<(unsigned)((UT + 127) / 128), 128, 0, stream>>>(
-        UT, t_starts, t_lens, t_3di_flat, 1, kmax, RT
-    );
-    tau_3di_combine_cuda_kernel<<<(unsigned)((P + 255) / 256), 256, 0, stream>>>(
-        P, kmax, pair_q_inv, pair_t_inv, q_nres, t_lens, RQ, RT, tmp_y3, out_ratio
-    );
-    return (int)cudaGetLastError();
 }
 
 
@@ -2977,7 +3150,7 @@ extern "C" int parallax_cuda_rms1024(int rows, const void* px, const void* pg,
 // =============================================================================
 // 11. GPU BOUNDING-BOX ALIGNED-COLUMN TRACEBACK (ITERATIVE 3DI PROFILES)
 //     1 warp (32 lanes) per box, 4 warps/CTA, pooled HBM scratch (<= 256 MiB).
-//     Exact FP32 Gotoh recurrence + 5-step warp-prefix horizontal E-scan + lane-0 walk.
+//     Exact FP32 Gotoh wavefront with scalar gap order and lane-0 walk.
 //     Oversized boxes (Lq*(Lt+1) > bt_cap or Lt+1 > max_stride) set out_col_counts[k] = -1
 //     for transparent CPU fallback via fsw3_trace_box_columns_batch_cpp.
 // =============================================================================
@@ -3003,10 +3176,8 @@ __global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
     int32_t* __restrict__ out_q_pos,
     int32_t* __restrict__ out_t_pos
 ) {
-    __shared__ float sh_rvq[20 * 64], sh_b62[20 * 20], sh_m3di[20 * 20];
-    __shared__ float sh_mval[4][32], sh_ival[4][32], sh_hval[4][32];
-    __shared__ uint8_t sh_msrc[4][32], sh_ibit[4][32], sh_bt[4][32];
-    for (int idx = threadIdx.x; idx < 20 * 64; idx += blockDim.x) sh_rvq[idx] = c_rvq_T[idx];
+    __shared__ float sh_rvq[20 * 65], sh_b62[20 * 20], sh_m3di[20 * 20];
+    for (int idx = threadIdx.x; idx < 20 * 64; idx += blockDim.x) sh_rvq[idx + idx / 64] = c_rvq_T[idx];
     for (int idx = threadIdx.x; idx < 400; idx += blockDim.x) {
         sh_b62[idx] = c_b62_T[idx];
         sh_m3di[idx] = c_m3di[idx];
@@ -3049,130 +3220,105 @@ __global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
         const int64_t qs = q_base + qb0;
         const int64_t ts = t_base + tb0;
 
-        // Initialize 8 H-ring rows to 0.0f and 8 I-ring rows to -1e9f
-        for (int64_t j = lane; j < 8 * stride; j += 32) {
-            ring[j] = 0.0f;
-            ring[8 * stride + j] = -1e9f;
-        }
-        __syncwarp();
-
-        float my_best = 0.0f;
+        // Advance one column per lane on a wavefront of 32 query rows. A
+        // lane's left gap stays in a register. The row above it advances one
+        // tick earlier; passing its last four scores to the next lane suffices
+        // for both the protein step and the translated 2/3/4 recurrence.
+        // Alternating border buffers prevent a later stripe from overwriting
+        // any live read, even on independently scheduled lanes.
+        constexpr int S = QS_STEP;
+        constexpr int D = S == 1 ? 1 : 4;
+        constexpr float neg = -1e9f;
+        constexpr unsigned mask = 0xffffffffu;
+        float my_best = 0.f;
         int32_t my_bi = 0, my_bj = 0;
-
-        for (int32_t i = 0; i < Lq; ++i) {
-            const int64_t qp = qs + i;
-            const int aa = (int)q_aa_flat[qp];
-            float* H_cur = ring + (int64_t)(i & 7) * stride;
-            float* I_cur = ring + (int64_t)(8 + (i & 7)) * stride;
-            const float* H_s = (i >= QS_STEP) ? (ring + (int64_t)((i - QS_STEP) & 7) * stride) : nullptr;
-            const float* I_s = (i >= QS_STEP) ? (ring + (int64_t)(8 + ((i - QS_STEP) & 7)) * stride) : nullptr;
-            const float* H_2 = (QS_STEP == 3 && i >= 2) ? (ring + (int64_t)((i - 2) & 7) * stride) : nullptr;
-            const float* H_4 = (QS_STEP == 3 && i >= 4) ? (ring + (int64_t)((i - 4) & 7) * stride) : nullptr;
-            uint8_t* bt_row = bt + (int64_t)i * stride;
-            if (lane == 0) {
-                H_cur[0] = 0.0f;
-                I_cur[0] = -1e9f;
-                bt_row[0] = 0u;
-            }
-
-            float h_carry = 0.0f;
-            float e_carry = -1e9f;
-
-            for (int32_t j0 = 1; j0 <= Lt; j0 += 32) {
-                const int32_t j = j0 + lane;
-                const bool active = (j <= Lt);
-                int ta = 21, t3_raw = 0, r0 = 0, r1 = 0, r2 = 0, r3 = 0;
-                float tbi = 0.0f;
-                if (active) {
-                    const int64_t tp = ts + (j - 1);
-                    ta = (int)t_aa_flat[tp];
-                    t3_raw = (int)t_3di_flat[tp];
+        for (int row = 0; row < Lq; row += 32) {
+            const int rows = min(32, Lq - row);
+            const int i = row + lane;
+            const int64_t qp = qs + (lane < rows ? i : 0);
+            const int aa = q_aa_flat[qp];
+            const float alpha = q_alpha_flat[qp], bias = q_bias_flat[qp];
+            const int q3 = q_3di_flat[qp] & 31;
+            float h = 0.f, e = neg, ins = neg;
+            float prev[D], gaps[S];
+            #pragma unroll
+            for (int a = 0; a < D; ++a) prev[a] = 0.f;
+            #pragma unroll
+            for (int a = 0; a < S; ++a) gaps[a] = neg;
+            float* in = ring + ((row / 32) & 1) * (8 * stride);
+            float* out = ring + (1 - ((row / 32) & 1)) * (8 * stride);
+            for (int u = 0; u < Lt + rows - 1; ++u) {
+                const int j = u - lane;
+                const bool live = lane < rows && (unsigned)j < (unsigned)Lt;
+                float up[D], ig[S];
+                #pragma unroll
+                for (int a = 0; a < D; ++a) {
+                    up[a] = __shfl_up_sync(mask, a ? prev[a-1] : h, 1);
+                    if (!lane) up[a] = (row && live) ? in[8*j+a] : 0.f;
+                }
+                #pragma unroll
+                for (int a = 0; a < S; ++a) {
+                    ig[a] = __shfl_up_sync(mask, a ? gaps[a-1] : ins, 1);
+                    if (!lane) ig[a] = (row && live) ? in[8*j+4+a] : neg;
+                }
+                if (!live) continue;
+                const int64_t tp = ts + j;
+                const int ta = t_aa_flat[tp];
+                float sub = (aa == 20 || ta == 20) ? stop_pen : -0.25f;
+                if (aa < 20 && ta < 20) {
                     const uint16_t rv = t_rvq_flat[tp];
-                    r0 = rv & 15; r1 = (rv >> 4) & 15; r2 = (rv >> 8) & 15; r3 = (rv >> 12) & 15;
-                    if (has_tb) tbi = (float)t_bias_flat[tp] * 0.02f;
-                }
-                float se = -1e9f, sj = -1e9f;
-                _warp_sub_score<true, HAS_PROF>(
-                    lane, aa, active, (ta < 20), (ta == 20),
-                    ta, t3_raw, r0, r1, r2, r3, tbi,
-                    qp, q_3di_flat, q_alpha_flat, q_bias_flat, q_3di_prof_flat,
-                    sh_rvq, sh_b62, sh_m3di, has_tb, stop_pen, -1e9f, se, sj
-                );
-
-                float m_val = -1e9f, i_val = -1e9f;
-                uint8_t m_src = 1u, i_bit = 0u;
-                if (active) {
-                    const int32_t jm1 = j - 1;
-                    float prev_m = 0.0f;
-                    if (H_s != nullptr) {
-                        float v1 = H_s[jm1];
-                        if (v1 > prev_m) { prev_m = v1; m_src = 1u; }
-                    }
-                    if constexpr (QS_STEP == 3) {
-                        if (H_2 != nullptr) {
-                            float v2 = H_2[jm1] - fs;
-                            if (v2 > prev_m) { prev_m = v2; m_src = 2u; }
-                        }
-                        if (H_4 != nullptr) {
-                            float v4 = H_4[jm1] - fs;
-                            if (v4 > prev_m) { prev_m = v4; m_src = 3u; }
-                        }
-                    }
-                    m_val = prev_m + sj;
-                    if (H_s != nullptr) {
-                        float io = H_s[j] - go;
-                        float ie = I_s[j] - ge;
-                        if (ie > io) { i_val = ie; i_bit = 0x10u; }
-                        else { i_val = io; }
+                    const int t3 = t_3di_flat[tp], conf = t3 >> 5, sym = t3 & 31;
+                    const float* code = sh_rvq + aa*65;
+                    const float sum = code[rv & 15] + code[16 + ((rv>>4)&15)]
+                                      + code[32 + ((rv>>8)&15)] + code[48 + (rv>>12)];
+                    sub = sh_b62[aa*20+ta] + c_rvq_conf[conf]*sum;
+                    const float w = fminf(1.f, alpha*c_tconf_sqrt[conf]);
+                    if (w > 0.f) {
+                        float structural = 0.f;
+                        if constexpr (HAS_PROF) {
+                            if (sym < 20) structural = q_3di_prof_flat[20*qp+sym] * .0625f;
+                        } else if (sym < 20 && q3 < 20) structural = sh_m3di[q3*20+sym];
+                        const float b = has_tb ? .5f * (bias + .02f*t_bias_flat[tp]) : bias;
+                        sub = (1.f-w)*sub + w*(structural-b);
                     }
                 }
-
-                // Exact IEEE-754 sequential Gotoh horizontal E-recurrence matching CPU parallax_fast.cpp:1379-1397 bit-for-bit!
-                sh_mval[wid][lane] = m_val;
-                sh_ival[wid][lane] = i_val;
-                sh_msrc[wid][lane] = m_src;
-                sh_ibit[wid][lane] = i_bit;
-                __syncwarp();
-                if (lane == 0) {
-                    const int32_t n_tile = min(32, Lt - j0 + 1);
-                    float hp = h_carry;
-                    float ep = e_carry;
-                    for (int32_t t = 0; t < n_tile; ++t) {
-                        const float eo = hp - go;
-                        const float ee = ep - ge;
-                        const uint8_t e_bit = (ee > eo) ? 0x08u : 0x00u;
-                        const float ev = (ee > eo) ? ee : eo;
-                        ep = ev;
-                        const float mv = sh_mval[wid][t];
-                        const float iv = sh_ival[wid][t];
-                        float hv = 0.0f;
-                        uint8_t cd = 0u;
-                        if (mv > hv) { hv = mv; cd = sh_msrc[wid][t]; }
-                        if (ev > hv) { hv = ev; cd = 4u; }
-                        if (iv > hv) { hv = iv; cd = 5u; }
-                        sh_hval[wid][t] = hv;
-                        sh_bt[wid][t] = cd | e_bit | sh_ibit[wid][t];
-                        hp = hv;
-                    }
-                    h_carry = hp;
-                    e_carry = ep;
+                // Preserve the scalar comparison order, including gap-open
+                // ties. No closed-form floating point gap prefix is used.
+                float parent = prev[S-1];
+                uint8_t src = 1;
+                if constexpr (S == 3) {
+                    if (i >= 2 && prev[1]-fs > parent) { parent = prev[1]-fs; src = 2; }
+                    if (i >= 4 && prev[3]-fs > parent) { parent = prev[3]-fs; src = 3; }
                 }
-                __syncwarp();
-                if (active) {
-                    const float h_val = sh_hval[wid][lane];
-                    H_cur[j] = h_val;
-                    I_cur[j] = i_val;
-                    bt_row[j] = sh_bt[wid][lane];
-                    if (h_val > my_best) {
-                        my_best = h_val;
-                        my_bi = i;
-                        my_bj = j;
-                    }
+                const float m = parent + sub;
+                const float io = i >= S ? up[S-1] - go : neg;
+                const float ie = i >= S ? ig[S-1] - ge : neg;
+                const float eo = h-go, ee = e-ge;
+                ins = ie > io ? ie : io;
+                e = ee > eo ? ee : eo;
+                h = 0.f;
+                uint8_t cd = 0;
+                if (m > h) { h = m; cd = src; }
+                if (e > h) { h = e; cd = 4; }
+                if (ins > h) { h = ins; cd = 5; }
+                // Skew each row by its lane: fixed u has contiguous writes.
+                // For any lane this is a cyclic permutation of the Lt cells.
+                const int tile = u < Lt ? u : u % Lt;
+                bt[(int64_t)row*Lt + tile*rows + lane] = cd | (ee > eo ? 8 : 0) | (ie > io ? 16 : 0);
+                if (h > my_best) { my_best = h; my_bi = i; my_bj = j+1; }
+                if (lane == 31 && row+32 < Lq) {
+                    #pragma unroll
+                    for (int a = 0; a < D; ++a) out[8*j+a] = a ? up[a-1] : h;
+                    #pragma unroll
+                    for (int a = 0; a < S; ++a) out[8*j+4+a] = a ? ig[a-1] : ins;
                 }
+                #pragma unroll
+                for (int a = 0; a < D; ++a) prev[a] = up[a];
+                #pragma unroll
+                for (int a = 0; a < S; ++a) gaps[a] = ig[a];
             }
             __syncwarp();
         }
-
         // Exact deterministic warp-max reduction matching row-major strict '>' tie-breaking
         #pragma unroll
         for (int d = 16; d > 0; d >>= 1) {
@@ -3193,7 +3339,9 @@ __global__ void __launch_bounds__(128) fsw3_trace_box_columns_cuda_kernel(
                 int32_t* oq = out_q_pos + o0;
                 int32_t* ot = out_t_pos + o0;
                 while (ci >= 0 && cj >= 1) {
-                    const uint8_t packed = bt[(int64_t)ci * stride + cj];
+                    const int first = ci & ~31, slot = ci & 31;
+                    const int tile = (cj - 1 + slot) % Lt;
+                    const uint8_t packed = bt[(int64_t)first*Lt + tile*min(32, Lq-first) + slot];
                     if (state == 0) {
                         const uint8_t code = packed & 0x07u;
                         if (code == 0u) break;
@@ -3298,4 +3446,152 @@ extern "C" int parallax_cuda_trace_box_columns(
     if (err != cudaSuccess) return (int)err;
     err = cudaDeviceSynchronize();
     return (int)err;
+}
+
+// The contiguous row reduction for float4-aligned embeddings is a warp over
+// four accumulators per lane. Read rows by ID instead of materializing two
+// copies of every embedding and their elementwise product.
+namespace {
+__device__ __forceinline__ float fold_dot(const float4* q, const float4* t, int n4) {
+    float4 s = make_float4(0, 0, 0, 0);
+    for (int i = threadIdx.x & 31; i < n4; i += 32) {
+        const float4 a = q[i], b = t[i];
+        s.x += a.x * b.x; s.y += a.y * b.y;
+        s.z += a.z * b.z; s.w += a.w * b.w;
+    }
+    float x = s.x + s.y + s.z + s.w;
+    #pragma unroll
+    for (int i = 16; i; i /= 2) x += __shfl_down_sync(0xffffffffu, x, i);
+    return fminf(1.f, fmaxf(-1.f, x));
+}
+
+__global__ void fold_pairs(int64_t count, int n4, int frames,
+    const int32_t* qi, const int32_t* ti, const float4* q, const uint8_t* valid,
+    const float4* t, const float4* sub, const uint8_t* sub_valid,
+    const int64_t* q_off, const int64_t* p_off, float* dots, uint8_t* chosen
+) {
+    const int64_t p = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (p >= count) return;
+    const float4* v = t + (int64_t)ti[p] * n4;
+    const int64_t i = qi[p];
+    float best = -2.f;
+    int frame = 0;
+    for (int f = 0; f < frames; ++f) {
+        const int64_t k = i * frames + f;
+        if (!valid[k]) continue;
+        const float x = fold_dot(q + k * n4, v, n4);
+        if (x > best) { best = x; frame = f; }
+    }
+    if (!(threadIdx.x & 31)) { dots[p] = best > -1.5f ? best : 0.f; chosen[p] = frame; }
+    if (!sub) return;
+    for (int64_t j = q_off[i]; j < q_off[i+1]; ++j) {
+        const float x = sub_valid[j] ? fold_dot(sub + j*n4, v, n4) : 0.f;
+        if (!(threadIdx.x & 31)) dots[count + p_off[p] + j - q_off[i]] = x;
+    }
+}
+
+// The same continued fraction, in the same order, as _cf_betacf_scalar.
+__device__ inline double fold_safe(double x) { return fabs(x) < 1e-30 ? 1e-30 : x; }
+__device__ inline double fold_cf(double a, double b, double x) {
+    const double ab = a + b, ap = a + 1., am = a - 1.;
+    double c = 1., d = 1. / fold_safe(1. - ab*x/ap), h = d;
+    #pragma unroll 1
+    for (int m = 1; m < 80; ++m) {
+        const double k = 2.*m;
+        double v = m*(b-m)*x/((am+k)*(a+k));
+        d = 1. / fold_safe(1. + v*d); c = fold_safe(1. + v/c); h *= d*c;
+        v = -(a+m)*(ab+m)*x/((a+k)*(ap+k));
+        d = 1. / fold_safe(1. + v*d); c = fold_safe(1. + v/c); h *= d*c;
+    }
+    return h;
+}
+
+struct FoldLaw { double mu, sigma, nu, scale, beta, cal; };
+__device__ inline double fold_nats(float cos, double ql, double tl, double cf, FoldLaw law) {
+    const double z = ((double)cos - law.mu) / law.sigma;
+    if (z <= 0.) return 0.;
+    const double nu = law.nu, a = .5*nu, b = .5, u = z / law.scale, s = u*u;
+    const double x = nu / (nu + s), y = fmax(1e-300, s/(nu+s));
+    const double lx = -log1p(s / nu);
+    double nats;
+    if (x < (a+1.)/(a+b+2.)) {
+        double l = a*lx + b*log(y) - law.beta + log(fmax(1e-300, fold_cf(a,b,x) / a));
+        nats = fmax(0., -l);
+    } else {
+        double p = exp(b*log(y) + a*lx - law.beta) * (fold_cf(b,a,y) / b);
+        nats = fmax(0., -log1p(-fmin(1.-1e-16, fmax(0.,p))));
+    }
+    const double rho = sqrt(fmin(ql, tl) / fmax(ql, tl));
+    return (rho * fmin(1., fmax(0.,cf)/law.cal)) * nats;
+}
+
+__global__ void fold_calibrate(int64_t count, int frames, const int32_t* qi, const int32_t* ti,
+    const int32_t* q_length, const int64_t* t_length, const double* conf,
+    const int64_t* q_off, const int64_t* p_off, const double* length_sub, const double* conf_sub,
+    const float* dots, const uint8_t* chosen, FoldLaw law, double* score
+) {
+    const int64_t p = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= count) return;
+    const int64_t i = qi[p];
+    const double ql = fmax(1., (double)q_length[p] / frames), tl = fmax(1., (double)t_length[ti[p]]);
+    const double cf = conf ? conf[i*frames+chosen[p]] : law.cal;
+    double v = fold_nats(dots[p], ql, tl, cf, law);
+    if (q_off && q_off[i] < q_off[i+1]) {
+        for (int64_t j = q_off[i]; j < q_off[i+1]; ++j) {
+            const float sub = dots[count + p_off[p] + j - q_off[i]];
+            v = fmax(v, fold_nats(sub, fmax(1.,length_sub[j]), tl, conf_sub[j], law));
+        }
+        v = fmax(0., v - log(1. + (double)(q_off[i+1] - q_off[i])));
+    }
+    score[p] = v;
+}
+}
+
+extern "C" int parallax_cuda_fold_pairs(int64_t count, int width, int frames,
+    const int32_t* qi, const int32_t* ti, const int32_t* q_length, const int64_t* t_length,
+    const float4* q, const uint8_t* valid, const float4* t, const double* conf,
+    const float4* sub, const uint8_t* sub_valid, const double* length_sub, const double* conf_sub,
+    const int64_t* q_off, const int64_t* p_off,
+    double mu, double sigma, double nu, double scale, double beta, double cal,
+    float* dots, uint8_t* chosen, double* score, cudaStream_t stream
+) {
+    if (count <= 0 || width <= 0 || width % 128 || (frames != 1 && frames != 3))
+        return (int)cudaErrorInvalidValue;
+    fold_pairs<<<(count+7)/8,256,0,stream>>>(count,width/4,frames,qi,ti,q,valid,t,
+        sub,sub_valid,q_off,p_off,dots,chosen);
+    FoldLaw law{mu,sigma,nu,scale,beta,cal};
+    fold_calibrate<<<(count+255)/256,256,0,stream>>>(count,frames,qi,ti,q_length,t_length,conf,
+        q_off,p_off,length_sub,conf_sub,dots,chosen,law,score);
+    return (int)cudaGetLastError();
+}
+
+// Copy each disjoint span directly from the completed box to its profile.
+// Rows that didn't fit the box workspace (negative count) stay on the host.
+__global__ void pack_profile_kernel(
+    int n, const int* target, const int64_t* src, const int* counts, const int64_t* dst,
+    const int* q, const int* t, const int64_t* offsets, const uint8_t* aa,
+    const uint8_t* state, const float* confidence,
+    int* qp, uint8_t* ta, uint8_t* ts, float* tc, int* bad
+) {
+    const int i = blockIdx.x;
+    if (i >= n || counts[i] <= 0) return;
+    const int64_t begin = offsets[target[i]], end = offsets[target[i]+1];
+    for (int k = threadIdx.x; k < counts[i]; k += blockDim.x) {
+        const int64_t a = src[i]+k, b = dst[i]+k, pos = begin+t[a];
+        if (pos < begin || pos >= end) { atomicExch(bad, 1); return; }
+        const uint8_t v = state[pos];
+        qp[b] = q[a]; ta[b] = aa[pos]; ts[b] = v & 31; tc[b] = confidence[v >> 5];
+    }
+}
+
+extern "C" int parallax_cuda_pack_profile(
+    int n, const int* target, const int64_t* src, const int* counts, const int64_t* dst,
+    const int* q, const int* t, const int64_t* offsets, const uint8_t* aa,
+    const uint8_t* state, const float* confidence,
+    int* qp, uint8_t* ta, uint8_t* ts, float* tc, int* bad, cudaStream_t stream
+) {
+    if (n <= 0) return 0;
+    pack_profile_kernel<<<n, 128, 0, stream>>>(n, target, src, counts, dst, q, t,
+        offsets, aa, state, confidence, qp, ta, ts, tc, bad);
+    return (int)cudaGetLastError();
 }

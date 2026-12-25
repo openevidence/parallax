@@ -15,7 +15,7 @@ import math
 import numpy as np
 from numba import njit, prange
 
-from .dp import _CUDA_LIB, _ensure_cuda_tables, _get_cuda_l2_sm
+from .dp import _CUDA_LIB, _default_stream_only, _ensure_cuda_tables, _get_cuda_l2_sm
 from ._native_loader import load_native_cpu_lib as _load_cpu_lib
 
 from .tables import AA_ALPHABET
@@ -399,6 +399,9 @@ if _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_prefilter_unified
             ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         _CUDA_LIB.parallax_cuda_pack_target_u32_stream.restype = ctypes.c_int
+        if hasattr(_CUDA_LIB, 'parallax_cuda_pack_target_packets'):
+            _CUDA_LIB.parallax_cuda_pack_target_packets.argtypes = _CUDA_LIB.parallax_cuda_pack_target_u32_stream.argtypes
+            _CUDA_LIB.parallax_cuda_pack_target_packets.restype = ctypes.c_int
 
 _HAS_CUDA_CSR = _HAS_CUDA_PREF and hasattr(_CUDA_LIB, "parallax_cuda_build_seed_table_paged")
 if _HAS_CUDA_CSR:
@@ -577,26 +580,28 @@ def prefilter_unified_cuda(
     _ensure_cuda_tables(rvq_cb, b62, m3di, device=dev)
     l2_bytes, sm_count = _get_cuda_l2_sm(dev_idx)
 
-    # Lazily build packed uint32 (t_aa | t_3di<<8 | t_bias<<16) in csr_gpu (freed on release_transient)
-    has_tb = bool(t_gpu["t_bias"] is not None and t_gpu["t_bias"].numel() > 0)
-    tp32 = csr_gpu.get("t_pack_u32")
-    if tp32 is None or tp32.numel() != t_gpu["t_aa"].numel():
-        n_aa = int(t_gpu["t_aa"].numel())
-        tp32 = torch.empty(n_aa, dtype=torch.int32, device=dev)
-        tb_ptr = t_gpu["t_bias"].data_ptr() if has_tb else 0
-        _st = torch.cuda.current_stream(dev).cuda_stream
-        if hasattr(_CUDA_LIB, "parallax_cuda_pack_target_u32_stream"):
-            rc = _CUDA_LIB.parallax_cuda_pack_target_u32_stream(
-                n_aa, t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr, tp32.data_ptr(), _st,
-            )
+    # Seven 18-bit residues per 16-byte aligned packet, including the
+    # full target composition bias. Old libraries accept only plain words.
+    has_tb = bool(t_gpu['t_bias'] is not None and t_gpu['t_bias'].numel() > 0)
+    n_aa = int(t_gpu['t_aa'].numel())
+    packets = n_aa < (1 << 32) and hasattr(_CUDA_LIB, 'parallax_cuda_pack_target_packets')
+    pack_key = 't_packets' if packets else 't_pack_u32'
+    words = 4 * ((n_aa + 6) // 7) if packets else n_aa
+    target = csr_gpu.get(pack_key)
+    if target is None or target.numel() != words:
+        target = torch.empty(words, dtype=torch.int32, device=dev)
+        args = (n_aa, t_gpu['t_aa'].data_ptr(), t_gpu['t_3di'].data_ptr(),
+                t_gpu['t_bias'].data_ptr() if has_tb else 0, target.data_ptr())
+        if packets:
+            rc = _CUDA_LIB.parallax_cuda_pack_target_packets(*args, torch.cuda.current_stream(dev).cuda_stream)
+        elif hasattr(_CUDA_LIB, 'parallax_cuda_pack_target_u32_stream'):
+            rc = _CUDA_LIB.parallax_cuda_pack_target_u32_stream(*args, torch.cuda.current_stream(dev).cuda_stream)
         else:
-            rc = _CUDA_LIB.parallax_cuda_pack_target_u32(
-                n_aa, t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr, tp32.data_ptr(),
-            )
-        if rc != 0:
-            raise RuntimeError(f"CUDA pack_target_u32 failed with error {rc}")
-        csr_gpu["t_pack_u32"] = tp32
-
+            rc = _default_stream_only(_CUDA_LIB.parallax_cuda_pack_target_u32, dev)(*args)
+        if rc:
+            raise RuntimeError(f'CUDA target packing failed with error {rc}')
+        csr_gpu[pack_key] = target
+    target_format = int(has_tb) | (2 if packets else 0)
     wl_np = np.ascontiguousarray(win_q_len, dtype=np.int32)
     wq_t = torch.from_numpy(np.ascontiguousarray(win_q_idx, dtype=np.int32)).to(dev, non_blocking=True)
     wo_t = torch.from_numpy(np.ascontiguousarray(win_q_off, dtype=np.int32)).to(dev, non_blocking=True)
@@ -641,7 +646,8 @@ def prefilter_unified_cuda(
                 except torch.cuda.OutOfMemoryError:
                     replay = None
         run_prefilter = (
-            _CUDA_LIB.parallax_cuda_prefilter_paged if is_paged else _CUDA_LIB.parallax_cuda_prefilter_unified
+            _CUDA_LIB.parallax_cuda_prefilter_paged if is_paged else
+            _default_stream_only(_CUDA_LIB.parallax_cuda_prefilter_unified, dev)
         )
         page_args = (csr_gpu["pages"].data_ptr(), csr_gpu["page_bits"], _stream_cur) if is_paged else ()
         if replay is not None:
@@ -651,7 +657,7 @@ def prefilter_unified_cuda(
             int(W), wq_t.data_ptr(), wo_t.data_ptr(), wl_t.data_ptr(),
             q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
             q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
-            t_gpu["t_offsets"].data_ptr(), tp32.data_ptr(), 1 if has_tb else 0,
+            t_gpu["t_offsets"].data_ptr(), target.data_ptr(), target_format,
             csr_gpu["aa2m11"].data_ptr(),
             csr_gpu["m6_ind"].data_ptr(), csr_gpu["m6_t"].data_ptr(), csr_gpu["m6_p"].data_ptr(),
             csr_gpu["m6s_ind"].data_ptr(), csr_gpu["m6s_t"].data_ptr(), csr_gpu["m6s_p"].data_ptr(),

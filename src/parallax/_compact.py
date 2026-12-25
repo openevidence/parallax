@@ -56,7 +56,65 @@ def rank_hits(survivors, passed, q, ev, bits, maximum, shift):
     return passed[order[_within(query[order], maximum)]]
 
 
-def reverse_scores(si, ti, off, span, strand_sizes, score, force_fp32, joint):
+class Reflections:
+    """One chunk, one block, one set of first-round reverse alignments.
+
+    After a profile update the other strand often did not change. We can
+    reuse its two scores only after checking every input over the *whole*
+    strand and finding exactly the same window in the original encounter
+    list. The scores on the two strands are still maximized per window.
+    """
+    def __init__(self):
+        self.rows = None
+        self.source = None
+
+    def refine(self, src, old, old_alpha, old_bias, new, new_alpha, new_bias):
+        self.source = np.asarray(src, dtype=np.int32)
+        self.same = np.zeros(2 * len(src), dtype=bool)
+        if self.rows is None:
+            return
+        fields = [(old[k], new[k]) for k in ('q_aa', 'q_3di', 'q_3di_prof')]
+        fields.extend(((old_alpha, new_alpha), (old_bias, new_bias)))
+        for qi, original in enumerate(src):
+            for strand in (0, 1):
+                i, j = 2 * original + strand, 2 * qi + strand
+                a = slice(*old['s_offsets'][i:i+2]); b = slice(*new['s_offsets'][j:j+2])
+                self.same[j] = all(np.array_equal(left[a], right[b]) for left, right in fields)
+
+    @staticmethod
+    def _key(query, target):
+        return (query.astype(np.uint64) << np.uint64(32)) | target.astype(np.uint64)
+
+    def run(self, evaluate, fields):
+        si, ti, off, span = fields
+        n = len(si) // 2
+        if self.source is None:
+            result = evaluate(*fields)
+            # Canonical windows are already ordered by query, target and
+            # coordinates. Duplicate target keys are harmless: a lookup
+            # reuses the first matching window or does a fresh evaluation.
+            self.rows = (self._key(si[:n] >> 1, ti[:n]), off, span, result)
+            return result
+        if self.rows is None or not len(self.rows[0]):
+            return evaluate(*fields)
+        keys, pos, length, values = self.rows
+        current = self._key(self.source[si[:n] >> 1], ti[:n])
+        old = np.searchsorted(keys, current).clip(max=len(keys)-1)
+        valid = (keys[old] == current) & (pos[old] == off[:n]) & (length[old] == span[:n])
+        reuse = np.tile(valid, 2) & self.same[si]
+        if not np.any(reuse):
+            return evaluate(*fields)
+        select = np.concatenate((old, old + len(keys)))[reuse]
+        missing = np.flatnonzero(~reuse)
+        fresh = evaluate(*(f[missing] for f in fields))
+        out = tuple(np.empty(len(si), dtype=a.dtype) for a in values)
+        for dst, src, extra in zip(out, values, fresh):
+            dst[reuse] = src[select]
+            dst[missing] = extra
+        return out
+
+
+def reverse_scores(si, ti, off, span, strand_sizes, score, force_fp32, joint, previous=None):
     """Each window belongs to one orbit of two reflected strand coordinates."""
     mirrored = strand_sizes[si] - off - span
     query = si >> 1
@@ -73,12 +131,69 @@ def reverse_scores(si, ti, off, span, strand_sizes, score, force_fp32, joint):
     rev = strand_sizes[strand] - pos - length
     both = np.concatenate((strand, strand + 1))
     twice = np.concatenate((ti[keep], ti[keep]))
-    evo, jnt = score(both, twice, np.concatenate((pos, rev)),
-                     np.concatenate((length, length)), True, force_fp32=force_fp32)
+    fields = both, twice, np.concatenate((pos, rev)), np.tile(length, 2)
+    def evaluate(*f):
+        return score(*f, True, force_fp32=force_fp32)
+    evo, jnt = evaluate(*fields) if previous is None else previous.run(evaluate, fields)
     n = len(keep)
     def pool(values):
         return np.maximum(values[:n], values[n:])[group]
     return pool(evo), pool(jnt) if joint else np.zeros(len(group), dtype=np.float32)
+
+
+def target_frontier(si, target, maximum):
+    """First K distinct targets in the stable window ranking, before traceback.
+
+    Every window of these targets remains eligible, not just its best one.
+    If all their heads have positive paths, no omitted target can enter the
+    top K. An E-value cut removes a suffix per query, so the same argument
+    covers the stricter seed list. Callers replay the tail on a failed proof.
+    """
+    if maximum <= 0 or len(si) <= maximum:
+        return None
+    q = si >> 1
+    boundaries = _starts(q[1:] != q[:-1])
+    if np.diff(np.r_[boundaries, len(q)]).max() <= maximum:
+        return None
+    keys = (q.astype(np.int64) << 32) | target.astype(np.uint32)
+    r = np.argsort(keys, kind='stable')
+    st = _starts(keys[r[1:]] != keys[r[:-1]])
+    heads = r[st]
+    order = np.argsort(heads, kind='stable')
+    front = order[_within(q[heads[order]], maximum)]
+    if len(heads) == len(front):
+        return None
+    good = np.zeros(len(heads), bool)
+    good[front] = True
+    selected = np.empty(len(si), bool)
+    selected[r] = np.repeat(good, np.diff(np.r_[st, len(r)]))
+    return selected, heads[front]
+
+
+def shared_span_trace(cache, channel, fields, trace):
+    """Only within one block and one query profile. The two independent
+    chainings (seed cutoff, output cutoff) can request the same matrix.
+    Store its traceback once, regardless of which window won its chain.
+    """
+    if cache is None:
+        return trace(*fields)
+    matrix = np.column_stack(fields)
+    # Fixed-width integer keys give byte equality, with no digest collisions.
+    keys = matrix.view(np.dtype((np.void, matrix.dtype.itemsize * 4))).reshape(-1)
+    if channel not in cache:
+        tb = trace(*fields)
+        order = np.argsort(keys, kind='stable')
+        cache[channel] = (keys[order], tb[order])
+        return tb
+    old, rows = cache.pop(channel)
+    if not len(old):
+        return trace(*fields)
+    index = np.minimum(len(old) - 1, np.searchsorted(old, keys))
+    missing = old[index] != keys
+    tb = rows[index]
+    if np.any(missing):
+        tb[missing] = trace(*(x[missing] for x in fields))
+    return tb
 
 
 class Windows(NamedTuple):
@@ -235,3 +350,122 @@ def rows(h, c, trace, offset, selected, qdata):
                             'si': si, 'strand': strand, 'ch_j': ch, 'win_off': win_off, 'win_len': win_len,
                             's_qstart': q0, 's_qend': q1})
         yield out
+
+class Chains:
+    """One block's HSPs, grouped by original query, including empty groups.
+
+    Columns are target, strand index, window start/length, channel, trace
+    offset, and the nine unmodified traceback fields. Keep the full E-value
+    and bit score. Expanding a record should not affect the choice of seeds,
+    the order of a tie, or the strand used for a later locus match.
+    """
+    def __init__(self, block, names, lengths, starts, rows, scores):
+        self.block, self.names, self.lengths = block, names, lengths
+        self.starts, self.rows, self.scores = starts, rows, scores
+
+    def __len__(self):
+        return len(self.names)
+
+    def __iter__(self):
+        for qi in range(len(self)):
+            yield self[qi]
+
+    def _span(self, qi):
+        return slice(self.starts[qi], self.starts[qi+1])
+
+    def skip_targets(self, qi, strand, rounds, floor):
+        part = self._span(qi)
+        r = self.rows[part]
+        use = ((r[:, 1] & 1) == strand) & (rounds * self.scores[part, 0] <= floor)
+        return r[use, 0]
+
+    def __getitem__(self, qi):
+        return self.expand(qi)
+
+    def expand(self, qi, below=None):
+        s = self._span(qi)
+        rows, scores = self.rows[s], self.scores[s]
+        if below is not None:
+            keep = scores[:, 0] < below
+            rows = rows[keep]; scores = scores[keep]
+        block = self.block
+        ql, qname = int(self.lengths[qi]), self.names[qi]
+        t = rows[:, 0]
+        lens = block.t_offsets[t+1] - block.t_offsets[t]
+        out = []
+        for r, (ev, bits), sl in zip(rows.tolist(), scores.tolist(), lens.tolist()):
+            loc, si, win_off, win_len, ch, base, a, b, t0, t1, alen, n_id, n_mm, n_go, _ = r
+            q0, q1 = base + a, base + b + 3
+            strand = si & 1
+            qs, qe = (ql - q0, ql + 1 - q1) if strand else (q0 + 1, q1)
+            out.append({'qseqid': qname, 'sseqid': block.names[loc],
+                        'pident': 100.0 * n_id / max(1, alen), 'length': alen,
+                        'mismatch': n_mm, 'gapopen': n_go, 'qstart': qs, 'qend': qe,
+                        'sstart': t0 + 1, 'send': t1 + 1, 'evalue': ev, 'bitscore': bits,
+                        'qlen': ql, 'slen': sl, 'qcovhsp': 100.0 * (q1 - q0) / max(1, ql),
+                        'frames': str((q0 % 3 + 1) * (1 - 2 * strand)),
+                        'g_ti': block.global_t_offset + loc, 'block_id': block.block_id, 'loc_ti': loc,
+                        'si': si, 'strand': strand, 'ch_j': bool(ch), 'win_off': win_off, 'win_len': win_len,
+                        's_qstart': q0, 's_qend': q1})
+        return out
+
+    def write_default(self, path, handle, threshold):
+        """Reuse the default TSV writer with forward, zero-based coordinates."""
+        import os
+        import stat
+        from ._host_arrays import write_blastp_def12_tsv_fast
+        if path is None or str(path) == '-' or str(path).lower().endswith('.gz'):
+            return None
+        try:
+            if not handle.seekable() or not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
+        except (ValueError, AttributeError, OSError):
+            return None
+        i = np.flatnonzero(self.scores[:, 0] <= threshold)
+        if not len(i):
+            return 0
+        q = np.repeat(np.arange(len(self), dtype=np.int32), np.diff(self.starts))
+        e, bits = self.scores.T
+        i = i[np.lexsort((-bits[i], e[i], q[i]))]
+        # Only tied scores require looking up target names. Keep the previous
+        # order for two identically named targets or equivalent HSPs.
+        x, y = i[1:], i[:-1]
+        tied = (q[x] == q[y]) & (e[x] == e[y]) & (bits[x] == bits[y])
+        if np.any(tied):
+            ix = np.flatnonzero(np.r_[False, tied] | np.r_[tied, False])
+            sub = i[ix]
+            names = np.array([self.block.names[t] for t in self.rows[sub, 0].tolist()], dtype=object)
+            i[ix] = sub[np.lexsort((names, -bits[sub], e[sub], q[sub]))]
+        r = self.rows[i]
+        tb = r[:, 6:].copy()
+        rev = r[:, 1] & 1
+        base = r[:, 5].astype(np.int64)
+        back = np.asarray(self.lengths, dtype=np.int64)[q[i]] - 1
+        a, b = base + tb[:, 0], base + tb[:, 1] + 2
+        if np.any(a < 0) or np.any(b > back) or back.max() >= np.iinfo(np.int32).max:
+            return None
+        tb[:, 0] = np.where(rev, back - a, a)
+        tb[:, 1] = np.where(rev, back - b, b)
+        handle.flush()
+        if not write_blastp_def12_tsv_fast(str(path), True, q[i], None, r[:, 0], tb, e[i], bits[i],
+                                          self.names, (self.block.names,)):
+            return None
+        handle.seek(0, 2)
+        return len(i)
+
+
+def chains(h, c, trace, offset, selected, block, qdata):
+    names = qdata['q_names']
+    n = len(selected)
+    r = np.empty((n, 15), dtype=np.int32)
+    scores = np.empty((n, 2), dtype=np.float64)
+    if n:
+        i = c.winners[selected]
+        order = np.lexsort((-h.bits[i], h.ev[i], h.si[i] >> 1))
+        i, s = i[order], selected[order]
+        r[:, 0], r[:, 1], r[:, 2] = h.target[i], h.si[i], h.off[i]
+        r[:, 3], r[:, 4], r[:, 5] = h.span[i], h.joint[i], offset[s]
+        r[:, 6:] = trace[s]
+        scores[:, 0], scores[:, 1] = h.ev[i], h.bits[i]
+    starts = np.searchsorted(r[:, 1] >> 1, np.arange(len(names) + 1)).astype(np.int64)
+    return Chains(block, names, qdata['q_nt_lens'], starts, r, scores)

@@ -315,6 +315,9 @@ class UniversalFoldManifold:
     def _get_dev(self, device: str | torch.device) -> tuple[torch.device, dict]:
         use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
         dev = torch.device(device if use_cuda else "cpu")
+        # 'cuda' and the tensors' 'cuda:N' denote the same active device.
+        if use_cuda and dev.index is None:
+            dev = torch.device('cuda', torch.cuda.current_device())
         key = str(dev)
         if key not in self._dev_tensors:
             self._dev_tensors[key] = {
@@ -400,35 +403,57 @@ class UniversalFoldManifold:
         out_sc = np.full((Nq, k_eff), -1e9, dtype=np.float32) if return_scores else None
         Q_CHUNK = 2048
         T_CHUNK = 32768
-        for qs in range(0, Nq, Q_CHUNK):
-            qe = min(Nq, qs + Q_CHUNK)
-            wq_sub = wq[qs:qe]
-            val_sub = valid[qs:qe]
-            best_s = torch.full((qe - qs, k_eff), -1e9, dtype=torch.float32, device=dev)
-            best_i = torch.zeros((qe - qs, k_eff), dtype=torch.int64, device=dev)
+        # A normalized target block does not depend on a query row. Keep
+        # several running lists in one device-cache budget and rotate the
+        # two loops. GEMM shapes, reduction order, ties and result order are
+        # unchanged, including for the last partial tile.
+        if not k_eff:
+            return (out_all, out_sc) if return_scores else out_all
+        group_rows = Q_CHUNK
+        if dev.type == 'cuda' and Nq > Q_CHUNK:
+            from .dp import _get_cuda_l2_sm
+            with torch.cuda.device(dev):
+                budget = _get_cuda_l2_sm(torch.cuda.current_device())[0]
+            per_row = k_eff * (np.dtype('i8').itemsize + np.dtype('f4').itemsize)
+            group_rows *= max(1, budget // (Q_CHUNK * per_row))
+        for base in range(0, Nq, group_rows):
+            rows = [slice(q, min(Nq, q + Q_CHUNK))
+                    for q in range(base, min(Nq, base + group_rows), Q_CHUNK)]
+            best = [None] * len(rows)
             for s in range(0, N, T_CHUNK):
                 e = min(N, s + T_CHUNK)
                 codes = bg["tpq_u8"][s:e].to(torch.int64)
                 xb = bg["cb_flat"][(codes + bg["m_off"]).reshape(-1)].reshape(e - s, self.dim)
                 wt = self._apply_w_torch(xb, dt) / bg["r_T"][s:e].unsqueeze(1)
-                sc = torch.matmul(wq_sub, wt.T)
+                del codes, xb
                 kc = min(k_eff, e - s)
-                cs, ci = torch.topk(sc, kc, dim=1, largest=True, sorted=False)
-                ci = ci + s
-                if s == 0 and kc == k_eff:
-                    best_s, best_i = cs, ci
-                else:
-                    ms = torch.cat([best_s, cs], dim=1)
-                    mi = torch.cat([best_i, ci], dim=1)
-                    best_s, pos = torch.topk(ms, k_eff, dim=1, largest=True, sorted=False)
-                    best_i = torch.gather(mi, 1, pos)
-            best_s_ord, ord_f = torch.sort(best_s, dim=1, descending=True)
-            best_i = torch.gather(best_i, 1, ord_f)
-            best_i = torch.where(val_sub.unsqueeze(1), best_i, torch.full_like(best_i, -1))
-            out_all[qs:qe] = best_i.cpu().numpy().astype(np.int32)
-            if out_sc is not None:
-                best_s_ord = torch.where(val_sub.unsqueeze(1), best_s_ord, torch.full_like(best_s_ord, -1e9))
-                out_sc[qs:qe] = best_s_ord.cpu().numpy().astype(np.float32)
+                for j, q in enumerate(rows):
+                    sc = torch.matmul(wq[q], wt.T)
+                    cs, ci = torch.topk(sc, kc, dim=1, largest=True, sorted=False)
+                    del sc
+                    ci = ci + s
+                    if not s and kc < k_eff:
+                        shape = (len(cs), k_eff)
+                        best[j] = (torch.full(shape, -1e9, dtype=cs.dtype, device=dev),
+                                   torch.zeros(shape, dtype=ci.dtype, device=dev))
+                    if best[j] is not None:
+                        ms = torch.cat([best[j][0], cs], dim=1)
+                        mi = torch.cat([best[j][1], ci], dim=1)
+                        cs, pos = torch.topk(ms, k_eff, dim=1, largest=True, sorted=False)
+                        ci = torch.gather(mi, 1, pos)
+                        del ms, mi, pos
+                    best[j] = cs, ci
+                    del cs, ci
+                del wt
+            for q, (bs, bi) in zip(rows, best):
+                scores, order = torch.sort(bs, dim=1, descending=True)
+                ids = torch.gather(bi, 1, order)
+                ids.masked_fill_(~valid[q].unsqueeze(1), -1)
+                out_all[q] = ids.cpu().numpy().astype(np.int32)
+                if out_sc is not None:
+                    scores.masked_fill_(~valid[q].unsqueeze(1), -1e9)
+                    out_sc[q] = scores.cpu().numpy()
+            del best, bs, bi, scores, order, ids
         return (out_all, out_sc) if return_scores else out_all
 
     @torch.no_grad()
@@ -463,7 +488,8 @@ class UniversalFoldManifold:
         Uses symmetric W_qtr = c_iso*I + U_r diag(d_r) U_r^T:
           cos(wq, W(x_b)/r_T) = ((W_qtr wq)^T x_b - (W_qtr wq)^T mu_c) / r_T
         When blk_digs=(h0, h1) is provided, boundary ties at 6-decimal quantization are broken
-        strictly by 128-bit target sequence digest (h0, h1) for exact 1b == Nb and shuffle invariance.
+        in one vectorized GPU int64 topk using the block's cached 128-bit (h0, h1) rank array
+        (zero per-row GPU-to-CPU loops; exact 128-bit digest order for all distinct sequences).
         """
         res = self._get_blk(blk, device)
         Nq = int(len(wq_unit_np))
@@ -479,6 +505,20 @@ class UniversalFoldManifold:
         k_eff = min(N, int(top_k))
         use_gpu = (dev.type == "cuda")
 
+        # Cache per-block inverse lexicographic 128-bit digest rank (N - 1 - rank) on device (4 B/target, ~2.2 MB for 558k).
+        # Cleared automatically when ParallaxBlock.release_transient() clears blk._fm_cache.
+        inv_rank_d = None
+        if blk_digs is not None and N < (1 << 31):
+            h0_b, h1_b = blk_digs
+            dig_key = (id(h0_b), id(h1_b), N)
+            if bg.get("dig_key") != dig_key:
+                ord_d = np.lexsort((h1_b, h0_b))
+                inv_r = np.empty(N, dtype=np.int32)
+                inv_r[ord_d] = np.arange(N - 1, -1, -1, dtype=np.int32)
+                bg["dig_inv_rank"] = torch.from_numpy(inv_r).to(dev)
+                bg["dig_key"] = dig_key
+            inv_rank_d = bg["dig_inv_rank"]
+
         wq = torch.from_numpy(np.array(wq_unit_np, dtype=np.float32, copy=True)).to(dev)
         wn = torch.linalg.norm(wq, dim=-1, keepdim=True)
         valid = wn.squeeze(-1) > 1e-6
@@ -488,27 +528,10 @@ class UniversalFoldManifold:
 
         out_all = np.full((Nq, k_eff), -1, dtype=np.int32)
         out_sc = np.full((Nq, k_eff), -1e9, dtype=np.float32) if return_scores else None
-        h0_b = blk_digs[0] if blk_digs is not None else None
-        h1_b = blk_digs[1] if blk_digs is not None else None
 
         t_chunk = min(N, 65_536 if use_gpu else 32_768)
         q_chunk = max(1, min(Nq, (16_000_000 if use_gpu else 8_000_000) // max(1, t_chunk)))
         grp = 16 if (M % 16 == 0) else 15
-
-        def _exact_tiebreak_rows(
-            cand_s_list: list[np.ndarray],
-            cand_i_list: list[np.ndarray],
-            k_need: int,
-        ) -> tuple[np.ndarray, np.ndarray]:
-            sc_c = np.concatenate(cand_s_list)
-            id_c = np.concatenate(cand_i_list)
-            sq_c = np.round(sc_c.astype(np.float64), 6)
-            if h0_b is not None and h1_b is not None:
-                ord_c = np.lexsort((h1_b[id_c], h0_b[id_c], -sq_c))
-            else:
-                ord_c = np.argsort(-sq_c, kind="stable")
-            sel = ord_c[:k_need]
-            return sc_c[sel].astype(np.float32), id_c[sel].astype(np.int64)
 
         for qs in range(0, Nq, q_chunk):
             qe = min(Nq, qs + q_chunk)
@@ -518,85 +541,134 @@ class UniversalFoldManifold:
             bq_sub = b_q_all[qs:qe].unsqueeze(1)
             lut_flat = torch.einsum("qmd,mkd->qmk", vq_sub, cb).contiguous().reshape(bq, M * K_pq)
 
-            best_s = torch.full((bq, k_eff), -1e9, dtype=torch.float32, device=dev)
-            best_i = torch.zeros((bq, k_eff), dtype=torch.int64, device=dev)
-            for s in range(0, N, t_chunk):
-                e = min(N, s + t_chunk)
-                bt = e - s
-                s_raw = _pq_accumulate(lut_flat, tpq_u8[s:e], grp)
-                sc = (s_raw - bq_sub) * inv_r_T[s:e].unsqueeze(0)
-                kc = min(k_eff, bt)
-                cs, ci = torch.topk(sc, kc, dim=1, largest=True, sorted=False)
-                tied_rows_loc: list[int] = []
-                if h0_b is not None:
-                    sc_q = torch.round(sc * 1e6)
-                    thr_q = torch.round(cs.min(dim=1).values * 1e6)
-                    n_ge = (sc_q >= thr_q.unsqueeze(1)).sum(dim=1)
-                    if bool((n_ge > kc).any().item()):
-                        tied_rows_loc = torch.nonzero(n_ge > kc, as_tuple=False).squeeze(1).cpu().tolist()
-                ci_g = ci + s
-                if s == 0 and kc == k_eff and not tied_rows_loc:
-                    best_s, best_i = cs, ci_g
-                else:
-                    if tied_rows_loc:
-                        cs_cpu = cs.cpu().numpy()
-                        ci_cpu = ci_g.cpu().numpy()
-                        for r_l in tied_rows_loc:
-                            thr_v = float(thr_q[r_l].item())
-                            mask_r = (sc_q[r_l] >= thr_v)
-                            idx_r = (torch.nonzero(mask_r, as_tuple=False).squeeze(1) + s).cpu().numpy()
-                            sc_r = sc[r_l, mask_r].cpu().numpy()
-                            s_pick, i_pick = _exact_tiebreak_rows([sc_r], [idx_r], kc)
-                            cs_cpu[r_l] = s_pick
-                            ci_cpu[r_l] = i_pick
-                        cs = torch.from_numpy(cs_cpu).to(dev)
-                        ci_g = torch.from_numpy(ci_cpu).to(dev)
+            if inv_rank_d is not None:
+                best_k = torch.full((bq, k_eff), -(1 << 62), dtype=torch.int64, device=dev)
+                best_s = torch.full((bq, k_eff), -1e9, dtype=torch.float32, device=dev)
+                best_i = torch.zeros((bq, k_eff), dtype=torch.int64, device=dev)
+                for s in range(0, N, t_chunk):
+                    e = min(N, s + t_chunk)
+                    bt = e - s
+                    s_raw = _pq_accumulate(lut_flat, tpq_u8[s:e], grp)
+                    sc = (s_raw - bq_sub) * inv_r_T[s:e].unsqueeze(0)
+                    # Pack (round_half_even(sc * 1e6) << 31) + inv_rank[t] into signed int64:
+                    # because 0 <= inv_rank < 2^31, strict order matches (-round(sc, 6), h0, h1) for all signs of sc!
+                    sc_q = torch.round(sc.to(torch.float64) * 1e6).to(torch.int64)
+                    key = (sc_q << 31) + inv_rank_d[s:e].to(torch.int64).unsqueeze(0)
+                    kc = min(k_eff, bt)
+                    ck, pos = torch.topk(key, kc, dim=1, largest=True, sorted=False)
+                    cs = torch.gather(sc, 1, pos)
+                    ci_g = pos + s
+                    if s == 0 and kc == k_eff:
+                        best_k, best_s, best_i = ck, cs, ci_g
+                    else:
+                        mk = torch.cat([best_k, ck], dim=1)
+                        ms = torch.cat([best_s, cs], dim=1)
+                        mi = torch.cat([best_i, ci_g], dim=1)
+                        best_k, mpos = torch.topk(mk, k_eff, dim=1, largest=True, sorted=False)
+                        best_s = torch.gather(ms, 1, mpos)
+                        best_i = torch.gather(mi, 1, mpos)
+                _, ord_f = torch.sort(best_k, dim=1, descending=True)
+                best_i = torch.gather(best_i, 1, ord_f)
+                best_i.masked_fill_(~val_sub.unsqueeze(1), -1)
+                out_all[qs:qe] = best_i.cpu().numpy().astype(np.int32)
+                if out_sc is not None:
+                    best_s = torch.gather(best_s, 1, ord_f)
+                    best_s.masked_fill_(~val_sub.unsqueeze(1), -1e9)
+                    out_sc[qs:qe] = best_s.cpu().numpy().astype(np.float32)
+            else:
+                best_s = torch.full((bq, k_eff), -1e9, dtype=torch.float32, device=dev)
+                best_i = torch.zeros((bq, k_eff), dtype=torch.int64, device=dev)
+                for s in range(0, N, t_chunk):
+                    e = min(N, s + t_chunk)
+                    bt = e - s
+                    s_raw = _pq_accumulate(lut_flat, tpq_u8[s:e], grp)
+                    sc = (s_raw - bq_sub) * inv_r_T[s:e].unsqueeze(0)
+                    kc = min(k_eff, bt)
+                    cs, ci = torch.topk(sc, kc, dim=1, largest=True, sorted=False)
+                    ci_g = ci + s
                     if s == 0 and kc == k_eff:
                         best_s, best_i = cs, ci_g
                     else:
                         ms = torch.cat([best_s, cs], dim=1)
                         mi = torch.cat([best_i, ci_g], dim=1)
-                        if h0_b is not None:
-                            ms_q = torch.round(ms * 1e6)
-                            mv_k, mpos_k = torch.topk(ms, k_eff, dim=1, largest=True, sorted=False)
-                            mthr_q = torch.round(mv_k.min(dim=1).values * 1e6)
-                            mn_ge = (ms_q >= mthr_q.unsqueeze(1)).sum(dim=1)
-                            if bool((mn_ge > k_eff).any().item()):
-                                m_tied = torch.nonzero(mn_ge > k_eff, as_tuple=False).squeeze(1).cpu().tolist()
-                                best_s_np = mv_k.cpu().numpy()
-                                best_i_np = torch.gather(mi, 1, mpos_k).cpu().numpy()
-                                ms_np = ms.cpu().numpy()
-                                mi_np = mi.cpu().numpy()
-                                for r_l in m_tied:
-                                    s_pick, i_pick = _exact_tiebreak_rows([ms_np[r_l]], [mi_np[r_l]], k_eff)
-                                    best_s_np[r_l] = s_pick
-                                    best_i_np[r_l] = i_pick
-                                best_s = torch.from_numpy(best_s_np).to(dev)
-                                best_i = torch.from_numpy(best_i_np).to(dev)
-                            else:
-                                best_s = mv_k
-                                best_i = torch.gather(mi, 1, mpos_k)
-                        else:
-                            best_s, pos = torch.topk(ms, k_eff, dim=1, largest=True, sorted=False)
-                            best_i = torch.gather(mi, 1, pos)
-
-            bs_np = best_s.cpu().numpy().astype(np.float32)
-            bi_np = best_i.cpu().numpy().astype(np.int32)
-            val_np = val_sub.cpu().numpy()
-            for r_l in range(bq):
-                if not val_np[r_l]:
-                    out_all[qs + r_l] = -1
-                    if out_sc is not None:
-                        out_sc[qs + r_l] = -1e9
-                    continue
-                if h0_b is not None and h1_b is not None:
-                    ord_r = np.lexsort((h1_b[bi_np[r_l]], h0_b[bi_np[r_l]], -np.round(bs_np[r_l].astype(np.float64), 6)))
-                else:
-                    ord_r = np.argsort(-bs_np[r_l], kind="stable")
-                out_all[qs + r_l] = bi_np[r_l, ord_r]
+                        best_s, mpos = torch.topk(ms, k_eff, dim=1, largest=True, sorted=False)
+                        best_i = torch.gather(mi, 1, mpos)
+                best_s, ord_f = torch.sort(best_s, dim=1, descending=True, stable=True)
+                best_i = torch.gather(best_i, 1, ord_f)
+                best_i.masked_fill_(~val_sub.unsqueeze(1), -1)
+                out_all[qs:qe] = best_i.cpu().numpy().astype(np.int32)
                 if out_sc is not None:
-                    out_sc[qs + r_l] = bs_np[r_l, ord_r]
+                    best_s.masked_fill_(~val_sub.unsqueeze(1), -1e9)
+                    out_sc[qs:qe] = best_s.cpu().numpy().astype(np.float32)
         return (out_all, out_sc) if return_scores else out_all
+
+    def _score_sparse_device(self, wq, valid, wt, pair_q, inverse, lengths, target_lengths,
+                             confidence, c_cal, sub_info=None):
+        """Reduce the actual hits on GPU without copying a hidden vector per hit."""
+        from .dp import _CUDA_LIB
+        import ctypes as ct
+        fn = getattr(_CUDA_LIB, 'parallax_cuda_fold_pairs', None)
+        n = len(pair_q)
+        if (fn is None or not wq.is_cuda or wq.shape[-1] % 128 or n == 0 or n >= 2**31
+                or wq.ndim not in (2, 3) or len(wt) >= 2**31 or wt.ndim != 2
+                or wq.shape[-1] != wt.shape[-1] or valid.shape != wq.shape[:-1]
+                or (wq.ndim == 3 and wq.shape[1] != 3) or valid.dtype != torch.bool
+                or wq.dtype != torch.float32 or wt.dtype != torch.float32
+                or any(not t.is_contiguous() or t.device != wq.device for t in (wq, valid, wt))
+                or len(inverse) != n or lengths.shape != (n,) or len(target_lengths) != len(wt)
+                or lengths.dtype != np.int32 or pair_q.shape != (n,) or inverse.shape != (n,)
+                or len(wq) >= 2**31 or pair_q.min() < 0 or pair_q.max() >= len(wq)
+                or inverse.min() < 0 or inverse.max() >= len(wt)
+                or (confidence is not None and confidence.shape != tuple(valid.shape))):
+            return None
+        dev = wq.device
+        def send(a, dt):
+            return torch.from_numpy(np.ascontiguousarray(a, dtype=dt)).to(dev)
+
+        with torch.cuda.device(dev):
+            try:
+                q_off = p_off = w_sub = v_sub = sub_len = sub_cf = None
+                extra = 0
+                if sub_info is not None and len(sub_info.get('sub_pooled', ())):
+                    ids = sub_info['sub_q_idx']
+                    if (wq.ndim != 2 or any(len(sub_info[k]) != len(ids)
+                            for k in ('sub_lens', 'sub_conf', 'sub_pooled'))
+                            or np.any(ids[1:] < ids[:-1]) or ids[0] < 0 or ids[-1] >= len(wq)):
+                        return None
+                    w_sub, v_sub = self.whiten_queries(sub_info['sub_pooled'], dev)
+                    if (w_sub.shape != (len(ids), self.dim) or not w_sub.is_contiguous()
+                            or not v_sub.is_contiguous() or w_sub.dtype != torch.float32):
+                        return None
+                    starts = np.searchsorted(ids, np.arange(len(wq)+1, dtype=np.int32))
+                    offsets = np.empty(n+1, dtype=np.int64)
+                    offsets[0] = 0
+                    np.cumsum(np.diff(starts)[pair_q], dtype=np.int64, out=offsets[1:])
+                    extra = int(offsets[-1])
+                    q_off = send(starts, np.int64)
+                    p_off = send(offsets, np.int64)
+                    sub_len = send(sub_info['sub_lens'], np.float64)
+                    sub_cf = send(sub_info['sub_conf'], np.float64)
+                args = (send(pair_q, np.int32), send(inverse, np.int32), send(lengths, np.int32),
+                        send(target_lengths, np.int64), wq, valid, wt,
+                        send(confidence, np.float64) if confidence is not None else None,
+                        w_sub, v_sub, sub_len, sub_cf, q_off, p_off)
+                dots = torch.empty(n+extra, dtype=torch.float32, device=dev)
+                frames = torch.empty(n, dtype=torch.uint8, device=dev)
+                b = torch.empty(n, dtype=torch.float64, device=dev)
+            except torch.cuda.OutOfMemoryError:
+                return None
+            nu = max(2.05, self.nu_mle)
+            scale = math.sqrt((nu-2.) / nu)
+            a = .5 * nu
+            lb = math.lgamma(a) + math.lgamma(.5) - math.lgamma(a+.5)
+            # argtypes/restype bound once at _CUDA_LIB init in dp.py
+            rc = fn(n, self.dim, 1 if wq.ndim == 2 else 3,
+                    *(a.data_ptr() if a is not None else 0 for a in args),
+                    self.mu_rev_cos, max(1e-8, self.sigma_rev), nu, scale, lb, max(.1, float(c_cal)),
+                    dots.data_ptr(), frames.data_ptr(), b.data_ptr(), torch.cuda.current_stream(dev).cuda_stream)
+            if rc:
+                raise RuntimeError(f'CUDA fold evidence failed with error {rc}')
+            return b.cpu().numpy()
 
     def compute_pair_b_nats_blastp(
         self, pair_q: np.ndarray, pair_t: np.ndarray, pair_q_aa_len: np.ndarray,
@@ -625,6 +697,13 @@ class UniversalFoldManifold:
             xb = bg["cb_flat"][(codes + bg["m_off"]).reshape(-1)].reshape(e - s, self.dim)
             wt_u[s:e] = self._apply_w_torch(xb, dt) / bg["r_T"].index_select(0, uts).unsqueeze(1)
 
+        if dev.type == "cuda":
+            scores = self._score_sparse_device(
+                wq, valid, wt_u, pair_q, inv_np, pair_q_aa_len, np.diff(t_offsets)[ut_np],
+                q_fold_conf, c_cal, sub_info,
+            )
+            if scores is not None:
+                return scores
         cos_g = torch.empty(P, dtype=torch.float32, device=dev)
         P_CHUNK = 262144
         for ps in range(0, P, P_CHUNK):
@@ -716,6 +795,13 @@ class UniversalFoldManifold:
             xb = bg["cb_flat"][(codes + bg["m_off"]).reshape(-1)].reshape(e - s, self.dim)
             wt_u[s:e] = self._apply_w_torch(xb, dt) / bg["r_T"].index_select(0, uts).unsqueeze(1)
 
+        if dev.type == "cuda":
+            scores = self._score_sparse_device(
+                wq, valid, wt_u, pair_wid, inv_np, pair_win_nt_len, np.diff(t_offsets)[ut_np],
+                win_frame_conf, c_cal,
+            )
+            if scores is not None:
+                return scores
         cos_all = np.empty(P, dtype=np.float32)
         best_f = np.zeros(P, dtype=np.int32)
         P_CHUNK = 65536
@@ -772,10 +858,27 @@ def merge_corroborated_channel(
     bonf_3ch: float,
     is_protein: bool,
     edge_corrected_area_fn,
+    *, scratch_bytes=0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate 3rd channel E_{J,corrob} on nom_idx and take exact envelope min(min(E_evo, E_{J,local}), E_{J,corrob})."""
     if len(nom_idx) == 0 or not np.any(b_nats_sub > 0.0):
         return ev_arr, bits_arr, chj_arr
+    # Only a pair's own lengths, scores and calibrated constants enter the
+    # envelope. Keep the twenty simultaneous FP64 temporaries in cache; do
+    # not materialize them for the entire encounter table on the host.
+    budget = scratch_bytes // (20 * np.dtype('f8').itemsize)
+    if 0 < budget < len(nom_idx):
+        out = tuple(np.empty_like(x) for x in (ev_arr, bits_arr, chj_arr))
+        for start in range(0, len(nom_idx), budget):
+            i = slice(start, start+budget)
+            part = merge_corroborated_channel(
+                ev_arr[i], bits_arr[i], chj_arr[i], nom_idx[i], pair_win_len, t_offsets, pair_t, sc_jnt,
+                rev_jnt_s[i], tau_per_pair, lam_3d_ratio[i], b_nats_sub[i], p_areas_c_sub[i],
+                lam_c, K_c, h_j, lam_rj, K_rj, bonf_3ch, is_protein, edge_corrected_area_fn,
+            )
+            for col, values in zip(out, part):
+                col[i] = values
+        return out
     s_pt = pair_t[nom_idx]
     s_tl = (t_offsets[s_pt + 1] - t_offsets[s_pt]).astype(np.float64)
     pwl = pair_win_len[nom_idx].astype(np.float64)

@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.20.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.20.0)
+[![Release](https://img.shields.io/badge/release-v0.21.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.21.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,16 +22,21 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.20.0
+## What's New in v0.21.0
 
-- **Per-Locus Fold-Manifold Seed-Barycenter Retrieval (Pure-Python, Zero C++/CUDA/ABI Changes):** During Pass-2 refinement (`-n 2`), each active query locus computes a smooth-weighted Fisher–Rao whitened seed barycenter on $S^{d-1}$ directly from the target index's `.pxdb` PQ-64 codes (zero extra ProstT5 calls, zero Channel-3 `B_fold` modification) and retrieves its top `2 × SPARSE_TOP_K = 256` manifold neighbors via an exact asymmetric whitened PQ-LUT (`v_q = W_qtr w_q`, `b_q = v_q · mu_c`, zero 1024-dim target decoding) with full 128-bit target sequence digest `(h0, h1)` tie-breaking and `O(B)` block-outer batching on streamed multi-chunk `blastx`.
-- **Large Remote-Homology Gains Across All 6 Structural Suites With Zero Added Decoys:** On paired 3× warm alternating H100 medians vs. v0.19.0, superfamily AUC1 rises on every suite while `DECOY_` counts at both E ≤ 1e-3 and E ≤ 1e-5 stay 100% identical on all 6 suites: CATH40 5% frameshift strict non-self 0.2345 → **0.2728** (+3.83 pp; default 0.2693 → **0.3354**, +6.61 pp, F1 0.7047 → **0.7367**), CATH40 300 bp strict non-self 0.4294 → **0.4594** (+3.00 pp; default 0.4404 → **0.4763**), CATH40 150 bp strict non-self 0.1668 → **0.1793** (+1.25 pp; default 0.1873 → **0.2219**), CATH40 `blastx` full 0.5732 → **0.5976** (+2.44 pp), CATH40 `blastp` 0.6036 → **0.6114** (+0.78 pp), and SCOPe40 2.08 0.6379 → **0.6412** (+0.33 pp).
-- **Zero Null Regressions, Exact `-n 1` & `--fast` Parity, and Flat GPU VRAM:** All 57/57 paired Class-1 and Class-4 null counts (15 depth/repeat/short-read nulls plus all 4 role-swap orders including 34,353-target `cath40_targets_nodecoy`) and all 3 Class-5 structureless sizes are 100% identical to v0.19.0; full-size 68k/30k target-row permutation stays 0/0/0 at E ≤ 1e-3; 7,541-query streamed `blastx` 1b vs. 4b drops E-value drifts from 4 to 1 (max 0.0006 decades); `-e 10` vs. `-e 1e-3` E-value drifts drop from 4/1 to **0/0**; single-pass `-n 1` (300 bp & 150 bp) and `--fast` CPU 4-CDS outputs are 100% SHA-256 bit-identical to v0.19.0; 4-CDS discovery (1,569 / 548 / 541 / 433 of 724) and Dev EVE (0.2578 AUPRC / 0.1867 recall / 5 FP) hold exact parity; peak allocated VRAM stays flat across all 13 GPU workloads (10k × 558k 12.58 == 12.58 GB), and peak host RAM drops slightly (11,133.3 → 11,067.8 MB).
-- **Honest Tradeoffs:** Retrieving up to 256 additional Pass-2 candidates per active locus adds Pass-2 prefilter/DP/E-value work on default `-n 2` runs: 10k × 558k `blastp` warm H100 median rises from 62.19 s to 77.28 s (160.8 → 129.4 q/s), *Sulfolobus* CDS from 67.57 s to 73.39 s, and full-length structural suites by +0.4–1.3 s (while `-n 1` and `--fast` remain unchanged). Wrong-fold hit pairs at E ≤ 1e-3 stay unchanged on short-read/frameshift suites (300 bp 122 == 122, 150 bp 27 == 27, 5% fs 23 == 23) and increase on full-length panels alongside the higher remote-homolog recall (SCOPe40 785 → 804, CATH40 `blastp` 946 → 987, CATH40 `blastx` 794 → 876).
+- **Streamed Two-Pass Search, GPU Fold Evidence & Interval-Certified MGF (`NATIVE ABI 17`, `ARRAYS ABI 6`):** Streams Pass-2 profile tracebacks and reverse-alignment scoring across bounded device tiles, moves sparse fold-manifold cosine evidence onto CUDA, accelerates MGF root solving via an interval-certified log-convex stencil with exact dense replay on any ambiguous pair, and packs target prefilter records into 7×18-bit packets.
+- **Up to 2.25× Faster Non-Encoder Search & -3.1 GB Allocated GPU Memory With TSV-Identical Outputs:** On 10,000q × 558k Swiss-Prot (`-n 2`, 3× warm alternating H100 medians), wall time drops 70.30 → **39.41 s** (**1.78×**, non-encoder 55.55 → **24.66 s**, **2.25×**), host RAM drops 11,067.6 → **7,785.0 MB** (**-3.28 GB**), and allocated GPU memory drops 12.58 → **9.48 GB**. Translated CDS searches run 1.34×–1.65× faster end-to-end (1.58×–1.76× non-encoder) with 1.5–1.6 GB less allocated VRAM, and all 19 paired GPU workloads plus all 4 `--fast` CDS checks are **TSV-identical** to v0.20.0.
+- **Single-Kernel GPU Digest Tie-Breaking & Bounded Streamed Multi-Block RAM:** Replaces per-row CPU tie-breaking in barycenter top-256 lookup with one packed `int64` GPU `torch.topk` over cached 128-bit digest ranks, and flushes streamed multi-block deferred barycenters in bounded 4,096-locus disk-spilled waves (cutting 48,000-read 4-block host RAM from 12,484 to **10,859 MB** with 4,537,793 identical rows).
+- **Critical OpenMP TSV Writer Bug Fix & Threading Hardening:** Fixes a silent row-loss bug in v0.18–v0.20 where constrained OpenMP teams (`OMP_THREAD_LIMIT` or `OMP_DYNAMIC=TRUE`) dropped trailing slices during large 12-column TSV writes (now assigns logical slices with checked `fclose`), and serializes reverse-scoring tails on a single worker thread for Numba `workqueue` fallback safety.
+- **Honest Limits & Exactness Note:** GPU fold-manifold evidence uses warp-striped FP32 accumulation, which can differ from PyTorch's reduction in the last FP64 bits (≤ 1.8e-15 on ~6.7% of pairs) with zero TSV byte changes across all tested inputs. Peak *reserved* GPU memory on 10k × 558k stays unchanged at 24.14 GB (allocated drops 12.58 → 9.48 GB), Dev EVE host RAM rises slightly (7,245.9 → 7,337.5 MB) while speeding up 121.41 → 116.04 s, and `makedb_5k` stays flat (7.81 → 7.84 s).
+
+### Highlights from v0.20.0
+
+- **Per-Locus Fold-Manifold Seed-Barycenter Retrieval:** Raised all 6 structural superfamily AUC1 scores with zero added decoys (5% frameshift strict non-self 0.2345 → 0.2728, default 0.2693 → 0.3354; 300 bp strict 0.4294 → 0.4594; 150 bp strict 0.1668 → 0.1793; CATH40 `blastx` 0.5732 → 0.5976; CATH40 `blastp` 0.6036 → 0.6114; SCOPe40 0.6379 → 0.6412), with full-length wrong-fold pair counts rising alongside recall and strict 5% frameshift wrong-fold pairs 22 → 23 (default 23 == 23).
 
 ### Highlights from v0.19.0
 
-- **Projective Ancestral-Evidence `--fast` Pure-CPU Engine (`libparallax_seqcpu` ABI v8):** 7 projective lines (`FAST_N_SHAPES = 7`), fixed top-128 donor panel (`-k`-invariant), conservative `min(lr1, lr2)` likelihood ratio, 4-CDS discovery 0.5534 (ahead of DIAMOND 2.2.9 `--ultra -F 15` 0.5429 and MMseqs2 0.4901), all 6 structural superfamily AUC1s ahead of DIAMOND `--ultra` and MMseqs2 with 0 strict decoys@1e-5, matched-558,661-protein 33,333-read lead (13,077 vs. 12,589 DIAMOND `--ultra -F 15` at 2.88× less RAM), and tandem-repeat FPs cut 307/198/132 → 4/1/0.
+- **Projective Ancestral-Evidence `--fast` Pure-CPU Engine (`libparallax_seqcpu` ABI v8):** 7 projective lines (`FAST_N_SHAPES = 7`), fixed top-128 donor panel (`-k`-invariant), conservative `min(lr1, lr2)` likelihood ratio, 4-CDS discovery 0.5534 (ahead of DIAMOND 2.2.9 `--ultra -F 15` 0.5429 and MMseqs2 0.4901), all 6 structural superfamily AUC1s ahead of DIAMOND `--ultra` and MMseqs2 (see F1 comparison below) with 0 strict decoys@1e-5, matched-558,661-protein 33,333-read lead (13,077 vs. 12,589 DIAMOND `--ultra -F 15` at 2.88× less RAM), and tandem-repeat FPs cut 307/198/132 → 4/1/0.
 - **Matrix-Only Karlin–Altschul Stationary `pi_0` Local 3Di Compositional Bias (`libparallax_arrays` ABI v5):** Exact `mu_0 = -0.613987`, `alpha_0 = 1.0`, half-width `round(2 * exp(H(pi_0))) = 23` directly from `MAT3DI_NATS`, improving 9 of 10 GPU benchmarks (1 tie) with fewer full-length decoys and 100% SHA-256 backward compatibility on pre-v0.19 `.pxdb` indexes.
 
 ### Highlights from v0.18.0
@@ -49,28 +54,30 @@ pip install parallax-align
 
 ![PARALLAX v0.16.0 Master Benchmarks](figures/fig_master_benchmarks_v0160.png)
 
-Default PARALLAX v0.20.0 vs. v0.19.0 ran on 1× NVIDIA H100 80GB (3× warm alternating medians); `PARALLAX --fast` v0.20.0 is 100% SHA-256 bit-identical to v0.19.0 (0 bytes changed in `fast_cpu.py` or `csrc/`). All paired v0.20.0 receipts are recorded in [benchmarks/v0200_paired_summary.json](benchmarks/v0200_paired_summary.json) (prior v0.19.0 `--fast` and v0.16.0 cross-incumbent tables below are retained for comparison).
+Default PARALLAX v0.21.0 vs. v0.20.0 ran on 1× NVIDIA H100 80GB (3× warm alternating medians); `PARALLAX --fast` v0.21.0 is 100% SHA-256 bit-identical to v0.20.0 and v0.19.0. All paired v0.21.0 receipts are recorded in [benchmarks/v0210_paired_summary.json](benchmarks/v0210_paired_summary.json) (prior v0.19.0 `--fast` and v0.16.0 cross-incumbent tables below are retained for comparison).
 
-### Default Structural Mode: Same-Container Warm Alternating H100 Comparison (v0.19.0 vs. v0.20.0)
+### Default Structural Mode: Same-Container Warm Alternating H100 Comparison (v0.20.0 vs. v0.21.0)
 
-*3× alternating interleaved warm-cache medians (`old, new, new, old, old, new`) on 1× NVIDIA H100 80GB after explicit OS page-cache warmup ([benchmarks/v0200_paired_summary.json](benchmarks/v0200_paired_summary.json)). Short-read and frameshift CATH40 rows report strict non-self (`exclude_self_seeds=True`) SF AUC1 and F1@1e-3 first, with default source-protein-in-DB values in parentheses.*
+*3× alternating interleaved warm-cache medians (`old, new, new, old, old, new`) on 1× NVIDIA H100 80GB after explicit OS page-cache warmup ([benchmarks/v0210_paired_summary.json](benchmarks/v0210_paired_summary.json)). All 18 H100 search outputs (17 main/strict + Dev EVE) are TSV-identical between v0.20.0 and v0.21.0. Short-read and frameshift CATH40 rows report strict non-self SF AUC1 and F1@1e-3 first, with default values in parentheses.*
 
-| Benchmark (1× NVIDIA H100 80GB, warm 3× median) | v0.19.0 Wall / VRAM | **v0.20.0 Wall / VRAM** | VRAM Delta | v0.19.0 SF / F1@1e-3 (or Hits@1e-5) | **v0.20.0 SF / F1@1e-3 (or Hits@1e-5)** |
+| Benchmark (1× NVIDIA H100 80GB, warm 3× median) | v0.20.0 Wall / VRAM | **v0.21.0 Wall / VRAM** | Speedup (Non-Enc) | v0.20.0 SF / F1@1e-3 (or Hits@1e-5) | **v0.21.0 SF / F1@1e-3 (or Hits@1e-5)** |
 |---|---:|---:|---:|---:|---:|
-| **10,000q `blastp` vs. 558k Swiss-Prot** | 62.19 s / 12.58 GB | **77.28 s / 12.58 GB** | +0.00 GB | 160.8 q/s | **129.4 q/s** |
-| **SCOPe40 2.08 `blastp`** (1,000q → 22,422t) | 2.94 s / 7.21 GB | **3.50 s / 7.21 GB** | +0.00 GB | 0.6379 / 0.9248 | **0.6412 / 0.9248** |
-| **CATH40 `blastp`** (1,000q → 68,706t) | 2.82 s / 7.07 GB | **3.19 s / 7.07 GB** | +0.00 GB | 0.6036 / 0.9246 | **0.6114 / 0.9246** |
-| **CATH40 `blastx` Full** (1,000q) | 8.58 s / 7.00 GB | **9.86 s / 7.00 GB** | +0.00 GB | 0.5732 / 0.9253 | **0.5976 / 0.9253** |
-| **CATH40 `blastx` 300 bp** (1,000q) | 6.05 s / 5.06 GB | **6.72 s / 4.99 GB** | -0.07 GB | 0.4294 / 0.8603 *(0.4404 / 0.8633)* | **0.4594 / 0.8603** *(0.4763 / 0.8664)* |
-| **CATH40 `blastx` 150 bp** (1,000q) | 3.24 s / 5.05 GB | **3.93 s / 5.05 GB** | +0.00 GB | 0.1668 / 0.5931 *(0.1873 / 0.5818)* | **0.1793 / 0.5931** *(0.2219 / 0.5964)* |
-| **CATH40 `blastx` ONT 5% fs** (500q) | 4.59 s / 7.24 GB | **5.19 s / 7.24 GB** | +0.00 GB | 0.2345 / 0.6940 *(0.2693 / 0.7047)* | **0.2728 / 0.6940** *(0.3354 / 0.7367)* |
-| ***Sulfolobus* CDS vs. 558k** (2,317q) | 67.57 s / 11.44 GB | **73.39 s / 11.45 GB** | +0.01 GB | 1,569 (0.6772) | **1,569 (0.6772)** |
-| ***Synechocystis* 300 bp vs. 558k** (1,000q) | 11.51 s / 10.46 GB | **12.93 s / 10.46 GB** | +0.00 GB | 548 (0.5480) | **548 (0.5480)** |
-| ***Synechocystis* 5% fs vs. 558k** (1,000q) | 34.30 s / 10.52 GB | **36.01 s / 10.52 GB** | +0.00 GB | 541 (0.5410) | **541 (0.5410)** |
-| ***M. pneumoniae* Code 4 vs. 558k** (724q) | 26.20 s / 10.85 GB | **27.68 s / 10.85 GB** | +0.00 GB | 433 (0.5981) | **433 (0.5981)** |
-| **Dev EVE Contigs** (1,500q → 4,542t) | 113.77 s / 7.48 GB | **113.93 s / 7.48 GB** | +0.00 GB | 0.2578 / 0.1867 / 5 FP | **0.2578 / 0.1867 / 5 FP** |
-| **5,000-Protein `makedb`** | 7.62 s / 7.08 GB | **7.58 s / 7.08 GB** | +0.00 GB | 656.2 seq/s | **659.3 seq/s** |
-| **Peak Host RAM (`VmHWM`)** | 11,133.3 MB | **11,067.8 MB** | -0.6% | — | **-65.5 MB** |
+| **10,000q `blastp` vs. 558k Swiss-Prot** | 70.30 s / 12.58 GB | **39.41 s / 9.48 GB** | **1.78× (2.25×)** | 142.3 q/s | **253.7 q/s** |
+| **10,000q `blastp` (`-n 1`) vs. 558k Swiss-Prot** | 35.55 s / 12.58 GB | **28.20 s / 9.48 GB** | **1.26× (1.53×)** | 281.3 q/s | **354.6 q/s** |
+| **SCOPe40 2.08 `blastp`** (1,000q → 22,422t) | 3.23 s / 7.21 GB | **2.09 s / 7.21 GB** | **1.54× (1.95×)** | 0.6412 / 0.9248 | **0.6412 / 0.9248** |
+| **CATH40 `blastp`** (1,000q → 68,706t) | 3.10 s / 7.07 GB | **1.99 s / 7.07 GB** | **1.56× (1.94×)** | 0.6114 / 0.9246 | **0.6114 / 0.9246** |
+| **CATH40 `blastx` Full** (1,000q) | 9.13 s / 7.00 GB | **6.05 s / 7.00 GB** | **1.51× (1.80×)** | 0.5976 / 0.9253 | **0.5976 / 0.9253** |
+| **CATH40 `blastx` 300 bp** (1,000q) | 6.39 s / 4.99 GB | **5.02 s / 4.99 GB** | **1.27× (1.67×)** | 0.4594 / 0.8603 *(0.4763 / 0.8664)* | **0.4594 / 0.8603** *(0.4763 / 0.8664)* |
+| **CATH40 `blastx` 150 bp** (1,000q) | 3.79 s / 5.05 GB | **3.08 s / 3.74 GB** | **1.23× (1.47×)** | 0.1793 / 0.5931 *(0.2219 / 0.5964)* | **0.1793 / 0.5931** *(0.2219 / 0.5964)* |
+| **CATH40 `blastx` ONT 5% fs** (500q) | 4.96 s / 7.24 GB | **4.29 s / 7.24 GB** | **1.16× (1.40×)** | 0.2728 / 0.6940 *(0.3354 / 0.7367)* | **0.2728 / 0.6940** *(0.3354 / 0.7367)* |
+| ***Sulfolobus* CDS vs. 558k** (2,317q) | 68.17 s / 11.45 GB | **41.24 s / 9.83 GB** | **1.65× (1.76×)** | 1,569 (0.6772) | **1,569 (0.6772)** |
+| ***Synechocystis* 300 bp vs. 558k** (1,000q) | 11.90 s / 10.46 GB | **8.69 s / 8.90 GB** | **1.37× (1.58×)** | 548 (0.5480) | **548 (0.5480)** |
+| ***Synechocystis* 5% fs vs. 558k** (1,000q) | 34.79 s / 10.52 GB | **25.96 s / 9.00 GB** | **1.34× (1.62×)** | 541 (0.5410) | **541 (0.5410)** |
+| ***M. pneumoniae* Code 4 vs. 558k** (724q) | 26.64 s / 10.85 GB | **16.82 s / 9.20 GB** | **1.58× (1.72×)** | 433 (0.5981) | **433 (0.5981)** |
+| **Dev EVE Contigs** (1,500q → 4,542t) | 121.41 s / 7.48 GB | **116.04 s / 7.47 GB** | **1.05× (1.25×)** | 0.2578 / 0.1867 / 5 FP | **0.2578 / 0.1867 / 5 FP** |
+| **5,000-Protein `makedb`** | 7.81 s / 7.08 GB | **7.84 s / 7.07 GB** | 1.00× | 640.4 seq/s | **638.1 seq/s** |
+| **10k Host RAM (`VmHWM`)** | 11,067.6 MB | **7,785.0 MB** | **-29.7%** | — | **-3,282.6 MB** |
+| **Suite Peak Host RAM (`VmHWM`)** | 11,067.6 MB | **8,146.5 MB** | **-26.4%** | — | **-2,921.1 MB** |
 
 ### Fast CPU Mode (`--fast`) 32-Thread CPU Comparison (558k Swiss-Prot, `-e 1e-3 -k 500`, `MALLOC_ARENA_MAX=4`, Zero GPU)
 
@@ -243,7 +250,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.20.0},
+  version = {0.21.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

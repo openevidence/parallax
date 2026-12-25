@@ -1424,11 +1424,56 @@ def compute_evo_prescreen_lam_need(
     return (num / np.asarray(den, dtype=np.float64)) * float(lam_ref)
 
 
+def _screen_on_device(q_gpu, t_gpu, uq, targets, inverse, need, grid, rvq, b62, bg, protein):
+    """Two checkpoints, same libm tables and order of operations as the C++ screen."""
+    import ctypes as ct
+    import torch
+    from .dp import _CUDA_LIB
+    fn = getattr(_CUDA_LIB, 'parallax_cuda_evo_screen', None)
+    if fn is None:
+        return None
+    # argtypes/restype bound once at _CUDA_LIB init in dp.py
+    uq_idx, uq_off, uq_len, inv_q = uq
+    dev = t_gpu['t_aa'].device
+
+    def host_exp(x):
+        return np.fromiter(map(math.exp, x.ravel()), dtype=np.float64, count=x.size).reshape(x.shape)
+
+    eb = host_exp(np.minimum(25., grid[:, None, None] * b62[None, :, :]))
+    bg_mgf = np.zeros((len(grid), 20), dtype=np.float64)
+    for a in range(20):
+        bg_mgf += bg[a] * eb[:, a, :]
+    if rvq is not None:
+        lambdas = (_ACTIVE_MGF_RVQ_LUT[:, None].astype(np.float64) * grid[None, :])[:, :, None, None]
+        er = [host_exp(lambdas * tile) for tile in rvq]
+    else:
+        er = [np.empty(1, dtype=np.float64)] * 4
+    with torch.cuda.device(dev):
+        def send(x):
+            return torch.from_numpy(np.ascontiguousarray(x)).to(dev)
+        args = [send(inv_q), send(inverse), send(uq_idx), send(uq_off), send(uq_len),
+                q_gpu['s_offsets'], q_gpu['q_aa'], send(targets), t_gpu['t_offsets'], t_gpu['t_aa'],
+                t_gpu.get('t_3di'), t_gpu.get('t_rvq')]
+        tables = [send(x) for x in (eb, *er, bg_mgf, bg, grid + 1e-4, need)]
+        pi = torch.empty((len(uq_idx),20), dtype=torch.float64, device=dev)
+        ok = torch.empty(len(uq_idx), dtype=torch.uint8, device=dev)
+        et = torch.empty((len(targets),len(grid),20), dtype=torch.float64, device=dev)
+        keep = torch.empty(len(need), dtype=torch.bool, device=dev)
+        rc = fn(len(need), len(uq_idx), len(targets), len(grid),
+                *(v.data_ptr() if v is not None else 0 for v in args), int(rvq is not None),
+                *(v.data_ptr() for v in tables), 1.0001, int(protein),
+                pi.data_ptr(), ok.data_ptr(), et.data_ptr(), keep.data_ptr(),
+                torch.cuda.current_stream(dev).cuda_stream)
+        if rc:
+            raise RuntimeError(f"CUDA moment screen failed with error {rc}")
+        return keep.cpu().numpy()
+
+
 def prescreen_evo_mgf_survivors(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, lam_need,
     q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
     rvq_cb, b62, aa_bg, is_protein: bool = False,
-    t_3di_flat: np.ndarray | None = None,
+    t_3di_flat: np.ndarray | None = None, *, q_gpu=None, t_gpu=None,
 ) -> np.ndarray:
     """Exact 2-checkpoint convexity pre-screen: returns bool mask of pairs that may satisfy lam_e >= lam_need."""
     P = int(pair_q_idx.shape[0])
@@ -1440,7 +1485,8 @@ def prescreen_evo_mgf_survivors(
     bg64 = np.ascontiguousarray(aa_bg, dtype=np.float64)
     b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
     uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
-    uniq_t, inv_t = np.unique(pair_t_idx, return_inverse=True)
+    from ._host_arrays import fast_unique_int32_inverse
+    uniq_t, inv_t = fast_unique_int32_inverse(pair_t_idx)
     uniq_t64 = np.ascontiguousarray(uniq_t, dtype=np.int64)
     inv_t64 = np.ascontiguousarray(inv_t, dtype=np.int64)
     ln64 = np.ascontiguousarray(lam_need, dtype=np.float64)
@@ -1452,6 +1498,17 @@ def prescreen_evo_mgf_survivors(
     trvq16 = np.ascontiguousarray(t_rvq_flat, dtype=np.uint16) if has_rvq else np.empty(0, dtype=np.uint16)
     rcb32 = np.ascontiguousarray(rvq_cb, dtype=np.float32) if has_rvq else np.zeros((1, 16, 20), dtype=np.float32)
     ck = np.ascontiguousarray(np.array([_LAM_GRID_EVO[24], _LAM_GRID_EVO[30]], dtype=np.float64))
+    if q_gpu is not None and t_gpu is not None:
+        import torch
+        try:
+            gpu = _screen_on_device(
+                q_gpu, t_gpu, (uq_idx, uq_off, uq_len, inv_q64), uniq_t64, inv_t64, ln64,
+                ck, rcb32 if has_rvq else None, b62_f64, bg64, is_protein,
+            )
+            if gpu is not None:
+                return gpu
+        except torch.cuda.OutOfMemoryError:
+            pass  # The original host checkpoint test has the same inputs.
     surv = np.ones(P, dtype=np.uint8)
     t38 = (t_3di_flat if (t_3di_flat is not None and t_3di_flat.dtype == np.uint8 and t_3di_flat.flags.c_contiguous)
            else (np.ascontiguousarray(t_3di_flat, dtype=np.uint8) if t_3di_flat is not None else np.empty(0, dtype=np.uint8)))
@@ -1753,9 +1810,11 @@ _CUDA_MGF_INIT = False
 _CUDA_EVO_MGF_FN = None
 _CUDA_JNT_Q_FN = None
 _CUDA_JNT_T_FN = None
+_CUDA_EVO_GRID = _CUDA_JNT_GRID = None
 
 
 def _init_cuda_mgf():
+    global _CUDA_EVO_GRID, _CUDA_JNT_GRID
     global _CUDA_MGF_INIT, _CUDA_EVO_MGF_FN, _CUDA_JNT_Q_FN, _CUDA_JNT_T_FN
     if _CUDA_MGF_INIT:
         return
@@ -1774,8 +1833,66 @@ def _init_cuda_mgf():
             _CUDA_EVO_MGF_FN = clib.parallax_cuda_evo_mgf
             _CUDA_JNT_Q_FN = clib.parallax_cuda_joint_mgf_query
             _CUDA_JNT_T_FN = clib.parallax_cuda_joint_mgf_tile
+            if hasattr(clib, 'parallax_cuda_evo_mgf_grid') and hasattr(clib, 'parallax_cuda_joint_mgf_tile_grid'):
+                evo = clib.parallax_cuda_evo_mgf_grid
+                jnt = clib.parallax_cuda_joint_mgf_tile_grid
+                evo.argtypes = [*_CUDA_EVO_MGF_FN.argtypes, _D]
+                jnt.argtypes = [*_CUDA_JNT_T_FN.argtypes, _D]
+                evo.restype = jnt.restype = _I
+                _CUDA_EVO_GRID, _CUDA_JNT_GRID = evo, jnt
     except Exception:
         pass
+
+
+def _mgf_stencil(grid, reference, q_gpu, t_gpu, codebook, b62, bg, al=0., m3=None, bg3=None):
+    """Return a certified prefix test and an exact interpolation stencil.
+
+    Before the upper exponent caps bind, each nonnegative mixture, and the
+    joint product, is log-convex. The lower clamp is also log-convex (max
+    with a constant). Two points safely below 1 therefore exclude any first
+    crossing between them. Width affects traffic only: ambiguous or unbracketed
+    pairs are replayed over the complete original grid.
+    """
+    joint = m3 is not None
+    if not (0 <= al <= 1 and np.all(bg >= 0) and (not joint or np.all(bg3 >= 0))):
+        return grid, 0.
+    bound = np.max(np.abs(b62))
+    if codebook is not None:
+        rvq = np.asarray(codebook, dtype=np.float64)
+        bound += np.max(np.abs(_ACTIVE_MGF_RVQ_LUT)) * np.max(np.abs(rvq), axis=(1, 2)).sum()
+    bound *= 1. - al
+    if joint:
+        bound = max(bound, al * max(np.max(np.abs(m3)), 128. / PROF_3DI_SCALE))
+        if not len(q_gpu['q_bias']) or not (float(q_gpu['q_bias'].amin()) >= 0.):
+            return grid, 0.
+    # Two target sums and at most one query sum enter the product. Use
+    # the entire packed lengths as upper bounds, plus the substitution
+    # tables for elementary operations. Allow error on both endpoints and
+    # the omitted value. A loose bound just sends more pairs to replay.
+    n = 2 * len(t_gpu['t_aa']) + len(q_gpu['q_aa']) + 2 * b62.size
+    guard = 4. * n * np.finfo(np.float64).eps
+    if not (bound * grid[-1] < 25. - guard and guard < 1.):
+        return grid, 0.
+    ref = int(np.searchsorted(grid, reference))
+    # Eleven columns fit a single sweep of a 220-thread target block,
+    # including one sentinel. Joint ratios are truncated at 1 *before*
+    # autocorrelation: no root above reference can change the result.
+    width = 220 // b62.shape[-1] - 1
+    end = ref + (1 if joint else width // 2)
+    start = end + 1 - width
+    if not (1 < start < ref < end < len(grid)):
+        return grid, 0.
+    return np.r_[grid[0], grid[start:end + 1]], guard
+
+
+def _replay_mgf(solve, pairs, fixed, grid_fn):
+    """Drop all first-sweep workspaces before the (usually small) replay."""
+    out = solve(*pairs, *fixed, grid_fn=grid_fn)
+    if out is not None and grid_fn is not None:
+        replay = np.flatnonzero(out < 0)
+        if len(replay):
+            out[replay] = solve(*(p[replay] for p in pairs), *fixed, grid_fn=None)
+    return out
 
 
 def solve_yu_altschul_batch_cuda(
@@ -1786,6 +1903,101 @@ def solve_yu_altschul_batch_cuda(
     _init_cuda_mgf()
     if _CUDA_EVO_MGF_FN is None or q_gpu is None or t_gpu is None:
         return None
+    return _replay_mgf(
+        _evo_mgf_batch, (pair_q_idx, pair_t_idx, pair_q_off, pair_q_len),
+        (q_gpu, t_gpu, rvq_cb, b62, aa_bg, lam0, is_protein), _CUDA_EVO_GRID,
+    )
+
+
+class _MomentPairs:
+    """A pair is independent once both of its marginals have been built.
+
+    Group pairs by target slab and restore input order once. On device, the
+    permutation, inverse indices, and output stay resident across all slabs.
+    Host mode copies one slab at a time when device space is constrained.
+    """
+    def __init__(self, dev, windows, targets, width, offsets, order, iq, it, output):
+        self.dev = dev
+        self.windows, self.targets, self.width = windows, targets, width
+        self.offsets, self.order, self.iq, self.it, self.output = offsets, order, iq, it, output
+
+    def __iter__(self):
+        import torch
+        for lo, (a,b) in enumerate(zip(self.offsets[:-1], self.offsets[1:])):
+            t0 = lo * self.width
+            targets = self.targets[t0:t0+self.width]
+            ut = torch.from_numpy(np.ascontiguousarray(targets, dtype=np.int64)).to(self.dev)
+            if isinstance(self.output, np.ndarray):
+                pick = self.order[a:b]
+                iq = torch.from_numpy(self.iq[pick]).to(self.dev)
+                it = torch.from_numpy(self.it[pick] - t0).to(self.dev)
+                dest = torch.empty(len(pick), dtype=torch.float32, device=self.dev)
+                yield t0, ut, iq, it, dest
+                self.output[pick] = dest.cpu().numpy()
+            else:
+                yield t0, ut, self.iq[a:b], self.it[a:b], self.output[a:b]
+
+    def result(self):
+        if isinstance(self.output, np.ndarray):
+            return self.output
+        import torch
+        return torch.empty_like(self.output).scatter_(0, self.order, self.output).cpu().numpy()
+
+
+def _device_moment_pairs(dev, width, q, t, off, length, bits):
+    import torch
+    # Lossless field widths are derived from this batch, never from a limit
+    # on valid sequence lengths. No hash collisions or unstable rank choices.
+    bo, bl = bits
+    def send(x):
+        return torch.as_tensor(np.ascontiguousarray(x), dtype=torch.int64, device=dev)
+    keys = send(q)
+    keys.bitwise_left_shift_(bo).bitwise_or_(send(off))
+    keys.bitwise_left_shift_(bl).bitwise_or_(send(length))
+    unique, iq = torch.unique(keys, return_inverse=True)
+    del keys
+    u = unique.cpu().numpy()
+    windows = ((u >> (bl+bo)).astype(np.int32),
+               ((u >> bl) & ((1 << bo)-1)).astype(np.int32), (u & ((1 << bl)-1)).astype(np.int32))
+    by_t, order = torch.sort(torch.from_numpy(np.ascontiguousarray(t)).to(dev))
+    uniq, it, counts = torch.unique_consecutive(by_t, return_inverse=True, return_counts=True)
+    del by_t
+    bins = counts.cumsum(0)[width-1::width].cpu().tolist()
+    if not bins or bins[-1] != len(q):
+        bins.append(len(q))
+    it.remainder_(width)
+    output = torch.empty(len(q), device=dev, dtype=torch.float32)
+    return _MomentPairs(dev, windows, uniq.cpu().numpy(), width, [0, *bins], order,
+                        iq.index_select(0, order), it, output)
+
+
+def _moment_pairs(dev, width, q, t, off, length):
+    import torch
+    fields = (q, off, length)
+    bits = tuple(int(x.max()).bit_length() for x in fields)
+    # The sort and unique scans use input, output, indices and a temporary
+    # frame for each key. Leave space for the moment tensors on this device.
+    free, _ = torch.cuda.mem_get_info(dev)
+    if (sum(bits) <= 63 and all(x.min() >= 0 for x in fields)
+            and len(q) * 8 * np.dtype('i8').itemsize <= free // 2):
+        try:
+            return _device_moment_pairs(dev, width, q, t, off, length, bits[1:])
+        except torch.cuda.OutOfMemoryError:
+            pass
+    from ._host_arrays import fast_unique_int32_inverse
+    uq, uo, ul, iq = _unique_query_windows(q, off, length)
+    ut, it = fast_unique_int32_inverse(t)
+    idx = it // width
+    order = np.argsort(idx, kind='stable')
+    offsets = np.r_[0, np.cumsum(np.bincount(idx))]
+    return _MomentPairs(dev, (uq,uo,ul), ut, width, offsets, order, iq, it, np.empty(len(q), np.float32))
+
+
+def _evo_mgf_batch(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_gpu: dict, t_gpu: dict, rvq_cb, b62, aa_bg, lam0: float, is_protein: bool = False,
+    *, grid_fn,
+) -> np.ndarray:
     P = int(pair_q_idx.shape[0])
     if P == 0:
         return np.empty(0, dtype=np.float32)
@@ -1795,14 +2007,20 @@ def solve_yu_altschul_batch_cuda(
     b62_f64 = np.ascontiguousarray(b62, dtype=np.float64)
     lam_ref = float(_mgf_root_20x20_exact(bg64, bg64, b62_f64))
     grid = np.ascontiguousarray(_LAM_GRID_EVO, dtype=np.float64)
-    G = len(grid)
     has_rvq = ("t_rvq" in t_gpu) and (len(t_gpu["t_rvq"]) == len(t_gpu["t_aa"])) and (rvq_cb is not None) and (rvq_cb.shape[0] == 4)
 
     # Precompute tiny L2-resident exp tables on CPU (~0.05 ms) and upload once (~450 KB)!
+    guard = 0.
+    if grid_fn is not None and lam0 > 0.:
+        grid, guard = _mgf_stencil(
+            grid, lam_ref, q_gpu, t_gpu, rvq_cb if has_rvq else None, b62_f64, bg64,
+        )
+    launch = grid_fn if guard else _CUDA_EVO_MGF_FN
+    extra = (guard,) if guard else ()
+    G = len(grid)
     Eb = np.exp(np.minimum(25.0, grid[:, None, None] * b62_f64[None, :, :]))  # (G, 20_ta, 20_a)
     bg_mgf = np.einsum("b,gba->ga", bg64, Eb)
     with torch.cuda.device(dev):
-        torch.cuda.empty_cache()
         stream = torch.cuda.current_stream(dev).cuda_stream
         Eb_d = torch.from_numpy(np.ascontiguousarray(Eb)).to(dev)
         bg_mgf_d = torch.from_numpy(np.ascontiguousarray(bg_mgf)).to(dev)
@@ -1815,7 +2033,8 @@ def solve_yu_altschul_batch_cuda(
         else:
             Er = [torch.empty(1, dtype=torch.float64, device=dev) for _ in range(4)]
 
-        uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
+        layout = _moment_pairs(dev, 16384, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len)
+        uq_idx, uq_off, uq_len = layout.windows
         UQ = len(uq_idx)
         uq_idx_d = torch.from_numpy(uq_idx).to(dev)
         uq_off_d = torch.from_numpy(uq_off).to(dev)
@@ -1823,19 +2042,10 @@ def solve_yu_altschul_batch_cuda(
         PI_Q_d = torch.empty((UQ, 20), dtype=torch.float64, device=dev)
         Q_OK_d = torch.empty(UQ, dtype=torch.uint8, device=dev)
 
-        from ._host_arrays import fast_unique_int32_inverse
-        uniq_t, inv_t = fast_unique_int32_inverse(pair_t_idx)
-        UT_all = len(uniq_t)
-        UT_CHUNK = 16384
-        out = np.empty(P, dtype=np.float32)
-        if UT_all <= UT_CHUNK:
-            ut_d = torch.from_numpy(np.ascontiguousarray(uniq_t, dtype=np.int64)).to(dev)
-            iq_d = torch.from_numpy(inv_q64).to(dev)
-            it_d = torch.from_numpy(np.ascontiguousarray(inv_t, dtype=np.int64)).to(dev)
-            E_T_d = torch.empty((UT_all, G, 20), dtype=torch.float64, device=dev)
-            out_d = torch.empty(P, dtype=torch.float32, device=dev)
-            rc = _CUDA_EVO_MGF_FN(
-                P, UQ, UT_all, G, iq_d.data_ptr(), it_d.data_ptr(),
+        for t0, ut_d, iq_d, it_d, out_d in layout:
+            E_T_d = torch.empty((len(ut_d), G, 20), dtype=torch.float64, device=dev)
+            rc = launch(
+                len(out_d), UQ, len(ut_d), G, iq_d.data_ptr(), it_d.data_ptr(),
                 uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
                 q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(),
                 ut_d.data_ptr(), t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(),
@@ -1844,45 +2054,12 @@ def solve_yu_altschul_batch_cuda(
                 Eb_d.data_ptr(), Er[0].data_ptr(), Er[1].data_ptr(), Er[2].data_ptr(), Er[3].data_ptr(),
                 bg_mgf_d.data_ptr(), aa_bg_d.data_ptr(), grid_d.data_ptr(),
                 float(lam_ref), float(lam0), int(bool(is_protein)),
-                PI_Q_d.data_ptr(), Q_OK_d.data_ptr(), E_T_d.data_ptr(), out_d.data_ptr(), stream,
+                PI_Q_d.data_ptr(), Q_OK_d.data_ptr(), E_T_d.data_ptr(), out_d.data_ptr(), stream, *extra,
             )
             if rc != 0:
                 raise RuntimeError(f"parallax_cuda_evo_mgf failed: {rc}")
-            out[:] = out_d.cpu().numpy()
-        else:
-            # Tile unique targets in chunks of 32,768 (~230 MB VRAM peak!)
-            bins = inv_t // UT_CHUNK
-            order = np.argsort(bins, kind="stable")
-            bs = bins[order]
-            bnds = np.r_[0, np.flatnonzero(bs[1:] != bs[:-1]) + 1, P]
-            for a0, b0 in zip(bnds[:-1], bnds[1:]):
-                tk = order[a0:b0]
-                bi = int(bs[a0])
-                t0 = bi * UT_CHUNK
-                t1 = min(UT_all, t0 + UT_CHUNK)
-                ut_d = torch.from_numpy(np.ascontiguousarray(uniq_t[t0:t1], dtype=np.int64)).to(dev)
-                iq_d = torch.from_numpy(np.ascontiguousarray(inv_q64[tk], dtype=np.int64)).to(dev)
-                it_d = torch.from_numpy(np.ascontiguousarray(inv_t[tk] - t0, dtype=np.int64)).to(dev)
-                E_T_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
-                out_d = torch.empty(len(tk), dtype=torch.float32, device=dev)
-                rc = _CUDA_EVO_MGF_FN(
-                    len(tk), UQ, t1 - t0, G, iq_d.data_ptr(), it_d.data_ptr(),
-                    uq_idx_d.data_ptr(), uq_off_d.data_ptr(), uq_len_d.data_ptr(),
-                    q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(),
-                    ut_d.data_ptr(), t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(),
-                    t_gpu["t_3di"].data_ptr() if ("t_3di" in t_gpu and len(t_gpu["t_3di"]) == len(t_gpu["t_aa"])) else 0,
-                    t_gpu["t_rvq"].data_ptr() if has_rvq else 0, int(has_rvq),
-                    Eb_d.data_ptr(), Er[0].data_ptr(), Er[1].data_ptr(), Er[2].data_ptr(), Er[3].data_ptr(),
-                    bg_mgf_d.data_ptr(), aa_bg_d.data_ptr(), grid_d.data_ptr(),
-                    float(lam_ref), float(lam0), int(bool(is_protein)),
-                    PI_Q_d.data_ptr(), Q_OK_d.data_ptr(), E_T_d.data_ptr(), out_d.data_ptr(), stream,
-                )
-                if rc != 0:
-                    raise RuntimeError(f"parallax_cuda_evo_mgf tile failed: {rc}")
-                out[tk] = out_d.cpu().numpy()
-                del E_T_d, out_d
-        torch.cuda.empty_cache()
-    return out
+            del E_T_d
+        return layout.result()
 
 
 def solve_joint_product_mgf_ya_cuda(
@@ -1895,6 +2072,20 @@ def solve_joint_product_mgf_ya_cuda(
     _init_cuda_mgf()
     if _CUDA_JNT_Q_FN is None or _CUDA_JNT_T_FN is None or q_gpu is None or t_gpu is None:
         return None
+    return _replay_mgf(
+        _joint_mgf_batch, (pair_q_idx, pair_t_idx, pair_q_off, pair_q_len),
+        (q_offsets_cpu, t_offsets_cpu, q_gpu, t_gpu, rvq_cb, b62, m3di, aa_bg_f64, bg3_f64,
+         is_protein, w_3di), _CUDA_JNT_GRID,
+    )
+
+
+def _joint_mgf_batch(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_offsets_cpu, t_offsets_cpu,
+    q_gpu: dict, t_gpu: dict, rvq_cb, b62, m3di, aa_bg_f64, bg3_f64,
+    is_protein: bool = False, w_3di: float | None = None,
+    *, grid_fn,
+) -> np.ndarray:
     P = int(pair_q_idx.shape[0])
     if P == 0:
         return np.empty(0, dtype=np.float32)
@@ -1908,11 +2099,18 @@ def solve_joint_product_mgf_ya_cuda(
     m3_f64 = np.ascontiguousarray(m3di, dtype=np.float64)
     lam_ref = float(_product_mgf_root(bg64, bg64, b62_f64, bg3, bg3, m3_f64, al))
     grid = np.ascontiguousarray(_LAM_GRID_JNT, dtype=np.float64)
-    G = len(grid)
     has_prof = ("q_3di_prof" in q_gpu) and (len(q_gpu["q_3di_prof"]) == len(q_gpu["q_aa"]))
     has_rvq = ("t_rvq" in t_gpu) and (len(t_gpu["t_rvq"]) == len(t_gpu["t_aa"])) and (rvq_cb is not None) and (rvq_cb.shape[0] == 4)
     has_tb = ("t_bias" in t_gpu) and (len(t_gpu["t_bias"]) == len(t_gpu["t_3di"]))
 
+    guard = 0.
+    if grid_fn is not None:
+        grid, guard = _mgf_stencil(
+            grid, lam_ref, q_gpu, t_gpu, rvq_cb if has_rvq else None, b62_f64, bg64, al, m3_f64, bg3,
+        )
+    launch = grid_fn if guard else _CUDA_JNT_T_FN
+    extra = (guard,) if guard else ()
+    G = len(grid)
     Eb = np.exp(np.minimum(25.0, (om * grid)[:, None, None] * b62_f64[None, :, :]))
     bg_aa = np.einsum("b,gba->ga", bg64, Eb)
     Em3 = np.exp(np.minimum(25.0, (al * grid)[:, None, None] * m3_f64[None, :, :]))
@@ -1920,13 +2118,14 @@ def solve_joint_product_mgf_ya_cuda(
     Eqprof = np.exp((al * grid)[:, None] * (np.arange(-128, 128, dtype=np.float64)[None, :] / PROF_3DI_SCALE))
     Etb = np.exp(np.clip(-0.5 * (al * grid)[:, None] * (np.arange(256, dtype=np.float64)[None, :] * 0.02), -25.0, 25.0))
 
-    uq_idx, uq_off, uq_len, inv_q64 = _unique_query_windows(pair_q_idx, pair_q_off, pair_q_len)
+    with torch.cuda.device(dev):
+        layout = _moment_pairs(dev, 8192, pair_q_idx, pair_t_idx, pair_q_off, pair_q_len)
+    uq_idx, uq_off, uq_len = layout.windows
     UQ = len(uq_idx)
     step = 1 if is_protein else 3
     q_nres = ((uq_len + step - 1) // step).astype(np.int32) if step > 1 else uq_len.astype(np.int32)
     q_starts = (q_offsets_cpu[uq_idx] + uq_off).astype(np.int64)
-    from ._host_arrays import fast_unique_int32_inverse
-    uniq_t, inv_t = fast_unique_int32_inverse(pair_t_idx)
+    uniq_t = layout.targets
     UT_all = len(uniq_t)
     t_lens_all = (t_offsets_cpu[uniq_t + 1] - t_offsets_cpu[uniq_t]).astype(np.int32)
     max_n = int(min(int(q_nres.max()) if UQ else 1, int(t_lens_all.max()) if UT_all else 1))
@@ -1976,30 +2175,17 @@ def solve_joint_product_mgf_ya_cuda(
         if rc != 0:
             raise RuntimeError(f"parallax_cuda_joint_mgf_query failed: {rc}")
 
-        UT_CHUNK = 8192
-        out = np.empty(P, dtype=np.float32)
-        bins = inv_t // UT_CHUNK
-        order = np.argsort(bins, kind="stable") if UT_all > UT_CHUNK else np.arange(P)
-        bs = bins[order] if UT_all > UT_CHUNK else np.zeros(P, dtype=np.int64)
-        bnds = np.r_[0, np.flatnonzero(bs[1:] != bs[:-1]) + 1, P] if UT_all > UT_CHUNK else np.array([0, P])
-        for a0, b0 in zip(bnds[:-1], bnds[1:]):
-            tk = order[a0:b0]
-            bi = int(bs[a0])
-            t0 = bi * UT_CHUNK
-            t1 = min(UT_all, t0 + UT_CHUNK)
+        for t0, ut_d, iq_d, it_d, out_d in layout:
+            t1 = t0 + len(ut_d)
             ut_sub = uniq_t[t0:t1]
-            ut_d = torch.from_numpy(np.ascontiguousarray(ut_sub, dtype=np.int64)).to(dev)
             ts_d = torch.from_numpy(np.ascontiguousarray(t_offsets_cpu[ut_sub], dtype=np.int64)).to(dev)
             tl_d = torch.from_numpy(np.ascontiguousarray(t_lens_all[t0:t1], dtype=np.int32)).to(dev)
-            iq_d = torch.from_numpy(np.ascontiguousarray(inv_q64[tk], dtype=np.int64)).to(dev)
-            it_d = torch.from_numpy(np.ascontiguousarray(inv_t[tk] - t0, dtype=np.int64)).to(dev)
             E_Ta_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
             P_T3_d = torch.empty((t1 - t0, G, 20), dtype=torch.float64, device=dev)
             RT_d = torch.empty((t1 - t0, kmax), dtype=torch.float64, device=dev)
-            tmp_y3_d = torch.empty(len(tk), dtype=torch.float32, device=dev)
-            out_d = torch.empty(len(tk), dtype=torch.float32, device=dev)
-            rc = _CUDA_JNT_T_FN(
-                len(tk), t1 - t0, G, int(kmax), iq_d.data_ptr(), it_d.data_ptr(),
+            tmp_y3_d = torch.empty(len(out_d), dtype=torch.float32, device=dev)
+            rc = launch(
+                len(out_d), t1 - t0, G, int(kmax), iq_d.data_ptr(), it_d.data_ptr(),
                 PI_Q_d.data_ptr(), E_Q3_d.data_ptr(), Q_OK_d.data_ptr(),
                 q_nres_d.data_ptr(), RQ_d.data_ptr(),
                 ut_d.data_ptr(), t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(),
@@ -2009,11 +2195,9 @@ def solve_joint_product_mgf_ya_cuda(
                 Etb_d.data_ptr(), bg_aa_d.data_ptr(), bg3_d.data_ptr(), grid_d.data_ptr(),
                 float(lam_ref),
                 E_Ta_d.data_ptr(), P_T3_d.data_ptr(), ts_d.data_ptr(), tl_d.data_ptr(),
-                RT_d.data_ptr(), tmp_y3_d.data_ptr(), out_d.data_ptr(), stream,
+                RT_d.data_ptr(), tmp_y3_d.data_ptr(), out_d.data_ptr(), stream, *extra,
             )
             if rc != 0:
                 raise RuntimeError(f"parallax_cuda_joint_mgf_tile failed: {rc}")
-            out[tk] = out_d.cpu().numpy()
-            del E_Ta_d, P_T3_d, RT_d, tmp_y3_d, out_d
-        torch.cuda.empty_cache()
-    return out
+            del E_Ta_d, P_T3_d, RT_d, tmp_y3_d
+        return layout.result()

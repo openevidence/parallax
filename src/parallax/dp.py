@@ -11,6 +11,7 @@ import math
 from .tables import PROF_3DI_SCALE
 import ctypes
 from pathlib import Path
+from typing import NamedTuple
 import numpy as np
 
 _TCONF_SQRT_LUT = np.array([1.0, 0.0, 0.40824829, 0.57735027, 0.70710678, 0.81649658, 0.91287093, 1.0], dtype=np.float32)
@@ -699,6 +700,22 @@ if _cand_cu is not None:
                     ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64, ctypes.c_void_p,
                 ]
                 _intervals.restype = ctypes.c_int
+            if hasattr(_CUDA_LIB, "parallax_cuda_fold_pairs"):
+                _fp_fn = _CUDA_LIB.parallax_cuda_fold_pairs
+                _fp_fn.argtypes = [ctypes.c_int64, ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 14 + [ctypes.c_double] * 6 + [ctypes.c_void_p] * 4
+                _fp_fn.restype = ctypes.c_int
+            if hasattr(_CUDA_LIB, "parallax_cuda_pack_profile"):
+                _pp_fn = _CUDA_LIB.parallax_cuda_pack_profile
+                _pp_fn.argtypes = [ctypes.c_int32] + [ctypes.c_void_p] * 16
+                _pp_fn.restype = ctypes.c_int32
+            if hasattr(_CUDA_LIB, "parallax_cuda_evo_screen"):
+                _es_fn = _CUDA_LIB.parallax_cuda_evo_screen
+                _es_fn.argtypes = (
+                    [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32]
+                    + [ctypes.c_void_p] * 12 + [ctypes.c_int32] + [ctypes.c_void_p] * 9
+                    + [ctypes.c_double, ctypes.c_int32] + [ctypes.c_void_p] * 5
+                )
+                _es_fn.restype = ctypes.c_int32
     except (OSError, AttributeError):
         _CUDA_LIB = None
 
@@ -863,7 +880,7 @@ def set_rvq_conf_lut(lut8: np.ndarray | None, device=None) -> np.ndarray:
         key = tuple(float(x) for x in arr)
         if _CUDA_RVQ_LUT_KEY.get(dev_idx) != key:
             with torch.cuda.device(dev_idx):
-                rc = _CUDA_LIB.parallax_cuda_set_rvq_conf_lut(arr.ctypes.data)
+                rc = _default_stream_only(_CUDA_LIB.parallax_cuda_set_rvq_conf_lut, dev_idx)(arr.ctypes.data)
             if rc != 0:
                 raise RuntimeError(f"CUDA rvq_conf_lut upload failed with error {rc}")
             _CUDA_RVQ_LUT_KEY[dev_idx] = key
@@ -882,7 +899,8 @@ def _ensure_cuda_tables(rvq_cb: np.ndarray, b62: np.ndarray, m3di: np.ndarray, d
     rvq_T = np.ascontiguousarray(rvq_cb.reshape(64, 20).T, dtype=np.float32)
     b62_T = np.ascontiguousarray(b62.T, dtype=np.float32)
     m3d_c = np.ascontiguousarray(m3di, dtype=np.float32)
-    rc = _CUDA_LIB.parallax_cuda_upload_tables(rvq_T.ctypes.data, b62_T.ctypes.data, m3d_c.ctypes.data)
+    upload = _default_stream_only(_CUDA_LIB.parallax_cuda_upload_tables, dev_idx)
+    rc = upload(rvq_T.ctypes.data, b62_T.ctypes.data, m3d_c.ctypes.data)
     if rc != 0:
         raise RuntimeError(f"CUDA constant-table upload failed with error {rc}")
     _CUDA_TABLES_KEY[dev_idx] = key
@@ -907,6 +925,71 @@ def _get_cuda_l2_sm(dev_idx: int) -> tuple[int, int]:
 
 def _get_cuda_cursor(dev_idx: int, dev) -> torch.Tensor:
     return torch.zeros(1, dtype=torch.int32, device=dev)
+
+
+def _default_stream_only(fn, device):
+    """Order a legacy CUDA entry point between its producer and consumer.
+
+    These entry points enqueue work on stream zero. Other kernels accept the
+    current stream as an argument. A permutation or output scatter on a
+    nonblocking stream is not implicitly synchronized with legacy work.
+    """
+    stream = torch.cuda.current_stream(device)
+    if stream.cuda_stream == 0:
+        return fn
+    default = torch.cuda.default_stream(device)
+
+    def ordered(*args):
+        default.wait_stream(stream)
+        try:
+            return fn(*args)
+        finally:
+            stream.wait_stream(default)
+
+    return ordered
+
+
+def _score_plan(fields, offsets, transpose):
+    """Order independent matrices by solver, border storage, then work.
+
+    The two most significant bits distinguish three disjoint classes.
+    The remaining 62 suffice for the product of two signed int32 lengths.
+    A permutation changes neither arithmetic nor the order returned.
+    """
+    pq, pt, po, pl = fields
+    idx = pt.long()
+    lt = offsets.index_select(0, idx + 1) - offsets.index_select(0, idx)
+    del idx
+    cta = lt > 4096
+    crosses = (pl > 9 * 32) & ~cta if transpose else torch.zeros_like(cta)
+    wide = crosses & (lt > 1024)
+    narrow = ~(wide | cta)
+    params = torch.stack((narrow.sum(), wide.sum(),
+                          torch.where(crosses & narrow, lt, 0).amax(),
+                          torch.where(wide, lt, 0).amax(), torch.where(cta, pl, 0).amax() if transpose else pl.amax()))
+    work = lt * pl
+    work.add_(narrow, alpha=1 << 62).add_(cta, alpha=-(1 << 62))
+    del lt, cta, wide, narrow, crosses
+    order = torch.argsort(work, descending=True, stable=True)
+    a, b, nx, wx, nq = params.tolist()
+    layout = [(0, a, False, nx), (a, a+b, False, wx), (a+b, len(pl), True, 0)]
+    return order, [(start, end, big, max(16, nq + 4) if big or not transpose else max(1, nt))
+                   for start, end, big, nt in layout if end > start]
+
+
+def _score_plan_host(fields, offsets, transpose):
+    _, pt, _, pl = fields
+    lt = offsets[pt + 1] - offsets[pt]
+    cta = lt > 4096
+    crosses = (pl > 9 * 32) & ~cta if transpose else np.zeros_like(cta)
+    wide = crosses & (lt > 1024)
+    cells = pl * lt
+    for mask, big in ((~(wide | cta), False), (wide, False), (cta, True)):
+        rows = np.flatnonzero(mask)
+        if len(rows):
+            extent = (int(lt[mask & crosses].max(initial=1)) if transpose and not big
+                      else max(16, int(pl[rows].max()) + 4))
+            yield rows[np.argsort(-cells[rows], kind='stable')], big, extent
 
 
 def fsw3_dual_score_batch_cuda(
@@ -935,78 +1018,66 @@ def fsw3_dual_score_batch_cuda(
     po_np = np.ascontiguousarray(pair_q_off, dtype=np.int32)
     pl_np = np.ascontiguousarray(pair_q_len, dtype=np.int32)
 
-    if t_offsets_cpu is None and cpu_arrays is not None:
-        t_offsets_cpu = cpu_arrays.get("t_offsets")
-    if t_offsets_cpu is None:
-        t_offsets_cpu = t_gpu["t_offsets"].cpu().numpy()
-    lt_np = (t_offsets_cpu[pt_np + 1] - t_offsets_cpu[pt_np]).astype(np.int64)
-    cells = pl_np.astype(np.int64) * lt_np
-
     tb_ptr = t_gpu["t_bias"].data_ptr() if (t_gpu["t_bias"] is not None and t_gpu["t_bias"].numel() > 0) else 0
     qp_t = q_gpu.get("q_3di_prof")
     qp_ptr = qp_t.data_ptr() if (qp_t is not None and qp_t.numel() > 0) else 0
 
-    out_e = np.empty(P, dtype=np.float32)
-    out_j = np.empty(P, dtype=np.float32) if compute_jnt else np.zeros(P, dtype=np.float32)
-
     if not (go >= ge and g_oj >= g_ej):
         raise ValueError(f"CUDA affine gap scan requires go >= ge (got evo=({go},{ge}), joint=({g_oj},{g_ej}))")
-    # Dispatch long targets (>4096 AA) to 1024-thread cooperative CTA kernel
-    cta_mask = lt_np > 4096
+    # Only the host fallback needs a host copy of target offsets. For
+    # large batches the matrix labels and permutation stay on the device.
     _can_tr = (hasattr(_CUDA_LIB, "parallax_cuda_fsw3_transposed")
                and q_stride in (1, 3) and min(ge, g_ej, fs, f_sj) >= 0 and stop_pen <= 0 and qp_ptr % 4 == 0)
-    # Prevent a single rare giant target (e.g. 35k-AA Titin) from shrinking transposed-wavefront SM occupancy
-    # on short-query batches (e.g. 300-nt blastx where pl=298 > 288): route only crossing pairs with lt > 1024 to stock fsw3_dual!
-    _warp_mask = ~cta_mask
-    if _can_tr:
-        _long_t_cross = _warp_mask & (pl_np > 9 * 32) & (lt_np > 1024)
-        if _long_t_cross.any():
-            _sub_plans = ((False, _warp_mask & ~_long_t_cross, True), (False, _long_t_cross, False), (True, cta_mask, False))
-        else:
-            _sub_plans = ((False, _warp_mask, True), (True, cta_mask, False))
+    fields = pq_np, pt_np, po_np, pl_np
+    def send(x):
+        return torch.from_numpy(x).to(dev, non_blocking=True)
+    resident = None
+    if P >= 65536:
+        try:
+            device_fields = tuple(map(send, fields))
+            perm, slabs = _score_plan(device_fields, t_gpu['t_offsets'], _can_tr)
+            resident = (device_fields, perm)
+        except torch.cuda.OutOfMemoryError:
+            device_fields = None
+    if resident is not None:
+        plans = ((perm[a:b], big, extent) for a, b, big, extent in slabs)
+        oe_all = torch.empty(P, dtype=torch.float32, device=dev)
+        oj_all = torch.empty_like(oe_all) if compute_jnt else None
     else:
-        _sub_plans = ((False, _warp_mask, False), (True, cta_mask, False))
-
-    for use_cta, mask, use_transpose in _sub_plans:
-        idx_sub = np.nonzero(mask)[0]
-        Ps = len(idx_sub)
-        if Ps == 0:
-            continue
-        if Ps >= 65536:
-            idx_g = torch.from_numpy(idx_sub).to(dev, dtype=torch.int64, non_blocking=True)
-            ord_loc = torch.argsort(torch.from_numpy(cells[idx_sub]).to(dev, non_blocking=True), descending=True, stable=True)
-            ord_g = idx_g.index_select(0, ord_loc)
-            order = None
-            pq_s = torch.from_numpy(pq_np).to(dev, non_blocking=True).index_select(0, ord_g)
-            pt_s = torch.from_numpy(pt_np).to(dev, non_blocking=True).index_select(0, ord_g)
-            po_s = torch.from_numpy(po_np).to(dev, non_blocking=True).index_select(0, ord_g)
-            pl_s = torch.from_numpy(pl_np).to(dev, non_blocking=True).index_select(0, ord_g)
-            max_lq = max(16, int(pl_np[idx_sub].max()) + 4)
+        if t_offsets_cpu is None and cpu_arrays is not None:
+            t_offsets_cpu = cpu_arrays.get('t_offsets')
+        if t_offsets_cpu is None:
+            t_offsets_cpu = t_gpu['t_offsets'].cpu().numpy()
+        plans = _score_plan_host(fields, t_offsets_cpu, _can_tr)
+        out_e = np.empty(P, dtype=np.float32)
+        if compute_jnt:
+            out_j = np.empty_like(out_e)
+    for order, use_cta, max_lq in plans:
+        use_transpose = _can_tr and not use_cta
+        Ps = len(order)
+        if resident is not None:
+            pq_s, pt_s, po_s, pl_s = (x.index_select(0, order) for x in device_fields)
         else:
-            ord_g = None
-            order = idx_sub[np.argsort(-cells[idx_sub], kind="mergesort")]
-            pq_s = torch.from_numpy(pq_np[order]).to(dev, non_blocking=True)
-            pt_s = torch.from_numpy(pt_np[order]).to(dev, non_blocking=True)
-            po_s = torch.from_numpy(po_np[order]).to(dev, non_blocking=True)
-            pl_s = torch.from_numpy(pl_np[order]).to(dev, non_blocking=True)
-            max_lq = max(16, int(pl_np[order].max()) + 4)
+            pq_s, pt_s, po_s, pl_s = (send(x[order]) for x in fields)
         if use_cta:
             n_blocks = min(sm_count * 2, Ps)
             bnd_buf = torch.empty((n_blocks, max_lq * 2, 2), dtype=torch.float32, device=dev)
         else:
             n_blocks = min(sm_count * 8, max(32, (Ps + 7) // 8))
             if use_transpose:
-                cross = mask & (pl_np > 9 * 32)
-                need = (4 if q_stride != 1 else 1) * int(lt_np[cross].max(initial=1))
+                need = (4 if q_stride != 1 else 1) * max_lq
                 free_b, _ = torch.cuda.mem_get_info(dev_idx)
                 budget_b = min(256 * 1024 * 1024, max(32 * 1024 * 1024, int(free_b // 6)))
+                per_row = 8 * 16 * (4 if q_stride != 1 else 1)
+                budget_b = min(budget_b, n_blocks * 1024 * per_row)
                 max_nb = max(1, budget_b // max(1, 8 * need * 16))
                 n_blocks = min(n_blocks, max_nb)
                 max_lq = need
             bnd_buf = torch.empty((n_blocks * 8, max_lq * 2, 2), dtype=torch.float32, device=dev)
         oe_g = torch.empty(Ps, dtype=torch.float32, device=dev)
         oj_g = torch.empty(Ps, dtype=torch.float32, device=dev) if compute_jnt else torch.empty(1, dtype=torch.float32, device=dev)
-        score = _CUDA_LIB.parallax_cuda_fsw3_transposed if use_transpose else _CUDA_LIB.parallax_cuda_fsw3_dual
+        score = (_CUDA_LIB.parallax_cuda_fsw3_transposed if use_transpose else
+                 _default_stream_only(_CUDA_LIB.parallax_cuda_fsw3_dual, dev))
         rc = score(
             int(Ps), pq_s.data_ptr(), pt_s.data_ptr(), po_s.data_ptr(), pl_s.data_ptr(),
             q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
@@ -1022,20 +1093,22 @@ def fsw3_dual_score_batch_cuda(
         )
         if rc != 0:
             raise RuntimeError(f"CUDA fsw3_dual kernel launch failed with error {rc}")
-        if ord_g is not None and Ps == P:
-            oe_uns = torch.empty(P, dtype=torch.float32, device=dev)
-            oe_uns.scatter_(0, ord_g, oe_g)
-            out_e = oe_uns.cpu().numpy()
+        del bnd_buf, pq_s, pt_s, po_s, pl_s
+        if resident is not None:
+            oe_all.scatter_(0, order, oe_g)
             if compute_jnt:
-                oj_uns = torch.empty(P, dtype=torch.float32, device=dev)
-                oj_uns.scatter_(0, ord_g, oj_g)
-                out_j = oj_uns.cpu().numpy()
+                oj_all.scatter_(0, order, oj_g)
         else:
-            if order is None:
-                order = ord_g.cpu().numpy()
             out_e[order] = oe_g.cpu().numpy()
             if compute_jnt:
                 out_j[order] = oj_g.cpu().numpy()
+        del oe_g, oj_g
+    if resident is not None:
+        out_e = oe_all.cpu().numpy()
+        if compute_jnt:
+            out_j = oj_all.cpu().numpy()
+    if not compute_jnt:
+        out_j = np.zeros(P, dtype=np.float32)
 
     if cpu_arrays is not None:
         sat = np.nonzero(~np.isfinite(out_e) | ~np.isfinite(out_j))[0]
@@ -1232,7 +1305,7 @@ def fsw3_traceback_batch_cuda(
             bt_buf = torch.empty((workers, max_lq, s_chk_strips * 32), dtype=torch.uint8, device=dev)
             buffers = (bnd_buf.data_ptr(), ckpt_buf.data_ptr(), bt_buf.data_ptr())
             extra = ()
-            launch_trace = _CUDA_LIB.parallax_cuda_fsw3_traceback
+            launch_trace = _default_stream_only(_CUDA_LIB.parallax_cuda_fsw3_traceback, dev)
         if Ps >= 65536:
             ord_g = torch.from_numpy(order).to(dev, dtype=torch.int64, non_blocking=True)
             pq_g = torch.from_numpy(pq_np).to(dev, non_blocking=True).index_select(0, ord_g)
@@ -1374,6 +1447,69 @@ def fsw3_trace_box_columns_batch_fast(
     return col_off, col_cnt, out_qp, out_tp
 
 
+class _ProfileColumns(NamedTuple):
+    offsets: np.ndarray
+    columns: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+def _pack_profile(fn, pt, off, gpu_counts, q, t, targets, confidence, order, counts):
+    """Restore seed order, gathering only aligned residues, not the whole DB."""
+    dev = pt.device
+    new_off = np.zeros(len(counts)+1, np.int64)
+    new_off[order+1] = np.maximum(counts, 0)
+    np.cumsum(new_off, out=new_off)
+    n = int(new_off[-1])
+    dst = torch.from_numpy(new_off[order]).to(dev)
+    lut = torch.from_numpy(confidence).to(dev)
+    result = tuple(torch.empty(n, device=dev, dtype=dt)
+                   for dt in (torch.int32, torch.uint8, torch.uint8, torch.float32))
+    bad = torch.zeros(1, device=dev, dtype=torch.int32)
+    args = (pt, off, gpu_counts, dst, q, t, targets['t_offsets'], targets['t_aa'], targets['t_3di'], lut, *result, bad)
+    # argtypes/restype bound once at _CUDA_LIB init
+    rc = fn(len(counts), *(a.data_ptr() for a in args), torch.cuda.current_stream(dev).cuda_stream)
+    if rc or int(bad.item()):
+        raise RuntimeError(f'Invalid GPU profile gather ({rc})')
+    return _ProfileColumns(new_off, tuple(a.cpu().numpy() for a in result))
+
+
+def _box_schedule(cells, lengths, sm_count, budget):
+    """Group sorted boxes until the reusable wavefront arena saturates the device.
+
+    A percentile cut forces some alignments back to the host in almost every
+    batch, paging in the whole target index even if the device has ample room.
+    Dispatch disjoint size classes instead. Each worker needs a byte per cell
+    and two border rows of 8 FP32 values per target position. A single box
+    exceeding a block's entire budget still uses the exact CPU implementation.
+    """
+    strides = lengths.astype(np.int64) + 1
+    required = cells + strides * 64
+    order = np.argsort(-required, kind="stable")
+    sizes = required[order]
+    jobs = []
+    first, n = 0, len(order)
+    while first < n:
+        bound = int(sizes[first])
+        if 4 * bound > budget or strides[order[first]] >= 2**31:
+            first += 1
+            continue
+        floor = max(bound // 2, budget // (16 * sm_count))
+        end = n if bound <= floor else int(np.searchsorted(-sizes, -floor))
+        while True:
+            rows = order[first:end]
+            stride = int(strides[rows].max())
+            cap = int(cells[rows].max())
+            block_bytes = 4 * (cap + 64 * stride)
+            if block_bytes <= budget:
+                break
+            # The two maxima can belong to distinct boxes. A singleton fits
+            # by construction; no alignment is split across launches.
+            end = first + (end - first) // 2
+        blocks = min(4 * sm_count, (end - first + 3) // 4, budget // block_bytes)
+        jobs.append((first, end, stride, cap, blocks, blocks * block_bytes))
+        first = end
+    return order, jobs
+
+
 def fsw3_trace_box_columns_batch_cuda(
     pair_q_idx: np.ndarray, pair_t_idx: np.ndarray,
     pair_q_off: np.ndarray, pair_q_len: np.ndarray,
@@ -1383,7 +1519,8 @@ def fsw3_trace_box_columns_batch_cuda(
     go: float, ge: float, fs: float, stop_pen: float,
     q_stride: int = 3,
     cpu_fallback_args: tuple | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    pack_confidence: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | _ProfileColumns | None:
     """GPU warp-parallel bounding-box aligned-column traceback (bit-exact twin of fsw3_trace_box_columns_batch_fast)."""
     if _CUDA_LIB is None or not hasattr(_CUDA_LIB, "parallax_cuda_trace_box_columns"):
         return None
@@ -1415,18 +1552,10 @@ def fsw3_trace_box_columns_batch_cuda(
     _ensure_cuda_tables(rvq_cb, b62, m3di, device=dev)
 
     cells = pql.astype(np.int64) * (ptl.astype(np.int64) + 1)
-    max_stride = min(2049, int(ptl.max()) + 1)
-    cap_ref = int(np.percentile(cells, 99.8)) if P >= 64 else int(cells.max())
-    bt_cap = max(65536, min(2 * 1024 * 1024, cap_ref))
     sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
-    bytes_per_warp = bt_cap + 16 * max_stride * 4
     free_b, _ = torch.cuda.mem_get_info(dev)
     scratch_budget = min(256 * 1024 * 1024, max(32 * 1024 * 1024, int(free_b * 0.15)))
-    max_warps = max(4, scratch_budget // max(1, bytes_per_warp))
-    n_blocks = max(1, min(sm_count * 4, (P + 3) // 4, max_warps // 4))
-    n_workers = n_blocks * 4
-
-    order = np.argsort(-cells, kind="mergesort")
+    order, jobs = _box_schedule(cells, ptl, sm_count, scratch_budget)
     pq_s = pq[order]; pt_s = pt[order]; pqo_s = pqo[order]; pql_s = pql[order]; pto_s = pto[order]; ptl_s = ptl[order]
     caps_s = caps[order]
     off_s = np.zeros(P + 1, dtype=np.int64)
@@ -1439,38 +1568,37 @@ def fsw3_trace_box_columns_batch_cuda(
     pto_g = torch.from_numpy(pto_s).to(dev)
     ptl_g = torch.from_numpy(ptl_s).to(dev)
     off_g = torch.from_numpy(off_s).to(dev)
-    cnt_g = torch.zeros(P, dtype=torch.int32, device=dev)
+    cnt_g = torch.full((P,), -1, dtype=torch.int32, device=dev)
     oqp_g = torch.empty(tot_cap, dtype=torch.int32, device=dev)
     otp_g = torch.empty(tot_cap, dtype=torch.int32, device=dev)
-    ring_g = torch.empty(n_workers * 16 * max_stride, dtype=torch.float32, device=dev)
-    bt_g = torch.empty(n_workers * bt_cap, dtype=torch.uint8, device=dev)
-    cur_g = torch.zeros(1, dtype=torch.int32, device=dev)
+    scratch = torch.empty(max((j[-1] for j in jobs), default=0), dtype=torch.uint8, device=dev)
+    cur_g = torch.zeros(len(jobs), dtype=torch.int32, device=dev)
 
     qp_t = q_gpu.get("q_3di_prof")
     qp_ptr = int(qp_t.data_ptr()) if qp_t is not None else 0
     tb_t = t_gpu.get("t_bias")
     tb_ptr = int(tb_t.data_ptr()) if tb_t is not None else 0
 
-    rc = _CUDA_LIB.parallax_cuda_trace_box_columns(
-        int(P),
-        pq_g.data_ptr(), pt_g.data_ptr(), pqo_g.data_ptr(), pql_g.data_ptr(), pto_g.data_ptr(), ptl_g.data_ptr(),
-        q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
-        q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
-        t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
-        t_gpu["t_rvq"].data_ptr(), tb_ptr,
-        float(go), float(ge), float(fs), float(stop_pen), int(qs_step),
-        qp_ptr,
-        int(n_blocks), ring_g.data_ptr(), int(max_stride),
-        bt_g.data_ptr(), int(bt_cap), cur_g.data_ptr(),
-        off_g.data_ptr(), cnt_g.data_ptr(), oqp_g.data_ptr(), otp_g.data_ptr(),
-    )
-    if rc != 0:
-        return None
+    launch = _default_stream_only(_CUDA_LIB.parallax_cuda_trace_box_columns, dev)
+    for job, (begin, end, max_stride, bt_cap, n_blocks, _) in enumerate(jobs):
+        rc = launch(
+            int(end - begin),
+            pq_g[begin:].data_ptr(), pt_g[begin:].data_ptr(), pqo_g[begin:].data_ptr(), pql_g[begin:].data_ptr(), pto_g[begin:].data_ptr(), ptl_g[begin:].data_ptr(),
+            q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
+            q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
+            t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+            t_gpu["t_rvq"].data_ptr(), tb_ptr,
+            float(go), float(ge), float(fs), float(stop_pen), int(qs_step),
+            qp_ptr,
+            int(n_blocks), scratch.data_ptr(), int(max_stride),
+            scratch.data_ptr() + n_blocks * 4 * max_stride * 64, int(bt_cap), cur_g[job:].data_ptr(),
+            off_g[begin:].data_ptr(), cnt_g[begin:].data_ptr(), oqp_g.data_ptr(), otp_g.data_ptr(),
+        )
+        if rc != 0:
+            return None
 
     cnt_s = cnt_g.cpu().numpy()
-    oqp_s = oqp_g.cpu().numpy()
-    otp_s = otp_g.cpu().numpy()
-    del pq_g, pt_g, pqo_g, pql_g, pto_g, ptl_g, off_g, cnt_g, oqp_g, otp_g, ring_g, bt_g, cur_g
+    del pq_g, pqo_g, pql_g, pto_g, ptl_g, scratch, cur_g
 
     ov_idx = np.nonzero(cnt_s < 0)[0]
     if len(ov_idx) > 0:
@@ -1486,6 +1614,31 @@ def fsw3_trace_box_columns_batch_cuda(
         if fb is None:
             return None
         fb_off, fb_cnt, fb_qp, fb_tp = fb
+        cnt_s[ov_idx] = fb_cnt
+    pack = getattr(_CUDA_LIB, 'parallax_cuda_pack_profile', None)
+    if (pack is not None and pack_confidence is not None and pack_confidence.shape == (8,)
+            and pack_confidence.dtype == np.float32 and pack_confidence.flags.c_contiguous):
+        if np.any(cnt_s > caps_s):
+            raise RuntimeError('Invalid profile box width')
+        packed = _pack_profile(pack, pt_g, off_g, cnt_g, oqp_g, otp_g, t_gpu,
+                               pack_confidence, order, cnt_s)
+        # Only the oversized boxes used host traceback; fill those spans here.
+        qp, ta, ts, tc = packed.columns
+        for i, s in enumerate(ov_idx.tolist()):
+            count = int(cnt_s[s])
+            if count <= 0:
+                continue
+            a = int(fb_off[i]); b = int(packed.offsets[order[s]])
+            use = slice(b, b+count)
+            pos = int(t_off_c[pt_s[s]]) + fb_tp[a:a+count].astype(np.int64)
+            raw = t_3di_c[pos]
+            qp[use] = fb_qp[a:a+count]; ta[use] = t_aa_c[pos]
+            ts[use] = raw & 31; tc[use] = pack_confidence[raw >> 5]
+        return packed
+
+    oqp_s = oqp_g.cpu().numpy()
+    otp_s = otp_g.cpu().numpy()
+    if len(ov_idx) > 0:
         for j_i, si_k in enumerate(ov_idx.tolist()):
             c_k = int(fb_cnt[j_i])
             cnt_s[si_k] = c_k

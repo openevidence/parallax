@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.21.0] - 2026-12-25
+
+### Added & Changed
+- **Streamed Two-Pass Search, GPU Fold Evidence & Interval-Certified MGF (`NATIVE_ABI_VERSION = 17`, `ARRAYS_ABI_VERSION = 6`; `SEQCPU_ABI_VERSION = 8` unchanged):**
+  - Streams Pass-2 profile tracebacks and reverse-alignment scoring across bounded device tiles with deferred traceback, moves sparse fold-manifold cosine evidence onto CUDA (`parallax_cuda_fold_pairs`), adds interval-certified log-convex MGF stencils (`parallax_cuda_evo_mgf_grid`, `parallax_cuda_joint_mgf_tile_grid`, `parallax_cuda_evo_screen`) with exact dense replay on any ambiguous pair, and packs target prefilter records into 7×18-bit packets (`parallax_cuda_pack_target_packets`).
+  - **Single-Kernel GPU Digest Tie-Breaking (`src/parallax/_fold_manifold.py`):** Replaces per-row CPU tie-breaking in `dense_topk_whitened` with one packed `int64` GPU `torch.topk` over cached 128-bit digest ranks (cleared in `release_transient()`).
+  - **Bounded Streamed Multi-Block Deferred Barycenter Waves (`src/parallax/engine.py`):** Flushes streamed multi-block deferred barycenters in bounded 4,096-locus disk-spilled waves, cutting 48,000-read 4-block host `VmHWM` from 12,484.4 MB to 10,858.6 MB (-1.63 GB) and wall time from 804.6 s to 782.1 s with 4,537,793 identical rows.
+
+### Fixed
+- **OpenMP 12-Column TSV Writer Row Loss (`src/parallax/csrc/host_arrays.cpp`):** Replaced physical-thread-ID output slicing with logical slice assignment and checked `fclose` so constrained OpenMP teams (`OMP_THREAD_LIMIT`, `OMP_DYNAMIC=TRUE`) never drop rows (40,000 / 40,000 lines vs. 20,000 in v0.18–v0.20).
+- **Reverse-Scoring Tail Concurrency (`src/parallax/modes.py`):** Serialized tail `_finish_l3` calls onto the single worker pool so Numba `workqueue` fallback and OpenMP teams never re-enter concurrently.
+- **Safety & Binding Hygiene:** Added empty-cache guard in `_compact.shared_span_trace`, added `q_step <= 3` halo guard in `fsw3_dual_cuda.cu`, bound CUDA `argtypes`/`restype` once at library init, and removed redundant `torch.cuda.empty_cache()` in `_evo_mgf_batch`.
+
+### Benchmark Highlights & Honest Limits (Paired vs. v0.20.0, `benchmarks/v0210_paired_summary.json`)
+- **TSV-Identical Outputs:** All 19 paired GPU workloads (17 H100 main/strict + Dev EVE + 48k 4-block streamed) and all 4 `--fast` CDS checks are TSV-identical (`SHA-256` match) to v0.20.0. *(Exactness note: GPU `fold_dot` uses warp-striped FP32 accumulation, which can differ from PyTorch's reduction in the last FP64 bits by ≤ 1.8e-15 on ~6.7% of pairs without changing any TSV byte on tested inputs.)*
+- **H100 3× Warm Alternating Speedups & Memory Drops:** 10k × 558k `-n 2` 70.30 → 39.41 s (1.78×; non-encoder 55.55 → 24.66 s, 2.25×), host RAM 11,067.6 → 7,785.0 MB (-3.28 GB), allocated GPU VRAM 12.58 → 9.48 GB (reserved unchanged at 24.14 GB); *Sulfolobus* CDS 68.17 → 41.24 s (1.65×; non-encoder 1.76×), VRAM 11.45 → 9.83 GB; *M. pneumoniae* 26.64 → 16.82 s (1.58×), VRAM 10.85 → 9.20 GB; structural suites 1.16×–1.56× faster (1.40×–1.95× non-encoder); Dev EVE 121.41 → 116.04 s (non-encoder 1.25×, host RAM 7,245.9 → 7,337.5 MB).
+- **Verification:** `214 passed, 1 skipped, 0 failed` pytest; live `ASan+UBSan` PASS (`nat=17 arr=6 seq=8`); GCC `-fopenmp`, GCC no-OpenMP, and Clang no-OpenMP `-Wall -Wextra -Werror` PASS; all 69/69 paired depth/role-swap null counts (including 34,353-target `cath40_targets_nodecoy` and small-DB reversed nulls), all 13 shuffle/block/invariance checks, paired 5-seed stability (`0.0 == 0.0`), and all 3 structureless sizes identical to v0.20.0.
+
 ## [0.20.0] - 2026-12-24
 
 ### Added

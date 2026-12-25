@@ -85,3 +85,23 @@ def tiled(fn, budget, target_pos, n_columns, *args, **kwargs):
         for m in maps:
             _forget(m)
     return result
+
+def prefilter_with_statistics(launch, windows, width, extended, device, statistics, *args):
+    """Overlap read-only host query statistics with independent posting traversal."""
+    def retrieve():
+        if device and width < extended <= 512 and len(windows[0]):
+            try:
+                all_ids = launch(*windows, extended, store=True)
+                return all_ids[:, :width].cpu().numpy(), all_ids
+            except torch.cuda.OutOfMemoryError:
+                pass
+        return launch(*windows, width)[0], None
+
+    if not device:
+        ids, extra = retrieve()
+        return ids, extra, statistics(*args)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(statistics, *args)
+        ids, extra = retrieve()
+        return ids, extra, future.result()

@@ -254,7 +254,7 @@ def test_tblastx_engine_preserves_s_tile_to_rec_across_single_and_stream_paths(t
         ix.blocks = blks; ix.n_targets = n_blks; ix.total_aa = 20 * n_blks
         ix.t_conf_packed = False; ix.t_emb_mean = np.zeros(16, dtype=np.float32)
         ix.pq_centroids = None; ix.bg3_counts = np.ones(20, dtype=np.int64)
-        ix.model_sha256 = "m"; ix.format_version = 2; ix.is_legacy_v1 = False
+        ix.model_sha256 = "m"; ix.format_version = 1; ix.is_legacy_v1 = False
         ix.scoring_version = eng.SCORING_VERSION; ix.n_blocks = n_blks
         ix.get_global_seed_ban_masks = lambda dev=None: None
         return ix
@@ -301,7 +301,7 @@ def test_tblastx_dedup_uncut_replaces_cut_and_keeps_strong_cut(tmp_path, monkeyp
 
     def _fake_index(fasta_p, out_dir, **kw):
         recs = md.read_sequences(fasta_p)
-        return SimpleNamespace(n_targets=len(recs), total_aa=sum(len(s) for _, s in recs), blocks=[SimpleNamespace(block_id=0, names=[nm for nm, _ in recs])])
+        return SimpleNamespace(format_version=1, n_targets=len(recs), total_aa=sum(len(s) for _, s in recs), blocks=[SimpleNamespace(block_id=0, names=[nm for nm, _ in recs])])
 
     call_idx = [0]
     def _fake_search(qf, idx, **kw):

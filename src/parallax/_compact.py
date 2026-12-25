@@ -469,3 +469,52 @@ def chains(h, c, trace, offset, selected, block, qdata):
         scores[:, 0], scores[:, 1] = h.ev[i], h.bits[i]
     starts = np.searchsorted(r[:, 1] >> 1, np.arange(len(names) + 1)).astype(np.int64)
     return Chains(block, names, qdata['q_nt_lens'], starts, r, scores)
+
+
+class JoinedChains:
+    """Keep one packed table per disjoint target slice; expand one query at a time.
+
+    A target occurs in exactly one slice. Trimming after the union is therefore
+    identical to trimming at every previous slice: later hits cannot improve
+    the rank of an earlier target. Ties retain first encounter order.
+    """
+    def __init__(self, n_queries, maximum):
+        self.n_queries = n_queries
+        self.maximum = maximum
+        self.parts = []
+
+    def __len__(self):
+        return self.n_queries
+
+    def add(self, table):
+        if len(table) != self.n_queries:
+            raise ValueError("Inconsistent query counts across target slices")
+        if len(table.rows):
+            self.parts.append(table)
+
+    def __iter__(self):
+        for q in range(len(self)):
+            yield self[q]
+
+    def __getitem__(self, q):
+        return self.expand(q)
+
+    def expand(self, q, below=None):
+        parts = [t for t in self.parts if t.starts[q] < t.starts[q+1]]
+        n = sum(t.starts[q+1] - t.starts[q] for t in parts)
+        if n <= self.maximum:
+            return [h for table in parts for h in table.expand(q, below)]
+        # The limit counts distinct targets, not HSPs. Until that limit is
+        # exceeded the untrimmed input retains its original block order.
+        hits = [h for table in parts for h in table[q]]
+        groups = {}
+        for h in hits:
+            groups.setdefault(h["g_ti"], []).append(h)
+        if len(groups) > self.maximum:
+            def rank(group):
+                return min((h["evalue"], -h["bitscore"], str(h["sseqid"])) for h in group)
+            top = sorted(groups.values(), key=rank)[:self.maximum]
+            hits = [h for group in top for h in group]
+        if below is not None:
+            hits = [h for h in hits if h["evalue"] < below]
+        return hits

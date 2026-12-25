@@ -227,15 +227,21 @@ def write_blastp_def12_tsv_fast(
     if len(all_t_names) == 1:
         t_buf, t_off = _encode_names_cached(all_t_names[0], cache_it=True)
     else:
-        bufs = []; offs = []; cur_t = 0; cur_b = 0
-        for bi, nl in enumerate(all_t_names):
-            blk_base[bi] = cur_t
-            tb, to = _encode_names_cached(nl, cache_it=True)
-            bufs.append(tb)
-            offs.append(to[:-1] + cur_b)
-            cur_t += len(nl); cur_b += len(tb)
-        t_buf = b"".join(bufs)
-        t_off = np.concatenate(offs + [np.array([cur_b], dtype=np.int64)])
+        # The writer only needs identifiers referenced by this chunk. Do not
+        # re-encode and join the entire database for every query batch.
+        ends = np.cumsum([len(nl) for nl in all_t_names], dtype=np.int64)
+        blk_base[1:] = ends[:-1]
+        ids = np.asarray(t_idx, dtype=np.int64)
+        if b_idx is not None:
+            ids = ids + blk_base[b_idx]
+        unique, t_idx = np.unique(ids, return_inverse=True)
+        if len(unique) > np.iinfo(np.int32).max:
+            return False
+        block = np.searchsorted(ends, unique, side="right")
+        local = unique - blk_base[block]
+        names = [all_t_names[b][t] for b, t in zip(block.tolist(), local.tolist())]
+        t_buf, t_off = _encode_names_cached(names)
+        b_idx = None
     q_i = np.ascontiguousarray(q_idx, dtype=np.int32)
     b_i = np.ascontiguousarray(b_idx, dtype=np.int32) if b_idx is not None else None
     t_i = np.ascontiguousarray(t_idx, dtype=np.int32)

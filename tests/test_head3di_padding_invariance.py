@@ -119,7 +119,7 @@ def test_head3di_forward_padding_invariance_and_short_lengths():
             assert max_ps_diff < 1e-4, f"L_short={L_short}: head_pssm diff={max_ps_diff}"
 
 
-def test_encode_and_search_order_block_chunk_revcomp_invariance(tmp_path):
+def test_encode_and_search_order_block_chunk_revcomp_invariance(tmp_path, monkeypatch):
     """End-to-end verification that masking head_3di restores exact batch, query-order,
     target-order, multi-block, multi-chunk, and single-window reverse-complement invariance."""
     models = _make_offline_models(tmp_path)
@@ -147,6 +147,10 @@ def test_encode_and_search_order_block_chunk_revcomp_invariance(tmp_path):
     ixm = parallax.index(t_faa, tmp_path / "ixm", models=models, block_aa_limit=300, quiet=True)
     ixp = parallax.index(t_pfaa, tmp_path / "ixp", models=models, quiet=True)
     assert len(ixm.blocks) >= 3
+    from parallax import _execution as ex
+    with monkeypatch.context() as mp:
+        mp.setattr(ex, "DEFAULT_BLOCK_AA_LIMIT", 300)
+        assert len(ex.execution_index(ixm).blocks) >= 3
     assert np.array_equal(ix1.t_3di, np.concatenate([b.t_3di for b in ixm.blocks]))
     assert np.array_equal(ix1.t_bias, np.concatenate([b.t_bias for b in ixm.blocks]))
 

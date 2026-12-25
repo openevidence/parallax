@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.24.0] - 2026-12-25
+
+### Added & Changed
+- **Exact Canonical Multi-Block Execution & Partition-Independent Top-K Merging (`src/parallax/_execution.py`, `src/parallax/_topk.py`, `src/parallax/_stream.py`, `src/parallax/engine.py`, `src/parallax/modes.py` — Pure Python, Zero C++/CUDA/ABI Changes):**
+  - Normalizes multi-block target databases into canonical execution units (`execution_index`) with O(1) idempotency on reorganized views, empty-block digest guards, `posix_fallocate` fallback to `truncate` on FUSE/NFS/overlayfs, CUDA guards in `_seed_store`, and empty-query early exit before index scanning.
+  - Eliminates all multi-block and target-order drift across `1 == 4 == 16 == shuffled-16` layouts (0 differing rows across `CATH40` protein/translated/5% frameshift with repair active, `SCOPe40`, and `Swiss-Prot 1k`, down from up to 1,023 in v0.23.0), cuts 16-block runtime 1.58×–2.58×, eliminates streamed 7,541-query 1-block vs. 4-block E-value drift (85 → 0), and fixes cold-start multi-block confidence-table drift (148 → 0).
+  - Retains the GPU residue copy on loaded single-unit indexes across repeat calls unless free CUDA memory is tight (`< need_bytes + 2 GiB`), keeping warm repeat searches at 1.004×–1.010× of v0.23.0 (0.250 → 0.252 s on 1q `blastp`, 0.362 → 0.366 s on 10q `blastp`, 0.515 → 0.518 s on 10q `blastx`, 1.204 → 1.212 s on 100q `blastp`, 2.931 → 2.942 s on 100q `blastx`, all SHA-256 bit-identical on L40S).
+
+### Benchmark Highlights & Honest Tradeoffs (Paired vs. v0.23.0, `benchmarks/v0240_paired_summary.json`)
+- **Multi-Block Sharding & 10M-Target Scale:** 16-block L40S speedups: `Swiss-Prot 1k` 20.20 → 10.12 s (2.00×), `CATH40-bp` 10.82 → 4.27 s (2.53×), `CATH40-bx` 26.36 → 12.13 s (2.17×), `CATH40-fs5` 20.38 → 12.93 s (1.58×), `SCOPe40` 11.23 → 4.35 s (2.58×) with 0 diffs across all 4 layouts. On L4 (emulated 12 GiB cap on 24 GB hardware; no physical 12 GB card tested), 10,055,898 targets (3.67B AA, 18 blocks) × 96 queries via CLI finishes in 122.82 s (`blastp`, 7.63 GB reserved VRAM, 7.77 GB host RAM) and 108.82 s (`blastx`, 7.25 GB reserved VRAM, 8.16 GB host RAM); caller-held preloaded models keep the encoder resident and can fall back to CPU posting builds under a 12 GiB cap. Unsorted multi-file databases and sorted multi-file databases under 250M residues spill temporary normalized columns (~5.2 B/res) into `$TMPDIR`.
+- **Single-Block Parity, Nulls & Verification:** All 13/13 H100 single-block core benchmarks and `Dev EVE` (105.66 → 105.76 s) are 100% SHA-256 bit-identical to v0.23.0 at identical VRAM (9.48 / 10.28 GB on 10k `-n 2`, with a ~0.8 s per-process target-digest setup cost on 558k targets). Valid non-decoy reversed-read nulls (75/100/150/300 nt) give 0 false calls at 1e-3 and 1e-5 on both versions; paired 5-seed stability `0.0 == 0.0`; all 3 structureless sizes and all 4 `--fast` 4-CDS runs identical; `290 passed, 1 skipped, 0 failed` pytest; `0` C++/CUDA diff (`ABI 17/6/10` unchanged).
+
 ## [0.23.0] - 2026-12-25
 
 ### Added & Changed

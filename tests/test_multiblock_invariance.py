@@ -205,7 +205,7 @@ def _back_translate_aa(prot: str, rng: np.random.Generator) -> str:
     return "".join(aa2c[AA_ALPHABET.index(ch)][int(rng.integers(len(aa2c[AA_ALPHABET.index(ch)])))] for ch in prot)
 
 
-def test_multiblock_adaptive_extension_above_128_homologs(tmp_path):
+def test_multiblock_adaptive_extension_above_128_homologs(tmp_path, monkeypatch):
     """End-to-end 480-homolog saturation test across 1-block vs 4-block (blastp, single/multi-chunk blastx, dense on/off)."""
     import parallax
     from parallax import modes as md
@@ -231,6 +231,10 @@ def test_multiblock_adaptive_extension_above_128_homologs(tmp_path):
     ix_1b = parallax.index(t_faa, tmp_path / "ix_1b", models=models, block_aa_limit=10_000_000, quiet=True)
     ix_4b = parallax.index(t_faa, tmp_path / "ix_4b", models=models, block_aa_limit=30_000, quiet=True)
     assert len(ix_1b.blocks) == 1 and len(ix_4b.blocks) >= 4
+    from parallax import _execution as ex
+    with monkeypatch.context() as mp:
+        mp.setattr(ex, "DEFAULT_BLOCK_AA_LIMIT", 30_000)
+        assert len(ex.execution_index(ix_4b).blocks) >= 4
 
     q_faa = tmp_path / "q.faa"
     q_faa.write_text(f">q0\n{q_prot}\n")
@@ -366,3 +370,83 @@ def test_prepare_turbo_preserves_global_cuda_rng():
     enc.prepare_turbo()
     assert torch.equal(before_cpu, torch.get_rng_state())
     assert torch.equal(before_gpu, torch.cuda.get_rng_state(dev))
+
+def test_multiunit_multichunk_blastx_pass2_equals_single_chunk_and_differs_from_pass1(tmp_path, monkeypatch):
+    """Multi-unit (>1 execution slab), multi-chunk blastx with num_iterations=2 must match single-chunk
+    byte-for-byte AND genuinely differ from num_iterations=1 (so dropping streamed Pass 2 fails this test)."""
+    import parallax
+    from parallax import _execution as ex
+    from parallax.tables import AA_ALPHABET, BLOSUM62_NATS, MAT3DI_NATS, PROF_3DI_SCALE
+
+    models = _make_tiny_offline_models(tmp_path, seed=137)
+    # Deterministic confident 3-mer 3Di runner so Pass-1 seeds build a genuine active Pass-2 3Di profile
+    rrng = np.random.default_rng(7)
+    s3_lut = rrng.integers(0, 20, size=22 ** 3, dtype=np.uint8)
+    c3_lut = (0.55 + 0.40 * rrng.random(22 ** 3)).astype(np.float32)
+    e3_lut = rrng.standard_normal((22 ** 3, 60)).astype(np.float32)
+
+    class _ConfidentRunner:
+        hidden_size = 60
+
+        def encode_aa_list(self, aas, need_pssm=False, need_pooled=False, sub_spans=None,
+                           n_sub_out=0, need_3di_prof=False, need_top2_conf=True, **_kw):
+            s1, cf, pr, ps = [], [], [], []
+            pooled = np.zeros((len(aas), 60), dtype=np.float32)
+            for i, a in enumerate(aas):
+                arr = np.minimum(np.asarray(a, dtype=np.int64), 21)
+                p = np.r_[arr[:1], arr[:-1]] if len(arr) else arr
+                n = np.r_[arr[1:], arr[-1:]] if len(arr) else arr
+                k = p * 484 + arr * 22 + n
+                st = s3_lut[k]
+                s1.append(st)
+                cf.append(c3_lut[k].copy())
+                pr.append(np.clip(np.rint(MAT3DI_NATS[st][:, :20] * PROF_3DI_SCALE), -127, 127).astype(np.int8))
+                if need_pssm:
+                    ps.append(BLOSUM62_NATS[np.minimum(arr, 19)][:, :20].astype(np.float32))
+                if len(k):
+                    v = e3_lut[k].mean(0)
+                    pooled[i] = v / max(1e-8, float(np.linalg.norm(v)))
+            res = (s1, [], cf if need_top2_conf else [], ps if need_pssm else None, pooled if need_pooled else None)
+            return res + ((pr,) if need_3di_prof else ())
+
+    models.runner = _ConfidentRunner()
+
+    rng = np.random.default_rng(2027)
+    aa = np.array(list(AA_ALPHABET[:20]))
+    q_prot0 = "".join(rng.choice(aa, size=140))
+    q_prot1 = "".join(rng.choice(aa, size=140))
+
+    # Plant 12 seeds (30% mut) + 12 remote homologs (55% mut) per query + 20 decoys
+    t_lines = []
+    for qi, qp in enumerate((q_prot0, q_prot1)):
+        for i in range(24):
+            arr = np.array(list(qp))
+            rate = 0.30 if i < 12 else 0.55
+            mut = rng.random(len(arr)) < rate
+            arr[mut] = rng.choice(aa, size=int(mut.sum()))
+            t_lines.append(f">fam{qi}_{i:02d}\n{''.join(arr)}\n")
+    for i in range(20):
+        t_lines.append(f">dec_{i:02d}\n{''.join(rng.choice(aa, size=140))}\n")
+    t_faa = tmp_path / "t_p2.faa"
+    t_faa.write_text("".join(t_lines))
+
+    ix_1u = parallax.index(t_faa, tmp_path / "ix_1u", models=models, block_aa_limit=10_000_000, quiet=True)
+    ix_mu = parallax.index(t_faa, tmp_path / "ix_mu", models=models, block_aa_limit=2_000, quiet=True)
+    assert len(ix_1u.blocks) == 1 and len(ix_mu.blocks) >= 4
+    with monkeypatch.context() as mp:
+        mp.setattr(ex, "DEFAULT_BLOCK_AA_LIMIT", 2_000)
+        assert len(ex.execution_index(ix_mu).blocks) >= 4
+
+    q_fna = tmp_path / "q_p2.fna"
+    q_fna.write_text(f">q0\n{_back_translate_aa(q_prot0, rng)}\n>q1\n{_back_translate_aa(q_prot1, rng)}\n")
+
+    h_1u_n2 = parallax.search(q_fna, ix_1u, models=models, evalue=10.0, num_iterations=2, quiet=True)
+    h_mu_sc_n2 = parallax.search(q_fna, ix_mu, models=models, evalue=10.0, num_iterations=2, chunk_nt=10_000, quiet=True)
+    h_mu_mc_n2 = parallax.search(q_fna, ix_mu, models=models, evalue=10.0, num_iterations=2, chunk_nt=400, quiet=True)
+    h_mu_mc_n1 = parallax.search(q_fna, ix_mu, models=models, evalue=10.0, num_iterations=1, chunk_nt=400, quiet=True)
+
+    assert len(h_mu_mc_n2) > 0
+    assert h_mu_mc_n2 == h_mu_sc_n2, "Multi-unit multi-chunk blastx (-n 2) must match single-chunk byte-for-byte!"
+    assert h_mu_mc_n2 == h_1u_n2, "Multi-unit multi-chunk blastx (-n 2) must match 1-unit byte-for-byte!"
+    assert h_mu_mc_n2 != h_mu_mc_n1, "Sanity: Pass 2 must genuinely alter output vs Pass 1 so dropping Pass 2 fails!"
+

@@ -31,6 +31,18 @@ def _forget(m):
 
 
 def upload(x, dev, budget):
+    if hasattr(x, "parts"):
+        result = torch.empty(len(x), device=dev, dtype=torch.from_numpy(np.empty(0, x.dtype)).dtype)
+        base = 0
+        for part in x.parts:
+            n = max(1, budget // x.dtype.itemsize) if budget else max(1, len(part))
+            m = _mapping(part)
+            for i in range(0, len(part), n):
+                j = min(i + n, len(part))
+                result[base+i:base+j].copy_(torch.from_numpy(part[i:j].copy()))
+                _forget(m)
+            base += len(part)
+        return result
     m = _mapping(x)
     if m is None or budget <= 0 or x.nbytes <= budget:
         result = torch.tensor(x, device=dev)

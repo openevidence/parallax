@@ -24,6 +24,8 @@ from . import _stream, _compact
 import numpy as np
 import torch
 
+from ._execution import selected_arrays
+from ._topk import BlockTopK
 from .tables import (
     rvq_conf_scale_lut,
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
@@ -32,7 +34,7 @@ from .tables import (
 )
 from .prefilter import choose_block_seed_params, AA_TO_M11, prefilter_unified_fast, prefilter_unified_cuda
 from .dp import (
-    fsw3_dual_score_batch_cpu, set_rvq_conf_lut, fsw3_dual_score_batch_cuda,
+    fsw3_dual_score_batch_cpu, fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
 )
 from ._fold_manifold import build_blastp_subwindow_spans, harmonic_upper_bound, merge_corroborated_channel
@@ -46,8 +48,7 @@ from ._host_arrays import (
     compute_pair_areas_batch_numba, score_survivors_batch_numba,
 )
 from .engine import (
-    _apply_multiblock_adaptive_extension,
-    _merge_multiblock_topk,
+    _apply_multiblock_adaptive_extension, _bind_dp_confidence,
     ParallaxIndex, ParallaxModels, ParallaxBlock, index, search,
     iter_sequence_chunks as iter_sequence_chunks, _sequence_chunks, read_sequences, _open_text_out,
     parse_outfmt, format_hit_line, _block_fingerprint,
@@ -190,11 +191,8 @@ def _blastp_chunk_against_block(
     win_q_off = np.zeros(W, dtype=np.int32)
     win_q_len = q_aa_lens[win_q_idx].astype(np.int32)
     dev = models.device
-    ha = blk._target_views()
-    _rvq_lut = rvq_conf_scale_lut(getattr(models, 'c_cal', None), getattr(idx, 't_conf_packed', False))
-    set_rvq_conf_lut(_rvq_lut, device=dev if use_gpu else None)
-    set_mgf_rvq_conf_lut(_rvq_lut)
-    t_gpu = blk.get_gpu_dp(dev) if use_gpu else None
+    ha, t_gpu = selected_arrays(blk, dev if use_gpu else None, preselected[1] if preselected is not None else None)
+    set_mgf_rvq_conf_lut(_bind_dp_confidence(models, idx, dev if use_gpu else None))
     use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
 
     t1 = time.perf_counter()
@@ -821,6 +819,9 @@ def blastp(
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
     idx = target_index if isinstance(target_index, ParallaxIndex) else ParallaxIndex(target_index)
     idx.check_model_compatibility(models)
+    from ._execution import prepare_inputs
+    n_files = len(idx.blocks)
+    physical = idx
     cols = parse_outfmt(outfmt)
 
     use_gpu = models.device.startswith("cuda") and torch.cuda.is_available() and (_CUDA_LIB is not None)
@@ -850,13 +851,24 @@ def blastp(
             te0 = time.perf_counter()
             want_pool = bool(use_dense_prefilter and use_joint_channel)
             sub_spans_bp, n_sub_bp, sq_i, sq_0, sq_1 = build_blastp_subwindow_spans(q_aa_lens) if (want_pool and getattr(models, "fold_manifold", None) is not None) else (None, 0, None, None, None)
-            if use_joint_channel:
-                s3_t1, _, cf_l, _, pool_ret, prof_l = models.runner.encode_aa_list(
-                    aa_list, need_pssm=False, need_pooled=want_pool, sub_spans=sub_spans_bp, n_sub_out=n_sub_bp, need_3di_prof=True, need_top2_conf=True,
-                )
-            else:
-                s3_t1, _, cf_l, _, pool_ret = models.runner.encode_aa_list(aa_list, need_pssm=False, need_pooled=want_pool, need_top2_conf=False)
-                prof_l = None
+            t_accum["t_encode_s"] += time.perf_counter() - te0
+
+            def encode():
+                start = time.perf_counter()
+                if use_joint_channel:
+                    result = models.runner.encode_aa_list(
+                        aa_list, need_pssm=False, need_pooled=want_pool, sub_spans=sub_spans_bp,
+                        n_sub_out=n_sub_bp, need_3di_prof=True, need_top2_conf=True,
+                    )
+                else:
+                    result = (*models.runner.encode_aa_list(
+                        aa_list, need_pssm=False, need_pooled=want_pool, need_top2_conf=False,
+                    ), None)
+                t_accum["t_encode_s"] += time.perf_counter() - start
+                return result
+
+            idx, (s3_t1, _, cf_l, _, pool_ret, prof_l) = prepare_inputs(physical, use_gpu, encode)
+            te0 = time.perf_counter()
             sub_info_bp = None
             if isinstance(pool_ret, tuple):
                 q_pooled, sub_p_arr, _ = pool_ret
@@ -971,13 +983,6 @@ def blastp(
                     k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
                     k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work))
                     k_dn_g = min(idx.n_targets, max(SPARSE_TOP_K, min(256, k_work // 2)))
-                    _blk_offs_bp = []
-                    _acc_bp = 0
-                    for _b0 in idx.blocks:
-                        _blk_offs_bp.append(_acc_bp); _acc_bp += int(_b0.n_targets)
-                    sp_ids_l, sp_sc_l = [], []
-                    dn_ids_l, dn_sc_l = [], []
-                    sw_ids_l, sw_sc_l = [], []
                     vf = np.nonzero(np.linalg.norm(p_pooled, axis=1) > 1e-6)[0] if (dense_by_bi is None and use_dense_prefilter and use_joint_channel and p_pooled is not None and len(p_pooled) > 0) else np.empty(0, dtype=np.int64)
                     has_sw = bool(dense_by_bi is None and use_dense_prefilter and use_joint_channel and getattr(models, "fold_manifold", None) is not None and p_sub_info is not None and len(p_sub_info.get("sub_pooled", ())) > 0)
                     if has_sw:
@@ -991,13 +996,15 @@ def blastp(
                     p_gpu_pref = {**p_gpu, "q_alpha": p_gpu["q_alpha_pref"]} if (p_gpu is not None and "q_alpha_pref" in p_gpu) else p_gpu
                     _sp_g = choose_block_seed_params(idx.total_aa)
                     _max_df_g = _sp_g[4]
+                    sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
+                    subwindows = BlockTopK(k_sw_max)
                     _ban_g = idx.get_global_seed_ban_masks(dev if use_gpu else None)
                     for blk in idx.blocks:
-                        ha_b = blk._target_views()
-                        t_gpu_b = blk.get_gpu_dp(dev) if use_gpu else None
+                        t_gpu_b = blk._seed_store(dev) if use_gpu else None
                         ugb = use_gpu and (t_gpu_b is not None) and (p_gpu is not None)
-                        csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g) if ugb else None
+                        csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b) if ugb else None
                         csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
+                        ha_b = blk._target_views() if csr_g_b is None else None
                         if W_bp > 0 and blk.n_targets > 0:
                             if csr_g_b is not None:
                                 ct_b, cs_b = prefilter_unified_cuda(
@@ -1018,7 +1025,8 @@ def blastp(
                                     blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
                                     (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 1,
                                 )
-                            sp_ids_l.append(ct_b); sp_sc_l.append(cs_b)
+                            sparse.add(blk.block_id, ct_b, cs_b)
+                            del ct_b, cs_b
                         _fm_raw = getattr(models, "fold_manifold", None)
                         fm_b = _fm_raw if (use_joint_channel and use_dense_prefilter and _fm_raw is not None and _fm_raw.supports_block(blk)) else None
                         if len(vf) > 0 and blk.n_targets > 0:
@@ -1028,14 +1036,17 @@ def blastp(
                                 q_sub = p_pooled[vf] - blk.t_emb_mean[None, :]
                                 q_sub /= np.maximum(1e-8, np.linalg.norm(q_sub, axis=1, keepdims=True))
                                 di_b, ds_b = blk.dense_topk(q_sub, min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
-                            dn_ids_l.append(di_b); dn_sc_l.append(ds_b)
+                            dense.add(blk.block_id, di_b, ds_b)
+                            del di_b, ds_b
                         if has_sw and fm_b is not None and k_sw_max > 0 and blk.n_targets > 0:
                             si_b, ss_b = fm_b.dense_topk_blastp(p_sub_info["sub_pooled"], blk, min(blk.n_targets, k_sw_max), device=dev, return_scores=True)
-                            sw_ids_l.append(si_b); sw_sc_l.append(ss_b)
+                            subwindows.add(blk.block_id, si_b, ss_b)
+                            del si_b, ss_b
                         blk.release_transient()
-                    g_sp_b, g_sp_t = _merge_multiblock_topk(sp_ids_l, sp_sc_l, k_sp_g, blk_offsets=_blk_offs_bp) if sp_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
-                    g_dn_b, g_dn_t = _merge_multiblock_topk(dn_ids_l, dn_sc_l, k_dn_g, blk_offsets=_blk_offs_bp) if dn_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
-                    g_sw_b, g_sw_t = _merge_multiblock_topk(sw_ids_l, sw_sc_l, k_sw_max, blk_offsets=_blk_offs_bp) if sw_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
+                        del ha_b, t_gpu_b, csr_g_b, csr_b
+                    g_sp_b, g_sp_t = sparse.result()
+                    g_dn_b, g_dn_t = dense.result()
+                    g_sw_b, g_sw_t = subwindows.result()
                     if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init and np.any(g_sp_t[:, k_sp_init - 1] >= 0):
                         _q_tau_g = compute_tau_batch_cpu(p_off, p_aa, True)
                         _ce_p, _cj_p = models.cal_evo_blastp, models.cal_joint_blastp
@@ -1044,6 +1055,7 @@ def blastp(
                         _bonf_p = _fm_p.corrob_cal(True)[2] if _hfm_p else max(1.0, min(2.0, float(getattr(models, "m_eff_blastp", 2.0)) if use_joint_channel else 1.0))
                         _ext_thr_p = min(e_work, 1e-3)
                         def _eval_sat_bp(sat_w, sat_b, sat_t):
+                            _bind_dp_confidence(models, idx, dev if use_gpu else None)
                             out_n = np.zeros(len(sat_w), dtype=bool)
                             for _bi in np.unique(sat_b):
                                 _bi_i = int(_bi)
@@ -1054,8 +1066,7 @@ def blastp(
                                 _o_s = np.zeros(len(_q_s), dtype=np.int32)
                                 _l_s = p_lens[_q_s].astype(np.int32)
                                 _blk_s = idx.blocks[_bi_i]
-                                _ha_s = _blk_s._target_views()
-                                _tg_s = _blk_s.get_gpu_dp(dev) if use_gpu else None
+                                _ha_s, _tg_s = selected_arrays(_blk_s, dev if use_gpu else None, _t_s)
                                 if use_gpu and (_tg_s is not None) and (p_gpu is not None):
                                     _se_s, _sj_s = fsw3_dual_score_batch_cuda(
                                         _q_s, _t_s, _o_s, _l_s, p_gpu, _tg_s, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
@@ -1555,7 +1566,7 @@ def blastp(
     t_tot = time.perf_counter() - t0
     stats = {
         "mode": "blastp", "n_queries": n_queries_total, "n_targets": idx.n_targets,
-        "n_blocks": len(idx.blocks), "n_dp_pairs": t_accum["n_dp_pairs"],
+        "n_blocks": n_files, "n_dp_pairs": t_accum["n_dp_pairs"],
         "n_nom_survivors": t_accum["n_nom_survivors"], "n_hits": n_hits_written,
         "t_encode_s": round(t_accum["t_encode_s"], 3), "t_prefilter_s": round(t_accum["t_prefilter_s"], 3),
         "t_align_s": round(t_accum["t_align_s"], 3), "t_evalue_s": round(t_accum["t_evalue_s"], 3),
@@ -1998,14 +2009,16 @@ def tblastx(
             emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None),
         )
 
-        s_nt_by_blk = {
-            int(b.block_id): np.array([int(s_meta[nm][3]) for nm in b.names], dtype=np.int32)
-            for b in s_idx.blocks
-        }
-        q_nt_by_blk = {
-            int(b.block_id): np.array([int(q_meta[nm][3]) for nm in b.names], dtype=np.int32)
-            for b in q_idx.blocks
-        }
+        # Pair areas are indexed by *search* block and local row. The
+        # original lengths must follow exactly the same permutation as the
+        # six-frame records, in both directions.
+        from ._execution import execution_index
+        def frame_lengths(db, meta):
+            return {b.block_id: np.array([meta[nm][3] for nm in b.names], dtype=np.int32)
+                    for b in execution_index(db).blocks}
+
+        s_nt_by_blk = frame_lengths(s_idx, s_meta)
+        q_nt_by_blk = frame_lengths(q_idx, q_meta)
 
         q_fna_use: str | Path = tmp / "query_tiled.fna"
         with open(q_fna_use, "w") as fw:

@@ -26,6 +26,7 @@ import math
 import numpy as np
 
 from ._host_arrays import henikoff_3di_profiles_batch_fast, target_seq_digests_u64
+from ._topk import BlockTopK
 from .dp import _ProfileColumns, _TCONF_SQRT_LUT, compute_3di_comp_bias_cpu, fsw3_trace_box_columns_batch_cuda, fsw3_trace_box_columns_batch_fast, set_rvq_conf_lut
 from .tables import (
     BLOSUM62_NATS,
@@ -58,43 +59,10 @@ def _merge_digest_tiebreak_topk(
     breaking 6-decimal quantized score ties strictly by full 128-bit target sequence digest (h0, h1)
     for exact 1b == Nb and target-row permutation invariance.
     """
-    n_b = len(per_blk_ids)
-    if n_b == 0:
-        return np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32)
-    Q = int(per_blk_ids[0].shape[0])
-    if Q == 0 or top_k <= 0:
-        return np.empty((Q, 0), dtype=np.int32), np.empty((Q, 0), dtype=np.int32)
-    b_parts, t_parts, s_parts, h0_parts, h1_parts = [], [], [], [], []
-    for bi, (ti_m, sc_m) in enumerate(zip(per_blk_ids, per_blk_scores)):
-        if ti_m.shape[1] == 0:
-            continue
-        b_parts.append(np.where(ti_m >= 0, np.int32(bi), np.int32(-1)))
-        t_parts.append(ti_m.astype(np.int32, copy=False))
-        s_parts.append(sc_m.astype(np.float32, copy=False))
-        safe_t = np.where(ti_m >= 0, ti_m, 0)
-        h0_parts.append(np.where(ti_m >= 0, blk_digs[bi][0][safe_t], np.uint64(0xFFFFFFFFFFFFFFFF)))
-        h1_parts.append(np.where(ti_m >= 0, blk_digs[bi][1][safe_t], np.uint64(0xFFFFFFFFFFFFFFFF)))
-    if not t_parts:
-        return np.empty((Q, 0), dtype=np.int32), np.empty((Q, 0), dtype=np.int32)
-    all_b = np.concatenate(b_parts, axis=1)
-    all_t = np.concatenate(t_parts, axis=1)
-    all_s = np.concatenate(s_parts, axis=1)
-    all_h0 = np.concatenate(h0_parts, axis=1)
-    all_h1 = np.concatenate(h1_parts, axis=1)
-    k_out = min(int(top_k), int(all_t.shape[1]))
-    out_b = np.full((Q, k_out), -1, dtype=np.int32)
-    out_t = np.full((Q, k_out), -1, dtype=np.int32)
-    for r in range(Q):
-        val = all_t[r] >= 0
-        if not np.any(val):
-            continue
-        vi = np.nonzero(val)[0]
-        ord_r = vi[np.lexsort((all_h1[r, vi], all_h0[r, vi], -np.round(all_s[r, vi].astype(np.float64), 6)))]
-        sel = ord_r[:k_out]
-        m = len(sel)
-        out_b[r, :m] = all_b[r, sel]
-        out_t[r, :m] = all_t[r, sel]
-    return out_b, out_t
+    acc = BlockTopK(top_k, digests=blk_digs)
+    for bi, (ti, scores) in enumerate(zip(per_blk_ids, per_blk_scores)):
+        acc.add(bi, ti, scores)
+    return acc.result()
 
 
 def _retrieve_locus_fm_barycenters(
@@ -143,19 +111,18 @@ def _retrieve_locus_fm_barycenters(
     if k_bary <= 0:
         return None
     multi_blk = len(idx.blocks) > 1
-    ids_l, sc_l = [], []
+    best = BlockTopK(k_bary, digests=blk_digs)
     for bi, blk in enumerate(idx.blocks):
         if blk.n_targets <= 0:
-            ids_l.append(np.empty((M, 0), dtype=np.int32))
-            sc_l.append(np.empty((M, 0), dtype=np.float32))
             continue
         di_b, ds_b = fm.dense_topk_whitened(
             bary_wq, blk, min(blk.n_targets, k_bary), device=dev, return_scores=True, blk_digs=blk_digs[bi],
         )
-        ids_l.append(di_b); sc_l.append(ds_b)
+        best.add(bi, di_b, ds_b)
+        del di_b, ds_b
         if multi_blk:
             blk.release_transient()
-    return _merge_digest_tiebreak_topk(ids_l, sc_l, k_bary, blk_digs)
+    return best.result()
 
 
 def default_inclusion_evalue(total_aa: int | float, total_targets: int = 1) -> float:
@@ -178,11 +145,12 @@ def get_block_digests(blk) -> tuple[np.ndarray, np.ndarray]:
     cached = getattr(blk, "_seq_digests_u64", None)
     if cached is not None and len(cached[0]) == blk.n_targets:
         return cached
-    ha = blk._target_views()
-    digs = target_seq_digests_u64(ha["t_offsets"], ha["t_aa"])
-    if getattr(blk, '_gpu_dp', None) is not None:
-        from . import _stream
-        _stream._forget(_stream._mapping(ha['t_aa']))
+    aa = np.ascontiguousarray(blk.t_aa)
+    digs = target_seq_digests_u64(blk.t_offsets, aa)
+    # The digest scan can precede any device upload. Do not leave the
+    # entire database resident while preparing the first query chunk.
+    from . import _stream
+    _stream._forget(_stream._mapping(aa))
     blk._seq_digests_u64 = digs
     return digs
 
@@ -441,15 +409,15 @@ def _run_box_tracebacks_by_block(
     flat_pools: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     for bi_r, blist in boxes_by_bi.items():
         blk = idx.blocks[bi_r]
-        ha = blk._target_views()
         # Existing translated jobs are tuples; protein jobs already have
         # compact columns. Preserve input order for the reverse mapping.
         coords = np.asfortranarray(blist, dtype=np.int32)
         pq_b, pt_b, pqo_b, pql_b, pto_b, ptl_b = coords[:,2:].T
+        from ._execution import selected_arrays
+        dev_b = q_gpu["q_aa"].device if use_gpu and q_gpu is not None else None
+        ha, t_gpu_b = selected_arrays(blk, dev_b, pt_b if len(idx.blocks) > 1 else None)
         cpp_res = None
         if use_gpu and q_gpu is not None:
-            dev_b = q_gpu["q_aa"].device
-            t_gpu_b = blk.get_gpu_dp(dev_b)
             if t_gpu_b is not None:
                 set_rvq_conf_lut(rvq_lut, device=dev_b)
                 cpp_res = fsw3_trace_box_columns_batch_cuda(
@@ -463,6 +431,11 @@ def _run_box_tracebacks_by_block(
                         ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"], q_prof_cur,
                     ),
                 )
+            # The gathered columns own their output. Keep a single working
+            # store across many blocks instead of pinning all traced targets.
+            if len(idx.blocks) > 1:
+                del t_gpu_b
+                blk.release_transient()
         if cpp_res is None:
             cpp_res = fsw3_trace_box_columns_batch_fast(
                 pq_b, pt_b, pqo_b, pql_b, pto_b, ptl_b,
@@ -769,7 +742,7 @@ def build_blastp_round_profiles_columnar(
 
     # Pre-fetch OpenMP C++ 128-bit target digests per block (O(1) array indexing!)
     blk_digs = [get_block_digests(b) for b in idx.blocks]
-    blk_toff = [b._target_views()["t_offsets"] for b in idx.blocks]
+    blk_toff = [np.ascontiguousarray(b.t_offsets, dtype=np.int64) for b in idx.blocks]
     qh0_all, qh1_all = q_digests_u64
 
     # Seed choice depends only on scores, identities and target names. Resolve
@@ -1087,7 +1060,7 @@ def build_blastx_round_profiles(
     """OpenMP C++ accelerated, per-locus isolated 6-frame blastx Pass-2 profile builder (active windows only)."""
     blocks_by_id = {b.block_id: (bi, b) for bi, b in enumerate(idx.blocks)}
     blk_digs = [get_block_digests(b) for b in idx.blocks]
-    blk_toff = [b._target_views()["t_offsets"] for b in idx.blocks]
+    blk_toff = [np.ascontiguousarray(b.t_offsets, dtype=np.int64) for b in idx.blocks]
     rvq_lut_bx = rvq_conf_scale_lut(getattr(models, "c_cal", None), getattr(idx, "t_conf_packed", False))
     set_rvq_conf_lut(rvq_lut_bx, device="cpu")
     excl_self_name = bool(_TEST_EXCLUDE_SELF_SEEDS_FLAG)

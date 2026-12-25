@@ -107,10 +107,10 @@ def test_tandem_repeat_periods_1_to_30_and_one_residue_continuity():
 
 
 def test_karlin_altschul_r11_seed_and_v11_pxdb_comp_bias_compat():
-    """Verify the retained R11 boundary, active projection cost, ABI v7 and unchanged 3Di composition model."""
-    assert fast_cpu.SEQCPU_ABI_VERSION == 8
+    """Verify the retained R11 boundary, active projection cost, ABI v9 and unchanged 3Di composition model."""
+    assert fast_cpu.SEQCPU_ABI_VERSION == 10
     lib_sc = fast_cpu._load_seqcpu_lib()
-    assert int(lib_sc.parallax_seqcpu_abi_version()) == 8
+    assert int(lib_sc.parallax_seqcpu_abi_version()) == 10
     # The older public native routine keeps its R11 boundary. Production
     # uses all seven lines of the Fano plane and a four-letter projection.
     assert fast_cpu._derive_r11_zero_llr_seed_score() == 26

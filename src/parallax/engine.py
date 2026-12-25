@@ -64,12 +64,12 @@ from .prefilter import (
 from .dp import (
     fsw3_dual_score_batch_cpu, set_rvq_conf_lut,
     _CPU_DP_IS_INT16, fsw3_dual_score_batch_cuda,
-    fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
+    fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB, derive_3di_ka_equilibrium,
 )
 from .evalue import (
     EValueCalibrator, BLOSUM62_REL_ENTROPY_NATS, JOINT_REL_ENTROPY_NATS, _compute_analytical_joint_entropy,
     edge_corrected_area, compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, set_mgf_rvq_conf_lut, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
-    clamped_exp_evalue,
+    clamped_exp_evalue, compute_tblastx_areas_batch_numba,
 )
 from ._host_arrays import (
     dna_to_2strand_codons, compute_3di_comp_bias_cpu, compute_target_3di_bias_u8,
@@ -770,6 +770,91 @@ class ParallaxBlock:
                 out[ws:we] = bi.cpu().numpy().astype(np.int32)
                 if out_s is not None: out_s[ws:we] = bv.cpu().numpy().astype(np.float32)
         return (out, out_s) if return_scores else out
+
+    @torch.no_grad()
+    def dense_topk_windows_per_target(
+        self,
+        win_pooled_3f: np.ndarray,
+        top_k_wins: int,
+        device: str | torch.device = "cuda",
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exact query-independent transpose of `dense_topk_windows` for swapped tblastn / tblastx D2:
+        for each target protein `t` in `self` (a user query), retrieves its top `min(W, top_k_wins)`
+        subject genomic windows `w` by `max_{f in {0,1,2}} cos(win_pooled_3f[w, f], t_pq[t])`.
+        100% invariant to other targets in `self` and to block splitting (1b == Nb).
+        """
+        W = int(win_pooled_3f.shape[0])
+        N = int(self.n_targets)
+        if W == 0 or N == 0 or top_k_wins <= 0 or self.t_pq is None or self.pq_centroids is None:
+            return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32)
+        k_eff = min(W, int(top_k_wins))
+        use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
+        dev = torch.device(device if use_gpu else "cpu")
+
+        # Prepare centered unit-norm window embeddings (W, 3, D)
+        mu_raw = self.t_emb_mean.astype(np.float32) if getattr(self, 't_emb_mean', None) is not None else None
+        wp = np.asarray(win_pooled_3f, dtype=np.float32)
+        if mu_raw is not None and mu_raw.shape[0] == wp.shape[2]:
+            wp = wp - mu_raw[None, None, :]
+        wn = np.linalg.norm(wp, axis=2, keepdims=True)
+        valid_f = (wn[:, :, 0] > 1e-6)
+        wp = np.where(valid_f[:, :, None], wp / np.maximum(wn, 1e-8), 0.0).astype(np.float32)
+        wp_t = torch.from_numpy(wp).to(dev)  # (W, 3, D)
+        vf_t = torch.from_numpy(valid_f).to(dev)  # (W, 3)
+
+        # Decode PQ targets in bounded chunks so peak VRAM stays tiny even for 100k+ queries
+        cb = torch.from_numpy(self.pq_centroids.astype(np.float32)).to(dev)  # (M, K, ds)
+        M, K_pq, ds = cb.shape
+        tpq_all = self.t_pq  # (N, M) uint8
+        t_chunk = min(N, 2048 if use_gpu else 512)
+        w_chunk = min(W, 2048 if use_gpu else 512)
+
+        out_w = np.empty((N, k_eff), dtype=np.int32)
+        ar_m = torch.arange(M, device=dev).unsqueeze(0)
+        for ts in range(0, N, t_chunk):
+            te = min(N, ts + t_chunk)
+            bt = te - ts
+            codes = torch.from_numpy(np.array(tpq_all[ts:te], dtype=np.uint8, copy=True)).to(dev, dtype=torch.long)
+            t_vec = cb[ar_m, codes].reshape(bt, M * ds)  # (bt, D)
+            tn = torch.linalg.norm(t_vec, dim=1, keepdim=True)
+            t_vec = t_vec / torch.clamp(tn, min=1e-8)
+
+            best_s = torch.full((bt, k_eff), -1e9, dtype=torch.float32, device=dev)
+            best_i = torch.full((bt, k_eff), -1, dtype=torch.int64, device=dev)
+            for ws in range(0, W, w_chunk):
+                we = min(W, ws + w_chunk)
+                bw = we - ws
+                # (bt, D) @ (D, bw*3) -> (bt, bw, 3) -> max over 3 valid frames
+                sc3 = torch.matmul(t_vec, wp_t[ws:we].reshape(bw * 3, M * ds).T).reshape(bt, bw, 3)
+                sc3 = sc3.masked_fill(~vf_t[ws:we].unsqueeze(0), -1e9)
+                sc_w = sc3.max(dim=2).values  # (bt, bw)
+                # Deterministic tie-break by smaller canonical window index (no cross-target coupling)
+                idx_w = torch.arange(ws, we, dtype=torch.int64, device=dev).unsqueeze(0).expand(bt, bw)
+                sc_q = torch.round(sc_w.to(torch.float64) * 1e6).to(torch.int64)
+                key_w = (sc_q << 31) + (W - 1 - idx_w)
+                if ws == 0 and bw <= k_eff:
+                    best_k = torch.full((bt, k_eff), -(1 << 62), dtype=torch.int64, device=dev)
+                    best_k[:, :bw] = key_w
+                    best_s[:, :bw] = sc_w
+                    best_i[:, :bw] = idx_w
+                elif ws == 0:
+                    top_k_v, top_pos = torch.topk(key_w, k_eff, dim=1, largest=True, sorted=True)
+                    best_k = top_k_v
+                    best_s = torch.gather(sc_w, 1, top_pos)
+                    best_i = torch.gather(idx_w, 1, top_pos)
+                else:
+                    comb_k = torch.cat([best_k, key_w], dim=1)
+                    comb_s = torch.cat([best_s, sc_w], dim=1)
+                    comb_i = torch.cat([best_i, idx_w], dim=1)
+                    best_k, top_pos = torch.topk(comb_k, k_eff, dim=1, largest=True, sorted=True)
+                    best_s = torch.gather(comb_s, 1, top_pos)
+                    best_i = torch.gather(comb_i, 1, top_pos)
+            valid_sel = (best_s > -1e8) & (best_i >= 0)
+            out_w[ts:te] = torch.where(valid_sel, best_i, torch.full_like(best_i, -1)).cpu().numpy().astype(np.int32)
+
+        t_idx, _ = np.nonzero(out_w >= 0)
+        w_idx = out_w[out_w >= 0]
+        return w_idx.astype(np.int32), t_idx.astype(np.int32)
 
     def release_transient(self):
         """Free transient CSR and GPU tensors (called between blocks on multi-block databases)."""
@@ -1477,6 +1562,30 @@ def _apply_multiblock_adaptive_extension(
     return out_b, out_t
 
 
+def _calc_bx_areas_for_pairs(
+    pq_a: np.ndarray,
+    pt_a: np.ndarray,
+    qd_a: dict,
+    ha_a: dict,
+    blk_a,
+    idx_a: ParallaxIndex,
+    k0_v: float,
+    h_v: float,
+) -> np.ndarray:
+    """Compute exact Altschul-Gish pair areas honoring `_nuc_area_override` (blastx, swapped tblastn, or tblastx)."""
+    _nao = qd_a.get("_nuc_area_override")
+    if _nao is None:
+        return compute_pair_areas_batch_numba(pq_a, pt_a, qd_a["q_nt_lens"], ha_a["t_offsets"], float(idx_a.total_aa), idx_a.n_targets, k0_v, h_v, False)
+    if _nao[0] == "swapped_tblastn":
+        return _nao[1].areas(pt_a, ha_a["t_offsets"], k0_v, h_v)
+    t_nt_blk = _nao[4][int(blk_a.block_id)]
+    return compute_tblastx_areas_batch_numba(pq_a, pt_a, _nao[3], t_nt_blk, float(_nao[1]), int(_nao[2]), k0_v, h_v, bool(_nao[5]))
+
+
+def _is_swapped_nuc_override(nao) -> bool:
+    return nao is not None and (nao[0] == "swapped_tblastn" or (nao[0] == "tblastx" and bool(nao[5])))
+
+
 def _search_chunk_against_block(
     qdata: dict, q_alpha_joint: np.ndarray, q_alpha_pref: np.ndarray, q_alpha_zero: np.ndarray, q_bias: np.ndarray,
     blk: ParallaxBlock, idx: ParallaxIndex, models: ParallaxModels,
@@ -1508,8 +1617,8 @@ def _search_chunk_against_block(
     t1 = time.perf_counter()
     _fm_raw = getattr(models, "fold_manifold", None)
     fm = _fm_raw if (use_joint_channel and use_dense_prefilter and _fm_raw is not None and _fm_raw.supports_block(blk)) else None
-    k_init = SPARSE_TOP_K
     k_cap = min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs))
+    k_init = k_cap if _is_swapped_nuc_override(qdata.get("_nuc_area_override")) else min(blk.n_targets, SPARSE_TOP_K)
     stored_ids = None
     if preselected is not None:
         pair_wid, pair_q, pair_t, pair_off, pair_len = preselected
@@ -1572,26 +1681,37 @@ def _search_chunk_against_block(
         pair_len = qdata["win_q_len"][w_ids].astype(np.int32)
 
         # Always-on memory-bounded PQ-60 dense retrieval (max over 3 reading frames per window -> exact <=128 pairs/window!)
+        _is_swp_blk = _is_swapped_nuc_override(qdata.get("_nuc_area_override"))
         if use_dense_prefilter and use_joint_channel and blk.n_targets > 0:
             w_has = (np.linalg.norm(qdata["win_pooled"], axis=2) > 1e-6).any(axis=1)
             if w_has.any():
                 vw = np.nonzero(w_has)[0]
-                # Cap dense retrieval at SPARSE_TOP_K (128) and keep stock PQ cosine retrieval for blastx
-                # (full-protein whitened W_qtr amplifies pooling noise on 150-300 bp fragments; whitened B stays for 3rd-channel corroboration).
-                k_dense = min(blk.n_targets, SPARSE_TOP_K)
-                top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], k_dense, device=dev)
-                k_eff = top_idx.shape[1]
-                if k_eff > 0:
-                    d_wids = np.repeat(vw, k_eff)
-                    d_t = top_idx.reshape(-1).astype(np.int32)
-                    ok_d = d_t >= 0
-                    if np.any(ok_d):
-                        d_wids = d_wids[ok_d]
+                if _is_swp_blk:
+                    _dw_loc, _dt_loc = blk.dense_topk_windows_per_target(qdata["win_pooled"][vw], SPARSE_TOP_K, device=dev)
+                    if len(_dw_loc) > 0:
+                        d_wids = vw[_dw_loc]
                         pair_wid = np.concatenate([pair_wid, d_wids.astype(np.int32)])
                         pair_q = np.concatenate([pair_q, qdata["win_q_idx"][d_wids].astype(np.int32)])
-                        pair_t = np.concatenate([pair_t, d_t[ok_d]])
+                        pair_t = np.concatenate([pair_t, _dt_loc.astype(np.int32)])
                         pair_off = np.concatenate([pair_off, qdata["win_q_off"][d_wids].astype(np.int32)])
                         pair_len = np.concatenate([pair_len, qdata["win_q_len"][d_wids].astype(np.int32)])
+                else:
+                    # Cap dense retrieval at SPARSE_TOP_K (128) and keep stock PQ cosine retrieval for blastx
+                    # (full-protein whitened W_qtr amplifies pooling noise on 150-300 bp fragments; whitened B stays for 3rd-channel corroboration).
+                    k_dense = min(blk.n_targets, SPARSE_TOP_K)
+                    top_idx = blk.dense_topk_windows(qdata["win_pooled"][vw], k_dense, device=dev)
+                    k_eff = top_idx.shape[1]
+                    if k_eff > 0:
+                        d_wids = np.repeat(vw, k_eff)
+                        d_t = top_idx.reshape(-1).astype(np.int32)
+                        ok_d = d_t >= 0
+                        if np.any(ok_d):
+                            d_wids = d_wids[ok_d]
+                            pair_wid = np.concatenate([pair_wid, d_wids.astype(np.int32)])
+                            pair_q = np.concatenate([pair_q, qdata["win_q_idx"][d_wids].astype(np.int32)])
+                            pair_t = np.concatenate([pair_t, d_t[ok_d]])
+                            pair_off = np.concatenate([pair_off, qdata["win_q_off"][d_wids].astype(np.int32)])
+                            pair_len = np.concatenate([pair_len, qdata["win_q_len"][d_wids].astype(np.int32)])
 
         if prev_survivors is not None and len(prev_survivors[0]) > 0:
             ps_q, ps_t, ps_o, ps_l = prev_survivors
@@ -1705,11 +1825,11 @@ def _search_chunk_against_block(
                 )
             l_tau = win_tau[sat_w]
             l_inv_sq = 1.0 / np.sqrt(np.maximum(1.0, l_tau))
-            l_ae = compute_pair_areas_batch_numba(last_q, last_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+            l_ae = _calc_bx_areas_for_pairs(last_q, last_t, qdata, ha, blk, idx, cal_e.K0, cal_e.h_entropy)
             l_ev_e = clamped_exp_evalue(bonf * cal_e.K0 * l_ae, (cal_e.lam0 * l_inv_sq) * l_se)
             ext_thr = min(evalue, 1e-3)
             if use_joint_channel:
-                l_aj = compute_pair_areas_batch_numba(last_q, last_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
+                l_aj = _calc_bx_areas_for_pairs(last_q, last_t, qdata, ha, blk, idx, cal_j.K0, cal_j.h_entropy)
                 l_ev_j = clamped_exp_evalue(bonf * cal_j.K0 * l_aj, (cal_j.lam0 * l_inv_sq) * l_sj)
                 need_ext = sat_w[np.minimum(l_ev_e, l_ev_j) <= ext_thr]
             else:
@@ -1767,14 +1887,14 @@ def _search_chunk_against_block(
     t3 = time.perf_counter()
     tau_per_pair = win_tau[pair_wid]
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
-    p_areas_e = compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+    p_areas_e = _calc_bx_areas_for_pairs(pair_q, pair_t, qdata, ha, blk, idx, cal_e.K0, cal_e.h_entropy)
     _LAM_E_UB = 2.41
     _LAM_J_UB = 1.00
     ev_nom_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (_LAM_E_UB * cal_e.lam0 * inv_sq_tau) * sc_evo)
     b_fold = np.zeros(len(pair_q), dtype=np.float32) if (use_joint_channel and fm is not None) else None
     p_areas_c = None
     if use_joint_channel:
-        p_areas_j = compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
+        p_areas_j = _calc_bx_areas_for_pairs(pair_q, pair_t, qdata, ha, blk, idx, cal_j.K0, cal_j.h_entropy)
         ev_nom_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (_LAM_J_UB * cal_j.lam0 * inv_sq_tau) * sc_jnt)
         q_err_fac_pre = None
         if (not use_gpu_blk) and _CPU_DP_IS_INT16:
@@ -1782,7 +1902,7 @@ def _search_chunk_against_block(
             q_err_fac_pre = np.exp(np.minimum(50.0, lam_max * (pair_len.astype(np.float64) / 64.0)))
         if fm is not None:
             # Since K_c_x == cal_j.K0 (exact Karlin-Altschul prefactor!), reuse p_areas_j directly when equal (0 extra memory!)
-            p_areas_c = p_areas_j if abs(K_c_x - cal_j.K0) <= 1e-12 * max(1.0, abs(cal_j.K0)) else compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, K_c_x, cal_j.h_entropy, False)
+            p_areas_c = p_areas_j if abs(K_c_x - cal_j.K0) <= 1e-12 * max(1.0, abs(cal_j.K0)) else _calc_bx_areas_for_pairs(pair_q, pair_t, qdata, ha, blk, idx, K_c_x, cal_j.h_entropy)
             x_nm_c = (_LAM_J_UB * lam_c_x * inv_sq_tau) * sc_jnt
             ev_ceil = clamped_exp_evalue(bonf * K_c_x * p_areas_c, harmonic_upper_bound(x_nm_c, fm.b_max))
             ev_thr_b = (float(evalue) * q_err_fac_pre) if q_err_fac_pre is not None else float(evalue)
@@ -1918,7 +2038,7 @@ def _search_chunk_against_block(
                 gpu_j = solve_joint_product_mgf_ya_cuda(
                     s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need],
                     qdata["s_offsets"], ha["t_offsets"], q_gpu, t_gpu,
-                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, False, w_3di=w3_cur,
+                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), (derive_3di_ka_equilibrium(MAT3DI_NATS)[0] if qdata.get("_nuc_area_override") is not None else idx.bg3), False, w_3di=w3_cur,
                 ) if use_gpu_blk else None
                 if gpu_j is not None:
                     lam_3d_ratio[j_need] = gpu_j
@@ -1927,7 +2047,7 @@ def _search_chunk_against_block(
                         s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need],
                         qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
                         q_alpha_joint, q_bias, ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
-                        BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, False,
+                        BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), (derive_3di_ka_equilibrium(MAT3DI_NATS)[0] if qdata.get("_nuc_area_override") is not None else idx.bg3), False,
                         q_3di_prof_flat=qdata.get("q_3di_prof"), t_rvq_flat=ha["t_rvq"], rvq_cb=models.rvq_cb, w_3di=w3_cur,
                         target_budget_bytes=_stream.hardware_bytes(t_gpu),
                     )
@@ -1984,8 +2104,20 @@ def _search_chunk_against_block(
         t_accum["t_evalue_s"] += time.perf_counter() - t3
         return per_q_hits
 
-    cap_per_q = max(max_target_seqs * 6, 512)
-    selected = _compact.rank_hits(nom_idx, pass_i, pair_q, ev_arr, bits_arr, cap_per_q, 1)
+    _nao_rk = qdata.get("_nuc_area_override")
+    _swp_rk = _is_swapped_nuc_override(_nao_rk)
+    _swp_tile_to_rec = None
+    if _swp_rk:
+        if isinstance(_nao_rk[-1], dict):
+            _umax_t = int(_nao_rk[-2])
+            _swp_tile_to_rec = _nao_rk[-1]
+        else:
+            _umax_t = int(_nao_rk[-1])
+        cap_per_q = max(_umax_t * 16, 2048)
+        selected = _compact.rank_hits(nom_idx, pass_i, pair_t, ev_arr, bits_arr, cap_per_q, 0)
+    else:
+        cap_per_q = max(max_target_seqs * 6, 512)
+        selected = _compact.rank_hits(nom_idx, pass_i, pair_q, ev_arr, bits_arr, cap_per_q, 1)
     if len(selected):
         fk = nom_idx[selected]
         fpq = pair_q[fk]; fpt = pair_t[fk]; fpo = pair_off[fk]; fpl = pair_len[fk]
@@ -2016,7 +2148,15 @@ def _search_chunk_against_block(
                         q_3di_prof_flat=q_prof,
                     )
 
-        front = _compact.target_frontier(fpq, fpt, max_target_seqs)
+        if _swp_rk:
+            if _swp_tile_to_rec is not None:
+                _rec_of_q = np.array([int(_swp_tile_to_rec.get(nm, i)) for i, nm in enumerate(qdata["q_names"])], dtype=np.int32)
+                _subj_key = _rec_of_q[fpq >> 1]
+            else:
+                _subj_key = fpq >> 1
+            front = _compact.target_frontier(fpt, _subj_key, _umax_t, shift=0)
+        else:
+            front = _compact.target_frontier(fpq, fpt, max_target_seqs)
         if front is None:
             trace_targets()
         else:
@@ -2053,6 +2193,7 @@ def search(
     return_hits: bool = True,
     quiet: bool = False,
     return_stats: bool = False,
+    _nuc_area_override: tuple | None = None,
 ):
     """Streaming, block-sharded PARALLAX blastx search (zero tuning knobs, bounded RAM for 100M+ reads & nr!)."""
     if isinstance(num_iterations, bool) or not isinstance(num_iterations, (int, np.integer)) or int(num_iterations) not in (1, 2):
@@ -2112,6 +2253,13 @@ def search(
             (enc_f32 * compute_3di_comp_bias_cpu(qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], MAT3DI_NATS, q_stride=3, q_3di_prof_flat=qdata.get("q_3di_prof")))
             if use_joint_channel else np.zeros(len(qdata["q_aa"]), dtype=np.float32)
         )
+        if _nuc_area_override is not None:
+            if _nuc_area_override[0] == "swapped_tblastn":
+                qdata["_nuc_area_override"] = _nuc_area_override
+            else:
+                _qmap = _nuc_area_override[3]
+                _qarr = np.array([int(_qmap[nm]) for nm, _ in recs], dtype=np.int32)
+                qdata["_nuc_area_override"] = ("tblastx", float(_nuc_area_override[1]), int(_nuc_area_override[2]), _qarr, _nuc_area_override[4], bool(_nuc_area_override[5]), int(_nuc_area_override[6]), *_nuc_area_override[7:])
         t_accum["t_encode_s"] += time.perf_counter() - te0
         return qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias
 
@@ -2292,8 +2440,8 @@ def search(
         W_ch = len(qd_p["win_q_idx"])
         sp_ids_l, sp_sc_l = [], []
         dn_ids_l, dn_sc_l = [], []
-        k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
         k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work))
+        k_sp_init = k_sp_g if _is_swapped_nuc_override(qd_p.get("_nuc_area_override")) else min(idx.n_targets, SPARSE_TOP_K)
         k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
         _blk_offs = []
         _acc_off = 0
@@ -2334,11 +2482,16 @@ def search(
                     )
                 sp_ids_l.append(ct_b); sp_sc_l.append(cs_b)
             if len(vw) > 0 and blk.n_targets > 0:
-                di_b, ds_b = blk.dense_topk_windows(qd_p["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
-                dn_ids_l.append(di_b); dn_sc_l.append(ds_b)
+                if _is_swapped_nuc_override(qd_p.get("_nuc_area_override")):
+                    _sw_w, _sw_t = blk.dense_topk_windows_per_target(qd_p["win_pooled"][vw], SPARSE_TOP_K, device=dev)
+                    dn_ids_l.append((vw[_sw_w], _sw_t))
+                else:
+                    di_b, ds_b = blk.dense_topk_windows(qd_p["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
+                    dn_ids_l.append(di_b); dn_sc_l.append(ds_b)
             blk.release_transient()
         g_sp_b, g_sp_t = _merge_multiblock_topk(sp_ids_l, sp_sc_l, k_sp_g, blk_offsets=_blk_offs) if sp_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
-        g_dn_b, g_dn_t = _merge_multiblock_topk(dn_ids_l, dn_sc_l, k_dn_g, blk_offsets=_blk_offs) if dn_ids_l else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
+        _mb_swp1 = _is_swapped_nuc_override(qd_p.get("_nuc_area_override"))
+        g_dn_b, g_dn_t = (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32)) if (_mb_swp1 or not dn_ids_l) else _merge_multiblock_topk(dn_ids_l, dn_sc_l, k_dn_g, blk_offsets=_blk_offs)
         if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init:
             _win_tau_g = compute_tau_pairs_cpu(qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"], qd_p["s_offsets"], qd_p["q_aa"], False)
             _fm_r = getattr(models, "fold_manifold", None)
@@ -2375,10 +2528,10 @@ def search(
                             go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J, force_fp32=True,
                         )
                     _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _win_tau_g[_w_s]))
-                    _ae_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_p["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+                    _ae_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_p, _ha_s, _blk_s, idx, cal_e.K0, cal_e.h_entropy)
                     _ev_s = clamped_exp_evalue(_bonf_g * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
                     if use_joint_channel:
-                        _aj_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_p["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
+                        _aj_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_p, _ha_s, _blk_s, idx, cal_j.K0, cal_j.h_entropy)
                         _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bonf_g * cal_j.K0 * _aj_s, (cal_j.lam0 * _inv_s) * _sj_s))
                     out_n[_sel] = _ev_s <= _ext_thr_g
                     _blk_s.release_transient()
@@ -2394,7 +2547,11 @@ def search(
                 if m_sp.any():
                     wi_s, _ = np.nonzero(m_sp)
                     pw_l.append(wi_s.astype(np.int32)); pt_l.append(g_sp_t[m_sp].astype(np.int32))
-            if g_dn_b.size > 0:
+            if _mb_swp1 and bi < len(dn_ids_l):
+                _sw_w, _sw_t = dn_ids_l[bi]
+                if len(_sw_w) > 0:
+                    pw_l.append(_sw_w.astype(np.int32)); pt_l.append(_sw_t.astype(np.int32))
+            elif g_dn_b.size > 0:
                 m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
                 if m_dn.any():
                     wi_d, _ = np.nonzero(m_dn)
@@ -2640,12 +2797,19 @@ def search(
                                 qaj = zf["q_alpha_joint"]
                                 qap = zf["q_alpha_pref"] if "q_alpha_pref" in zf.files else qaj
                                 qbi = zf["q_bias"]
+                            if _nuc_area_override is not None:
+                                if _nuc_area_override[0] == "swapped_tblastn":
+                                    qd["_nuc_area_override"] = _nuc_area_override
+                                else:
+                                    _qmap = _nuc_area_override[3]
+                                    _qarr = np.array([int(_qmap[nm]) for nm in qd["q_names"]], dtype=np.int32)
+                                    qd["_nuc_area_override"] = ("tblastx", float(_nuc_area_override[1]), int(_nuc_area_override[2]), _qarr, _nuc_area_override[4], bool(_nuc_area_override[5]), int(_nuc_area_override[6]), *_nuc_area_override[7:])
                             return qd, qaj, qap, np.zeros_like(qaj), qbi
 
                         def _run_block_outer_pass(prefix: str, chunk_ids: list[int], out_h_prefix: str, prev_by_ci_bi=None, pass2_joint_only: bool = False, skip_by_ci_bi=None, out_seed_prefix: str | None = None):
                             t_mp0 = time.perf_counter()
-                            k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
                             k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work))
+                            k_sp_init = k_sp_g if _is_swapped_nuc_override(_nuc_area_override) else min(idx.n_targets, SPARSE_TOP_K)
                             k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
                             _blk_offs_mc = []
                             _acc_mc = 0
@@ -2697,19 +2861,24 @@ def search(
                                         pf_d["ct"] = ct_b; pf_d["cs"] = cs_b
                                         del q_gpu
                                     if len(vw) > 0 and blk.n_targets > 0:
-                                        di_b, ds_b = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
-                                        pf_d["di"] = di_b; pf_d["ds"] = ds_b
+                                        if _is_swapped_nuc_override(_nuc_area_override):
+                                            _sw_w, _sw_t = blk.dense_topk_windows_per_target(qdata["win_pooled"][vw], SPARSE_TOP_K, device=dev)
+                                            pf_d["sw_w"] = vw[_sw_w].astype(np.int32); pf_d["sw_t"] = _sw_t.astype(np.int32)
+                                        else:
+                                            di_b, ds_b = blk.dense_topk_windows(qdata["win_pooled"][vw], min(blk.n_targets, k_dn_g), device=dev, return_scores=True)
+                                            pf_d["di"] = di_b; pf_d["ds"] = ds_b
                                     np.savez(td / f"pf_{prefix}_{bi:04d}_{ci:06d}.npz", **pf_d)
                                     del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, pf_d
                                 blk.release_transient()
                             # Merge per-chunk global top-K + optional prev_surv!
                             for ci in chunk_ids:
-                                sp_il, sp_sl, dn_il, dn_sl = [], [], [], []
+                                sp_il, sp_sl, dn_il, dn_sl, sw_by_bi = [], [], [], [], {}
                                 for bi in range(len(idx.blocks)):
                                     pfp = td / f"pf_{prefix}_{bi:04d}_{ci:06d}.npz"
                                     with np.load(pfp) as pz:
                                         if "ct" in pz.files: sp_il.append(pz["ct"]); sp_sl.append(pz["cs"])
                                         if "di" in pz.files: dn_il.append(pz["di"]); dn_sl.append(pz["ds"])
+                                        if "sw_w" in pz.files: sw_by_bi[bi] = (pz["sw_w"].copy(), pz["sw_t"].copy())
                                     pfp.unlink(missing_ok=True)
                                 g_sp_b, g_sp_t = _merge_multiblock_topk(sp_il, sp_sl, k_sp_g, blk_offsets=_blk_offs_mc) if sp_il else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
                                 g_dn_b, g_dn_t = _merge_multiblock_topk(dn_il, dn_sl, k_dn_g, blk_offsets=_blk_offs_mc) if dn_il else (np.empty((0, 0), dtype=np.int32), np.empty((0, 0), dtype=np.int32))
@@ -2752,10 +2921,10 @@ def search(
                                                     go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J, force_fp32=True,
                                                 )
                                             _inv_s = 1.0 / np.sqrt(np.maximum(1.0, _wt_mc[_w_s]))
-                                            _ae_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_mc["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+                                            _ae_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_mc, _ha_s, _blk_s, idx, cal_e.K0, cal_e.h_entropy)
                                             _ev_s = clamped_exp_evalue(_bnf_mc * cal_e.K0 * _ae_s, (cal_e.lam0 * _inv_s) * _se_s)
                                             if use_joint_channel:
-                                                _aj_s = compute_pair_areas_batch_numba(_q_s, _t_s, qd_mc["q_nt_lens"], _ha_s["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
+                                                _aj_s = _calc_bx_areas_for_pairs(_q_s, _t_s, qd_mc, _ha_s, _blk_s, idx, cal_j.K0, cal_j.h_entropy)
                                                 _ev_s = np.minimum(_ev_s, clamped_exp_evalue(_bnf_mc * cal_j.K0 * _aj_s, (cal_j.lam0 * _inv_s) * _sj_s))
                                             out_n[_sel] = _ev_s <= _thr_mc
                                             _blk_s.release_transient()
@@ -2783,7 +2952,11 @@ def search(
                                         if m_sp.any():
                                             wi_s, _ = np.nonzero(m_sp)
                                             pw_l.append(wi_s.astype(np.int32)); pt_l.append(g_sp_t[m_sp].astype(np.int32))
-                                    if g_dn_b.size > 0:
+                                    if bi in sw_by_bi:
+                                        _sw_w, _sw_t = sw_by_bi[bi]
+                                        if len(_sw_w) > 0:
+                                            pw_l.append(_sw_w); pt_l.append(_sw_t)
+                                    elif g_dn_b.size > 0:
                                         m_dn = (g_dn_b == bi) & (g_dn_t >= 0)
                                         if m_dn.any():
                                             wi_d, _ = np.nonzero(m_dn)

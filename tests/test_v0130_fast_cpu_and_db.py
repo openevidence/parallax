@@ -710,7 +710,7 @@ def test_v0140_seqcpu_abi_v3_mgf_parity_and_unrelated_blocks_guard(tmp_path):
     from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 8
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 10
 
     # 1. Pure-BLOSUM62 20-AA MGF exact parity vs host_arrays::evo_mgf_two_sided_cpp!
     ha = fc._load_host_arrays_lib()
@@ -970,7 +970,7 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 8
+    assert int(lib.parallax_seqcpu_abi_version()) == fc.SEQCPU_ABI_VERSION == 10
 
     # 1. AVX2 vs scalar bit-exactness with tight, exact, loose, and disabled (0) stop_scores
     rng = np.random.default_rng(202612)
@@ -1069,12 +1069,12 @@ def test_fast_layer3_early_stop_beats_first_passer_and_avx2_scalar_parity(tmp_pa
 
 
 def test_v0150_two_hit_diag_dedup_and_query_shuffle_invariance(tmp_path):
-    """Verify the projective search at the ABI v7 boundary is query-order and reverse-complement invariant."""
+    """Verify the projective search at the ABI v9 boundary is query-order and reverse-complement invariant."""
     import random
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == 8
+    assert lib.parallax_seqcpu_abi_version() == 10
     assert fc.FAST_N_SHAPES == 7
     assert fc.FAST_DIAG_WIN == 48
 
@@ -1148,7 +1148,7 @@ def test_v0150_compact_address_regimes_spill_and_direct_c_guards():
     from parallax import fast_cpu as fc
 
     lib = fc._load_seqcpu_lib()
-    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 8
+    assert lib.parallax_seqcpu_abi_version() == fc.SEQCPU_ABI_VERSION == 10
     ptr = fc._ptr
 
     t_aa = np.array([7, 9, 10, 17, 4, 18, 19, 8, 14, 2, 3, 11, 13, 15, 16, 0, 5, 12, 1, 6], dtype=np.uint8)

@@ -37,7 +37,7 @@ from .dp import (
 )
 from ._fold_manifold import build_blastp_subwindow_spans, harmonic_upper_bound, merge_corroborated_channel
 from .evalue import (
-    edge_corrected_area, pair_edge_corrected_area,
+    edge_corrected_area, pair_edge_corrected_area, TranslatedSubjectSpace,
     compute_evo_prescreen_lam_need, prescreen_evo_mgf_survivors, set_mgf_rvq_conf_lut, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, solve_yu_altschul_batch_cuda, solve_joint_product_mgf_ya_cuda, _mgf_root_20x20_exact,
     clamped_exp_evalue,
 )
@@ -1568,8 +1568,93 @@ def blastp(
     return out_lines
 
 
+_GENOME_TILE_NT = 18_000
+_GENOME_TILE_STRIDE_NT = 12_000
+_DNA_RC_TRANS = str.maketrans("ACGTacgtNn", "TGCAtgcaNn")
+
+
+def _revcomp_dna(seq: str) -> str:
+    return seq.translate(_DNA_RC_TRANS)[::-1]
+
+
+def _compute_tile_geometry(max_span_nt: int = 0) -> tuple[int, int]:
+    """Fixed query-independent chromosome tiling `(18 kb tile, 12 kb stride -> 6 kb = 2,000 AA overlap)`.
+    Covers genes up to 2,000 AA uncut inside >= 1 tile while keeping subject tiling 100% invariant
+    to which other queries are submitted in the same FASTA batch.
+    """
+    return _GENOME_TILE_NT, _GENOME_TILE_STRIDE_NT
+
+
+def _tile_long_nuc_records(
+    nuc_recs: list[tuple[str, str]],
+    tile_nt: int = _GENOME_TILE_NT,
+    stride_nt: int | None = None,
+) -> tuple[list[tuple[str, str]], dict[str, tuple[str, int, int, int, bool]], dict[str, int]]:
+    """Canonically orient and tile nucleotide records into overlapping tiles for exact strand symmetry.
+
+    Every record is oriented canonically (`canon = rc if rc < seq else seq`) before slicing so a
+    contig/chromosome and its reverse complement produce identical tiles, sub-windows, and hits.
+    Returns:
+      - `tiled`: list of `(tile_id, tile_seq)`
+      - `tmeta[tile_id] = (orig_id, left_0b_on_canon, tile_len_nt, orig_len_nt, rc_first)`
+      - `orig_nt_for_tile[tile_id] = orig_len_nt`
+    """
+    if stride_nt is None:
+        stride_nt = _GENOME_TILE_STRIDE_NT if int(tile_nt) == _GENOME_TILE_NT else max(3, int(tile_nt) - 3_000)
+    tiled: list[tuple[str, str]] = []
+    tmeta: dict[str, tuple[str, int, int, int, bool]] = {}
+    orig_nt_for_tile: dict[str, int] = {}
+    for r_i, (nm, seq) in enumerate(nuc_recs):
+        seq_u = seq.upper()
+        L_nt = len(seq_u)
+        rc_u = _revcomp_dna(seq_u)
+        rc_first = rc_u < seq_u
+        canon = rc_u if rc_first else seq_u
+        if L_nt <= tile_nt:
+            tid = nm if nm not in tmeta else f"__pxt{r_i}_0"
+            tiled.append((tid, canon))
+            tmeta[tid] = (nm, 0, L_nt, L_nt, rc_first)
+            orig_nt_for_tile[tid] = L_nt
+        else:
+            pos = 0
+            w_i = 0
+            while pos < L_nt:
+                end = min(L_nt, pos + tile_nt)
+                tlen = end - pos
+                if tlen >= 9:
+                    tid = f"__pxt{r_i}_{w_i}"
+                    tiled.append((tid, canon[pos:end]))
+                    tmeta[tid] = (nm, pos, tlen, L_nt, rc_first)
+                    orig_nt_for_tile[tid] = L_nt
+                    w_i += 1
+                if end >= L_nt:
+                    break
+                pos += stride_nt
+    return tiled, tmeta, orig_nt_for_tile
+
+
+def _map_tile_coords_to_orig(
+    c_start_1b: int, c_end_1b: int, left_0b: int, orig_len_nt: int, rc_first: bool,
+) -> tuple[int, int]:
+    """Map 1-based tile coordinates `(c_start_1b, c_end_1b)` back to original sequence coordinates."""
+    p_s = left_0b + int(c_start_1b)
+    p_e = left_0b + int(c_end_1b)
+    if rc_first:
+        return orig_len_nt + 1 - p_s, orig_len_nt + 1 - p_e
+    return p_s, p_e
+
+
+def _is_tile_edge_cut(c_start_1b: int, c_end_1b: int, left_0b: int, tile_len_nt: int, orig_len_nt: int) -> bool:
+    """True iff an HSP touches an internal tile cut boundary (excluding the true chromosome ends)."""
+    lo = min(int(c_start_1b), int(c_end_1b))
+    hi = max(int(c_start_1b), int(c_end_1b))
+    touches_left = (left_0b > 0) and (lo <= 3)
+    touches_right = (left_0b + tile_len_nt < orig_len_nt) and (hi >= tile_len_nt - 2)
+    return bool(touches_left or touches_right)
+
+
 def _extract_6f_translations(nuc_recs: list[tuple[str, str]], genetic_code: int = 1) -> tuple[list[tuple[str, str]], dict]:
-    """Translate nucleotide records into 6 reading frames (preserving stop codons '*' -> STOP_IDX=20)."""
+    """Translate nucleotide records into 6 whole reading frames (preserving stop codons '*' -> STOP_IDX=20)."""
     recs_6f = []
     meta = {}
     for nm, seq in nuc_recs:
@@ -1587,12 +1672,102 @@ def _extract_6f_translations(nuc_recs: list[tuple[str, str]], genetic_code: int 
     return recs_6f, meta
 
 
+def _extract_6f_translations_tiled(
+    tiled_recs: list[tuple[str, str]],
+    tile_meta: dict[str, tuple[str, int, int, int, bool]],
+    genetic_code: int = 1,
+) -> tuple[list[tuple[str, str]], dict[str, tuple[str, int, int, int, bool, int, int]]]:
+    """Translate canonical tiled nucleotide records into 6 whole reading frames (zero ORF stripping).
+    Returns `(recs_6f, meta)` where `meta[fid] = (orig_nm, left_0b, tile_len, orig_len_nt, rc_first, strand, ph)`.
+    """
+    recs_6f: list[tuple[str, str]] = []
+    meta: dict[str, tuple[str, int, int, int, bool, int, int]] = {}
+    for r_i, (tid, tseq) in enumerate(tiled_recs):
+        orig_nm, left_0b, tlen, orig_L, rc_first = tile_meta[tid]
+        _, f_aa, _, r_aa = dna_to_2strand_codons(tseq, genetic_code=genetic_code)
+        for strand_idx, arr in enumerate((f_aa, r_aa)):
+            for ph in range(3):
+                fa = arr[ph::3] if len(arr) > ph else np.empty(0, dtype=np.uint8)
+                if len(fa) < 3:
+                    continue
+                aa_str = "".join(AA_ALPHABET[a] if a < 20 else ("*" if a == STOP_IDX else "X") for a in fa)
+                fid = f"{tid}__f{strand_idx}_{ph}" if f"{tid}__f{strand_idx}_{ph}" not in meta else f"__pxf{r_i}_{strand_idx}_{ph}"
+                recs_6f.append((fid, aa_str))
+                meta[fid] = (orig_nm, left_0b, tlen, orig_L, rc_first, strand_idx, ph)
+    return recs_6f, meta
+
+
 def _frame_aa_to_nuc_coords(aa_s_1b: int, aa_e_1b: int, L_nt: int, strand: int, ph: int) -> tuple[int, int]:
     s0 = ph + 3 * (aa_s_1b - 1)
     e0 = ph + 3 * aa_e_1b - 1
     if strand == 0:
         return s0 + 1, min(L_nt, e0 + 1)
     return L_nt - s0, max(1, L_nt - e0)
+
+
+def _dedup_nonoverlapping_subject_hsps(hits: list[dict], max_keep: int | None = None) -> list[dict]:
+    """Deduplicate duplicate tile-overlap HSPs on `(qseqid, sseqid, strand)` while preserving
+    distinct multi-copy paralogous loci along a chromosome. Strongest `(evalue, -bitscore)` hits
+    take precedence (with uncut interior copies breaking ties over tile-edge-truncated copies),
+    and kept hits are returned in canonical `(evalue, -bitscore, sseqid, s_lo, s_hi, q_lo, q_hi)` order.
+    """
+    if len(hits) <= 1:
+        return hits if max_keep is None else hits[:max_keep]
+    hits_ordered = sorted(
+        hits,
+        key=lambda x: (
+            x["evalue"], -x["bitscore"],
+            bool(x.get("_tile_cut", False)),
+            -(abs(int(x["send"]) - int(x["sstart"])) + 1),
+            str(x["sseqid"]),
+            min(int(x["sstart"]), int(x["send"])), max(int(x["sstart"]), int(x["send"])),
+            min(int(x["qstart"]), int(x["qend"])), max(int(x["qstart"]), int(x["qend"])),
+        ),
+    )
+    by_s: dict[tuple[str, bool], list[tuple[int, int, int]]] = {}
+    kept: list[dict] = []
+    for h in hits_ordered:
+        sid = str(h["sseqid"])
+        s_fwd = int(h["sstart"]) <= int(h["send"])
+        slo, shi = min(int(h["sstart"]), int(h["send"])), max(int(h["sstart"]), int(h["send"]))
+        slen_h = max(1, shi - slo + 1)
+        h_cut = bool(h.get("_tile_cut", False))
+        h_ev_mass = float(h["bitscore"]) * float(slen_h)
+        ivs = by_s.setdefault((sid, s_fwd), [])
+        ov_pos: list[int] = []
+        blocked = False
+        for pos, (a_s, b_s, k_idx) in enumerate(ivs):
+            k_len = max(1, b_s - a_s + 1)
+            ov_s = max(0, min(shi, b_s) - max(slo, a_s) + 1)
+            if ov_s >= 0.5 * min(slen_h, k_len):
+                k_hit = kept[k_idx]
+                if (
+                    not h_cut
+                    and bool(k_hit.get("_tile_cut", False))
+                    and slen_h > k_len
+                    and h_ev_mass >= float(k_hit["bitscore"]) * float(k_len)
+                ):
+                    ov_pos.append(pos)
+                else:
+                    blocked = True
+                    break
+        if blocked:
+            continue
+        if ov_pos:
+            for pos in reversed(ov_pos):
+                _, _, k_idx = ivs.pop(pos)
+                kept[k_idx] = None
+        ivs.append((slo, shi, len(kept)))
+        kept.append(h)
+    kept = [h for h in kept if h is not None]
+    kept.sort(
+        key=lambda x: (
+            x["evalue"], -x["bitscore"], str(x["sseqid"]),
+            min(int(x["sstart"]), int(x["send"])), max(int(x["sstart"]), int(x["send"])),
+            min(int(x["qstart"]), int(x["qend"])), max(int(x["qstart"]), int(x["qend"])),
+        ),
+    )
+    return kept if max_keep is None else kept[:max_keep]
 
 
 def tblastn(
@@ -1605,12 +1780,18 @@ def tblastn(
     evalue: float = 10.0,
     max_target_seqs: int = 500,
     genetic_code: int = 1,
-    query_db: str | Path | ParallaxIndex | None = None,
     outfmt: str | list[str] | tuple[str, ...] | None = None,
+    return_hits: bool = True,
     quiet: bool = False,
     return_stats: bool = False,
+    query_db: str | Path | ParallaxIndex | None = None,
 ):
-    """Protein-query vs nucleotide-subject PARALLAX tblastn with multi-copy HSP retention & exact Altschul-Gish area."""
+    """Protein-query vs nucleotide-subject PARALLAX tblastn: strand-symmetric fixed 18-kb/12-kb
+    whole-chromosome tiling (6-kb = 2,000-AA overlap), exact 3-channel Altschul-Gish nucleotide area,
+    query-independent retrieval & KA-pi0 MGF background (zero cross-query or multi-block drift for a
+    given query encoding; freshly encoded protein batches retain minor bfloat16 encoder padding noise),
+    and uncut-copy-preferring multi-copy HSP retention.
+    """
     t0 = time.perf_counter()
     if models is None:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
@@ -1618,88 +1799,103 @@ def tblastn(
 
     q_recs = read_sequences(query_protein_fasta)
     s_recs = read_sequences(subject_nuc_fasta)
-    q_len_map = {nm: len(seq) for nm, seq in q_recs}
-    s_len_map = {nm: len(seq) for nm, seq in s_recs}
-    n_subj_nt = sum(len(seq) for _, seq in s_recs)
-    n_subj_seqs = max(1, len(s_recs))
-    # Both strands of each nucleotide subject contribute translated residues and independent sequence ends
-    n_subj_aa = float(n_subj_nt) * (2.0 / 3.0)
-    n_subj_strands = 2 * n_subj_seqs
+    if not q_recs or not s_recs:
+        if out_tsv is not None:
+            fh, cl = _open_text_out(out_tsv)
+            if cl:
+                fh.close()
+        return ([], {"mode": "tblastn", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": 0, "t_total_s": 0.0}) if return_stats else []
 
-    def _run_with_qidx(q_idx: ParallaxIndex):
-        cal_e = models.cal_evo
-        # Per-target Bonferroni search-space correction matching search()'s pair_edge_corrected_area
-        s_vals = list(s_len_map.values()) or [1000]
-        q_vals = list(q_len_map.values()) or [100]
-        s_ext = {float(min(s_vals)), float(max(s_vals))}
-        q_ext = {float(min(q_vals)), float(max(q_vals))}
-        max_ratio = 1.0
-        for cal_c in (models.cal_evo, models.cal_joint):
-            for sl_v in s_ext:
-                for ql_v in q_ext:
-                    a_bx_c = pair_edge_corrected_area(sl_v, ql_v, float(q_idx.total_aa), q_idx.n_targets, cal_c.K0, cal_c.h_entropy, False)
-                    a_tn_c = pair_edge_corrected_area(ql_v, sl_v / 3.0, n_subj_aa, n_subj_strands, cal_c.K0, cal_c.h_entropy, True)
-                    max_ratio = max(max_ratio, a_bx_c / max(1.0, a_tn_c))
-        inner_ev = min(1e9, evalue * max(1.1, max_ratio * 1.2))
-        inner_max_t = max(max_target_seqs, min(q_idx.n_targets, 5000))
+    q_len_map = {nm: len(seq) for nm, seq in q_recs}
+    space = TranslatedSubjectSpace(len(seq) for _, seq in s_recs)
+
+    max_q_nt = 3 * max(q_len_map.values())
+    tile_nt, stride_nt = _compute_tile_geometry(max_q_nt)
+    tiled_s, tile_meta, _ = _tile_long_nuc_records(s_recs, tile_nt=tile_nt, stride_nt=stride_nt)
+    s_id_to_rec = {nm: i for i, (nm, _) in enumerate(s_recs)}
+    s_tile_to_rec = {tid: s_id_to_rec[tile_meta[tid][0]] for tid, _ in tiled_s}
+
+    def _run_with_qidx(q_idx: ParallaxIndex, s_fasta_use: str | Path):
+        inner_max_t = min(max(int(max_target_seqs), int(q_idx.n_targets)), max(int(max_target_seqs) * 8, 4096))
         raw_lines = search(
-            subject_nuc_fasta, q_idx, models=models, evalue=inner_ev,
+            s_fasta_use, q_idx, models=models, evalue=float(evalue),
             max_target_seqs=inner_max_t, genetic_code=genetic_code,
-            keep_nonoverlapping_hsps=True, quiet=True,
+            keep_nonoverlapping_hsps=True, num_iterations=1, quiet=True,
+            _nuc_area_override=("swapped_tblastn", space, int(max_target_seqs), s_tile_to_rec),
         )
         per_q: dict[str, list[dict]] = {}
         for line in raw_lines:
             c = line.split("\t")
-            s_id, q_id = c[0], c[1]
-            ev_raw = float(c[10]); bits = float(c[11])
-            ql = q_len_map.get(q_id, 100); sl = s_len_map.get(s_id, 1000)
-            a_tn = pair_edge_corrected_area(float(ql), float(sl) / 3.0, n_subj_aa, n_subj_strands, cal_e.K0, cal_e.h_entropy, True)
-            a_bx = pair_edge_corrected_area(float(sl), float(ql), float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-            ev_adj = ev_raw * (a_tn / max(1.0, a_bx))
+            t_id, q_id = c[0], c[1]
+            if t_id not in tile_meta or q_id not in q_len_map:
+                continue
+            s_id, left_0b, tlen, sl, rc_first = tile_meta[t_id]
+            ev_adj = float(c[10])
             if ev_adj <= evalue:
+                bits = float(c[11])
+                ql = q_len_map[q_id]
                 qs_1b, qe_1b = int(c[8]), int(c[9])
-                ss_1b, se_1b = int(c[6]), int(c[7])
+                cs_1b, ce_1b = int(c[6]), int(c[7])
+                ss_1b, se_1b = _map_tile_coords_to_orig(cs_1b, ce_1b, left_0b, sl, rc_first)
+                is_cut = _is_tile_edge_cut(cs_1b, ce_1b, left_0b, tlen, sl)
                 per_q.setdefault(q_id, []).append({
                     "qseqid": q_id, "sseqid": s_id,
                     "pident": float(c[2]), "length": int(c[3]), "mismatch": int(c[4]), "gapopen": int(c[5]),
                     "qstart": qs_1b, "qend": qe_1b, "sstart": ss_1b, "send": se_1b,
                     "evalue": ev_adj, "bitscore": bits,
-                    "qlen": ql, "slen": sl,
-                    "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql),
-                    "frames": "1" if ss_1b <= se_1b else "-1",
+                    "qlen": ql, "slen": sl, "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql),
+                    "frames": f"1/{'1' if ss_1b <= se_1b else '-1'}",
+                    "_tile_cut": is_cut,
                 })
         return per_q
 
-    if query_db is not None:
-        q_idx = query_db if isinstance(query_db, ParallaxIndex) else ParallaxIndex(query_db)
-        per_q = _run_with_qidx(q_idx)
-    else:
-        with tempfile.TemporaryDirectory(prefix="parallax_tblastn_") as tmpd:
-            q_idx = index(query_protein_fasta, Path(tmpd) / "q_idx", models=models, quiet=True, emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None))
-            per_q = _run_with_qidx(q_idx)
+    with tempfile.TemporaryDirectory(prefix="parallax_tblastn_") as tmpd:
+        tmp_p = Path(tmpd)
+        s_use: str | Path = tmp_p / "subject_tiled.fna"
+        with open(s_use, "w") as fw:
+            for tid, tseq in tiled_s:
+                fw.write(f">{tid}\n{tseq}\n")
+
+        if query_db is not None:
+            q_idx = query_db if isinstance(query_db, ParallaxIndex) else ParallaxIndex(query_db)
+        else:
+            q_idx = index(
+                query_protein_fasta, tmp_p / "q_idx", models=models, quiet=True,
+                emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None),
+            )
+        per_q = _run_with_qidx(q_idx, s_use)
 
     out_lines: list[str] = []
     for q_id, _ in q_recs:
-        hits = sorted(per_q.get(q_id, []), key=lambda x: (x["evalue"], -x["bitscore"]))[: max_target_seqs * 8]
+        hits = _dedup_nonoverlapping_subject_hsps(per_q.get(q_id, []), max_keep=None)
+        by_subj: dict[str, list[dict]] = {}
+        for h in hits:
+            by_subj.setdefault(str(h["sseqid"]), []).append(h)
+        if len(by_subj) > int(max_target_seqs):
+            keep_sids = {
+                sid for sid, _ in sorted(
+                    by_subj.items(),
+                    key=lambda kv: (kv[1][0]["evalue"], -kv[1][0]["bitscore"], kv[0]),
+                )[: int(max_target_seqs)]
+            }
+            hits = [h for h in hits if str(h["sseqid"]) in keep_sids]
         for h in hits:
             out_lines.append(format_hit_line(h, cols))
 
     if out_tsv is not None:
-        fh, cl = _open_text_out(out_tsv)
+        out_fh, close_out = _open_text_out(out_tsv)
         try:
-            for l in out_lines:
-                fh.write(l + "\n")
+            for ln in out_lines:
+                out_fh.write(ln + "\n")
         finally:
-            if cl:
-                fh.close()
+            if close_out:
+                out_fh.close()
 
-    t_tot = time.perf_counter() - t0
-    stats = {"mode": "tblastn", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": len(out_lines), "t_total_s": round(t_tot, 3)}
+    stats = {"mode": "tblastn", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": len(out_lines), "t_total_s": round(time.perf_counter() - t0, 3)}
     if not quiet:
-        print(f"[parallax tblastn] {len(q_recs):,} prot x {len(s_recs):,} nuc -> {len(out_lines):,} hits in {t_tot:.2f}s", file=(sys.stderr if str(out_tsv) == "-" else sys.stdout), flush=True)
-    if return_stats:
-        return out_lines, stats
-    return out_lines
+        print(f"PARALLAX tblastn: {len(q_recs):,} protein queries -> {len(s_recs):,} nucleotide subjects | {len(out_lines):,} hits in {stats['t_total_s']:.2f}s", file=sys.stderr)
+    ret = out_lines if return_hits else []
+    return (ret, stats) if return_stats else ret
 
 
 def tblastx(
@@ -1712,12 +1908,15 @@ def tblastx(
     evalue: float = 10.0,
     max_target_seqs: int = 500,
     genetic_code: int = 1,
-    subject_db: str | Path | None = None,
     outfmt: str | list[str] | tuple[str, ...] | None = None,
+    return_hits: bool = True,
     quiet: bool = False,
     return_stats: bool = False,
+    subject_db: str | Path | None = None,
 ):
-    """Symmetric bidirectional translated DNA-vs-DNA PARALLAX tblastx (bridges frameshifts & stops on BOTH strands)."""
+    """Symmetric bidirectional translated DNA-vs-DNA PARALLAX tblastx: strand-symmetric
+    canonical whole-frame tiling and exact 36-frame-pair 3-channel Altschul-Gish search-space area.
+    """
     t0 = time.perf_counter()
     if models is None:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
@@ -1725,32 +1924,49 @@ def tblastx(
 
     q_recs = read_sequences(query_nuc_fasta)
     s_recs = read_sequences(subject_nuc_fasta)
-    q_len_map = {nm: len(seq) for nm, seq in q_recs}
-    s_len_map = {nm: len(seq) for nm, seq in s_recs}
+    if not q_recs or not s_recs:
+        if out_tsv is not None:
+            fh, cl = _open_text_out(out_tsv)
+            if cl:
+                fh.close()
+        return ([], {"mode": "tblastx", "n_hits": 0, "t_total_s": 0.0}) if return_stats else []
 
-    s6f, s_meta = _extract_6f_translations(s_recs, genetic_code=genetic_code)
-    q6f, q_meta = _extract_6f_translations(q_recs, genetic_code=genetic_code)
+    n_subj_nt = sum(len(seq) for _, seq in s_recs)
+    n_subj_seqs = max(1, len(s_recs))
+    # Charge all 6 subject reading frames (36 frame pairs per query-subject pair, matching pair_edge_corrected_area!).
+    n_subj_aa = 2.0 * float(n_subj_nt)
+    n_subj_frames = 6 * n_subj_seqs
+
+    q_tile_nt, q_stride_nt = _compute_tile_geometry()
+    s_tile_nt, s_stride_nt = _compute_tile_geometry()
+    tiled_q, q_tile_meta, orig_nt_for_qtile = _tile_long_nuc_records(q_recs, tile_nt=q_tile_nt, stride_nt=q_stride_nt)
+    tiled_s, s_tile_meta, orig_nt_for_stile = _tile_long_nuc_records(s_recs, tile_nt=s_tile_nt, stride_nt=s_stride_nt)
+
+    s6f, s_meta = _extract_6f_translations_tiled(tiled_s, s_tile_meta, genetic_code=genetic_code)
+    q6f, q_meta = _extract_6f_translations_tiled(tiled_q, q_tile_meta, genetic_code=genetic_code)
     if not s6f or not q6f:
         if out_tsv is not None:
             fh, cl = _open_text_out(out_tsv)
-            if cl: fh.close()
+            if cl:
+                fh.close()
         return ([], {"mode": "tblastx", "n_hits": 0, "t_total_s": 0.0}) if return_stats else []
 
     with tempfile.TemporaryDirectory(prefix="parallax_tblastx_") as tmpd:
         tmp = Path(tmpd)
         sdb_p = Path(subject_db) if subject_db is not None else None
         sdb_meta_p = (sdb_p / "tblastx_meta.json") if sdb_p is not None else None
-        sdb_fp = _block_fingerprint(s6f, int(genetic_code), models.model_sha256) if sdb_p is not None else None
+        sdb_fp = _block_fingerprint(s6f, int(genetic_code), models.model_sha256 + "|tx_tiled_v3") if sdb_p is not None else None
         reuse_sdb = False
         if sdb_p is not None and (sdb_p / "manifest.json").exists() and sdb_meta_p is not None and sdb_meta_p.exists():
             try:
-                sdb_meta = json.loads(sdb_meta_p.read_text())
-            except (OSError, ValueError):
-                sdb_meta = None
-            reuse_sdb = isinstance(sdb_meta, dict) and sdb_meta.get("fingerprint") == sdb_fp
-        if reuse_sdb:
-            s_idx = ParallaxIndex(sdb_p)
-        else:
+                saved = json.loads(sdb_meta_p.read_text())
+                if saved.get("fingerprint") == sdb_fp and saved.get("model_sha256") == models.model_sha256:
+                    s_idx = ParallaxIndex(sdb_p)
+                    s_idx.check_model_compatibility(models)
+                    reuse_sdb = True
+            except Exception:
+                reuse_sdb = False
+        if not reuse_sdb:
             if sdb_meta_p is not None:
                 sdb_meta_p.unlink(missing_ok=True)
             s_faa = tmp / "subject_6f.faa"
@@ -1758,123 +1974,196 @@ def tblastx(
                 for fid, seq in s6f:
                     fw.write(f">{fid}\n{seq}\n")
             s_idx_dir = sdb_p if sdb_p is not None else (tmp / "s_idx")
-            s_idx = index(s_faa, s_idx_dir, models=models, quiet=True, emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None))
+            s_idx = index(
+                s_faa, s_idx_dir, models=models, quiet=True,
+                emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None),
+            )
             if sdb_p is not None and sdb_meta_p is not None:
                 meta_tmp = sdb_p / "tblastx_meta.json.tmp"
                 meta_tmp.write_text(json.dumps({
-                    "genetic_code": int(genetic_code),
-                    "n_frames": len(s6f),
-                    "model_sha256": models.model_sha256,
                     "fingerprint": sdb_fp,
-                }))
+                    "model_sha256": models.model_sha256,
+                    "genetic_code": int(genetic_code),
+                    "n_subjects": len(s_recs),
+                    "n_frames": len(s6f),
+                }, indent=2))
                 os.replace(meta_tmp, sdb_meta_p)
 
         q_faa = tmp / "query_6f.faa"
-        q_frame_len = {fid: len(seq) for fid, seq in q6f}
         with open(q_faa, "w") as fw:
             for fid, seq in q6f:
                 fw.write(f">{fid}\n{seq}\n")
-        q_idx = index(q_faa, tmp / "q_idx", models=models, quiet=True)
-
-        # Direction 1: query DNA -> subject 6-frame index (bridges query frameshifts)
-        d1_lines = search(
-            query_nuc_fasta, s_idx, models=models, evalue=evalue,
-            max_target_seqs=max(max_target_seqs * 6, min(s_idx.n_targets, 5000)),
-            genetic_code=genetic_code, keep_nonoverlapping_hsps=True, quiet=True,
+        q_idx = index(
+            q_faa, tmp / "q_idx", models=models, quiet=True,
+            emb_center_mean=(models.fold_manifold.mu_raw_np if getattr(models, "fold_manifold", None) is not None else None),
         )
-        # Direction 2: subject DNA -> query 6-frame index (bridges subject frameshifts)
-        cal_e = models.cal_evo
-        q_vals = list(q_len_map.values()) or [100]
-        s_vals = list(s_len_map.values()) or [1000]
-        q_ext = {float(min(q_vals)), float(max(q_vals))}
-        s_ext = {float(min(s_vals)), float(max(s_vals))}
-        max_rev_ratio = 1.0
-        for cal_c in (models.cal_evo, models.cal_joint):
-            for ql_v in q_ext:
-                for sl_v in s_ext:
-                    a_d1_c = pair_edge_corrected_area(ql_v, max(1.0, sl_v / 3.0), float(s_idx.total_aa), s_idx.n_targets, cal_c.K0, cal_c.h_entropy, False)
-                    a_d2_c = pair_edge_corrected_area(sl_v, max(1.0, ql_v / 3.0), float(q_idx.total_aa), q_idx.n_targets, cal_c.K0, cal_c.h_entropy, False)
-                    max_rev_ratio = max(max_rev_ratio, a_d2_c / max(1.0, a_d1_c))
-        rev_inner_ev = min(1e9, evalue * max(1.1, max_rev_ratio * 1.2))
+
+        s_nt_by_blk = {
+            int(b.block_id): np.array([int(s_meta[nm][3]) for nm in b.names], dtype=np.int32)
+            for b in s_idx.blocks
+        }
+        q_nt_by_blk = {
+            int(b.block_id): np.array([int(q_meta[nm][3]) for nm in b.names], dtype=np.int32)
+            for b in q_idx.blocks
+        }
+
+        q_fna_use: str | Path = tmp / "query_tiled.fna"
+        with open(q_fna_use, "w") as fw:
+            for tid, tseq in tiled_q:
+                fw.write(f">{tid}\n{tseq}\n")
+        s_fna_use: str | Path = tmp / "subject_tiled.fna"
+        with open(s_fna_use, "w") as fw:
+            for tid, tseq in tiled_s:
+                fw.write(f">{tid}\n{tseq}\n")
+
+        s_id_to_rec_tx = {nm: i for i, (nm, _) in enumerate(s_recs)}
+        s_tile_to_rec_tx = {tid: s_id_to_rec_tx[s_tile_meta[tid][0]] for tid, _ in tiled_s}
+        d1_max_t = min(max(int(max_target_seqs) * 24, 2048), max(int(max_target_seqs) * 24, min(s_idx.n_targets, 4096)))
+        d2_max_t = min(max(int(max_target_seqs) * 24, 2048), max(int(max_target_seqs) * 24, min(q_idx.n_targets, 4096)))
+
+        d1_lines = search(
+            q_fna_use, s_idx, models=models, evalue=float(evalue),
+            max_target_seqs=d1_max_t,
+            genetic_code=genetic_code, keep_nonoverlapping_hsps=True, num_iterations=1, quiet=True,
+            _nuc_area_override=("tblastx", n_subj_aa, n_subj_frames, orig_nt_for_qtile, s_nt_by_blk, False, int(max_target_seqs)),
+        )
         d2_lines = search(
-            subject_nuc_fasta, q_idx, models=models, evalue=rev_inner_ev,
-            max_target_seqs=max(max_target_seqs * 6, min(q_idx.n_targets, 5000)),
-            genetic_code=genetic_code, keep_nonoverlapping_hsps=True, quiet=True,
+            s_fna_use, q_idx, models=models, evalue=float(evalue),
+            max_target_seqs=d2_max_t,
+            genetic_code=genetic_code, keep_nonoverlapping_hsps=True, num_iterations=1, quiet=True,
+            _nuc_area_override=("tblastx", n_subj_aa, n_subj_frames, orig_nt_for_stile, q_nt_by_blk, True, int(max_target_seqs), s_tile_to_rec_tx),
         )
 
     per_q: dict[str, dict[str, list[dict]]] = {}
     for line in d1_lines:
         c = line.split("\t")
-        q_id, fid = c[0], c[1]
-        if fid not in s_meta:
+        qt_id, fid = c[0], c[1]
+        if qt_id not in q_tile_meta or fid not in s_meta:
             continue
-        s_id, L_s_nt, strand, ph = s_meta[fid]
-        ss_1b, se_1b = _frame_aa_to_nuc_coords(int(c[8]), int(c[9]), L_s_nt, strand, ph)
-        qs_1b, qe_1b = int(c[6]), int(c[7])
-        ql = q_len_map.get(q_id, 100); sl = s_len_map.get(s_id, 100)
+        q_id, q_left, q_tlen, ql, q_rc = q_tile_meta[qt_id]
+        s_id, s_left, s_tlen, L_s_nt, s_rc, strand, ph = s_meta[fid]
+        ts_1b, te_1b = _frame_aa_to_nuc_coords(int(c[8]), int(c[9]), s_tlen, strand, ph)
+        ss_1b, se_1b = _map_tile_coords_to_orig(ts_1b, te_1b, s_left, L_s_nt, s_rc)
+        qc_s, qc_e = int(c[6]), int(c[7])
+        qs_1b, qe_1b = _map_tile_coords_to_orig(qc_s, qc_e, q_left, ql, q_rc)
+        is_cut = _is_tile_edge_cut(qc_s, qc_e, q_left, q_tlen, ql) or _is_tile_edge_cut(ts_1b, te_1b, s_left, s_tlen, L_s_nt)
         per_q.setdefault(q_id, {}).setdefault(s_id, []).append({
             "qseqid": q_id, "sseqid": s_id,
             "pident": float(c[2]), "length": int(c[3]), "mismatch": int(c[4]), "gapopen": int(c[5]),
             "qstart": qs_1b, "qend": qe_1b, "sstart": ss_1b, "send": se_1b,
             "evalue": float(c[10]), "bitscore": float(c[11]),
-            "qlen": ql, "slen": sl, "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql),
+            "qlen": ql, "slen": L_s_nt, "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql),
             "frames": f"{'1' if qs_1b <= qe_1b else '-1'}/{'1' if ss_1b <= se_1b else '-1'}",
+            "_tile_cut": is_cut,
         })
 
     for line in d2_lines:
         c = line.split("\t")
-        s_id, fid = c[0], c[1]
-        if fid not in q_meta:
+        st_id, fid = c[0], c[1]
+        if st_id not in s_tile_meta or fid not in q_meta:
             continue
-        q_id, L_q_nt, strand, ph = q_meta[fid]
-        qs_1b, qe_1b = _frame_aa_to_nuc_coords(int(c[8]), int(c[9]), L_q_nt, strand, ph)
-        ss_1b, se_1b = int(c[6]), int(c[7])
-        ql = q_len_map.get(q_id, 100); sl = s_len_map.get(s_id, 100)
-        qf_aa = float(max(1, q_frame_len.get(fid, ql // 3)))
-        a_fwd = pair_edge_corrected_area(float(ql), float(max(1, sl // 3)), float(s_idx.total_aa), s_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-        a_rev = pair_edge_corrected_area(float(sl), qf_aa, float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-        ev_adj = float(c[10]) * (a_fwd / max(1.0, a_rev))
+        s_id, s_left, s_tlen, sl, s_rc = s_tile_meta[st_id]
+        q_id, q_left, q_tlen, L_q_nt, q_rc, strand, ph = q_meta[fid]
+        tq_s, tq_e = _frame_aa_to_nuc_coords(int(c[8]), int(c[9]), q_tlen, strand, ph)
+        qs_1b, qe_1b = _map_tile_coords_to_orig(tq_s, tq_e, q_left, L_q_nt, q_rc)
+        sc_s, sc_e = int(c[6]), int(c[7])
+        ss_1b, se_1b = _map_tile_coords_to_orig(sc_s, sc_e, s_left, sl, s_rc)
+        ev_adj = float(c[10])
         if ev_adj <= evalue:
+            is_cut = _is_tile_edge_cut(tq_s, tq_e, q_left, q_tlen, L_q_nt) or _is_tile_edge_cut(sc_s, sc_e, s_left, s_tlen, sl)
             per_q.setdefault(q_id, {}).setdefault(s_id, []).append({
                 "qseqid": q_id, "sseqid": s_id,
                 "pident": float(c[2]), "length": int(c[3]), "mismatch": int(c[4]), "gapopen": int(c[5]),
                 "qstart": qs_1b, "qend": qe_1b, "sstart": ss_1b, "send": se_1b,
                 "evalue": ev_adj, "bitscore": float(c[11]),
-                "qlen": ql, "slen": sl, "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, ql),
+                "qlen": L_q_nt, "slen": sl, "qcovhsp": 100.0 * (abs(qe_1b - qs_1b) + 1) / max(1, L_q_nt),
                 "frames": f"{'1' if qs_1b <= qe_1b else '-1'}/{'1' if ss_1b <= se_1b else '-1'}",
+                "_tile_cut": is_cut,
             })
 
     out_lines: list[str] = []
     for q_id, _ in q_recs:
         s_map = per_q.get(q_id, {})
         all_q: list[dict] = []
+        kept_by_s: dict[str, list[dict]] = {}
         for s_id, h_list in s_map.items():
-            h_list.sort(key=lambda x: (x["evalue"], -x["bitscore"]))
-            kept_iv: list[tuple[int, int]] = []
+            h_list.sort(
+                key=lambda x: (
+                    x["evalue"], -x["bitscore"],
+                    bool(x.get("_tile_cut", False)),
+                    -(abs(int(x["qend"]) - int(x["qstart"])) + 1),
+                    min(x["qstart"], x["qend"]), max(x["qstart"], x["qend"]),
+                    min(x["sstart"], x["send"]), max(x["sstart"], x["send"]),
+                ),
+            )
+            kept_iv: list[tuple[int, int, int, int, int]] = []
+            s_kept: list[dict | None] = []
             for h in h_list:
-                lo = min(h["qstart"], h["qend"]); hi = max(h["qstart"], h["qend"])
-                hl = max(1, hi - lo + 1)
-                if any(max(0, min(hi, b) - max(lo, a) + 1) >= 0.5 * min(hl, max(1, b - a + 1)) for a, b in kept_iv):
+                qlo, qhi = min(h["qstart"], h["qend"]), max(h["qstart"], h["qend"])
+                slo, shi = min(h["sstart"], h["send"]), max(h["sstart"], h["send"])
+                qhl = max(1, qhi - qlo + 1)
+                shl = max(1, shi - slo + 1)
+                h_cut = bool(h.get("_tile_cut", False))
+                ov_pos: list[int] = []
+                blocked = False
+                for pos, (aq, bq, as_, bs, k_idx) in enumerate(kept_iv):
+                    kql = max(1, bq - aq + 1)
+                    ksl = max(1, bs - as_ + 1)
+                    if (
+                        (max(0, min(qhi, bq) - max(qlo, aq) + 1) >= 0.5 * min(qhl, kql))
+                        and (max(0, min(shi, bs) - max(slo, as_) + 1) >= 0.5 * min(shl, ksl))
+                    ):
+                        k_hit = s_kept[k_idx]
+                        if (
+                            not h_cut
+                            and bool(k_hit.get("_tile_cut", False))
+                            and (qhl > kql or shl > ksl)
+                            and float(h["bitscore"]) * float(qhl) >= float(k_hit["bitscore"]) * float(kql)
+                            and float(h["bitscore"]) * float(shl) >= float(k_hit["bitscore"]) * float(ksl)
+                        ):
+                            ov_pos.append(pos)
+                        else:
+                            blocked = True
+                            break
+                if blocked:
                     continue
-                kept_iv.append((lo, hi))
-                all_q.append(h)
-        all_q.sort(key=lambda x: (x["evalue"], -x["bitscore"]))
-        for h in all_q[:max_target_seqs]:
+                if ov_pos:
+                    for pos in reversed(ov_pos):
+                        _, _, _, _, k_idx = kept_iv.pop(pos)
+                        s_kept[k_idx] = None
+                kept_iv.append((qlo, qhi, slo, shi, len(s_kept)))
+                s_kept.append(h)
+            s_clean = [h for h in s_kept if h is not None]
+            if s_clean:
+                s_clean.sort(key=lambda x: (x["evalue"], -x["bitscore"], min(x["qstart"], x["qend"]), min(x["sstart"], x["send"])))
+                kept_by_s[s_id] = s_clean
+        keep_sids = {
+            sid for sid, _ in sorted(
+                kept_by_s.items(),
+                key=lambda kv: (kv[1][0]["evalue"], -kv[1][0]["bitscore"], kv[0]),
+            )[: int(max_target_seqs)]
+        }
+        for sid in keep_sids:
+            all_q.extend(kept_by_s[sid])
+        all_q.sort(key=lambda x: (
+            x["evalue"], -x["bitscore"], str(x["sseqid"]),
+            min(x["qstart"], x["qend"]), max(x["qstart"], x["qend"]),
+            min(x["sstart"], x["send"]), max(x["sstart"], x["send"]),
+        ))
+        for h in all_q:
             out_lines.append(format_hit_line(h, cols))
 
     if out_tsv is not None:
-        fh, cl = _open_text_out(out_tsv)
+        out_fh, close_out = _open_text_out(out_tsv)
         try:
-            for l in out_lines:
-                fh.write(l + "\n")
+            for ln in out_lines:
+                out_fh.write(ln + "\n")
         finally:
-            if cl:
-                fh.close()
+            if close_out:
+                out_fh.close()
 
-    t_tot = time.perf_counter() - t0
-    stats = {"mode": "tblastx", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": len(out_lines), "t_total_s": round(t_tot, 3)}
+    stats = {"mode": "tblastx", "n_queries": len(q_recs), "n_subjects": len(s_recs), "n_hits": len(out_lines), "t_total_s": round(time.perf_counter() - t0, 3)}
     if not quiet:
-        print(f"[parallax tblastx] {len(q_recs):,} nuc x {len(s_recs):,} nuc -> {len(out_lines):,} hits in {t_tot:.2f}s", file=(sys.stderr if str(out_tsv) == "-" else sys.stdout), flush=True)
-    if return_stats:
-        return out_lines, stats
-    return out_lines
+        print(f"PARALLAX tblastx: {len(q_recs):,} DNA queries -> {len(s_recs):,} DNA subjects | {len(out_lines):,} hits in {stats['t_total_s']:.2f}s", file=sys.stderr)
+    ret = out_lines if return_hits else []
+    return (ret, stats) if return_stats else ret

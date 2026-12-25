@@ -141,7 +141,7 @@ def reverse_scores(si, ti, off, span, strand_sizes, score, force_fp32, joint, pr
     return pool(evo), pool(jnt) if joint else np.zeros(len(group), dtype=np.float32)
 
 
-def target_frontier(si, target, maximum):
+def target_frontier(si, target, maximum, shift: int = 1):
     """First K distinct targets in the stable window ranking, before traceback.
 
     Every window of these targets remains eligible, not just its best one.
@@ -151,7 +151,7 @@ def target_frontier(si, target, maximum):
     """
     if maximum <= 0 or len(si) <= maximum:
         return None
-    q = si >> 1
+    q = si >> shift
     boundaries = _starts(q[1:] != q[:-1])
     if np.diff(np.r_[boundaries, len(q)]).max() <= maximum:
         return None

@@ -523,8 +523,24 @@ class UniversalFoldManifold:
         wn = torch.linalg.norm(wq, dim=-1, keepdim=True)
         valid = wn.squeeze(-1) > 1e-6
         wq = wq / torch.clamp(wn, min=1e-8)
-        v_q_all = self._apply_w_linear(wq, dt)
-        b_q_all = torch.matmul(v_q_all, dt["mu_c"])
+        # Transform queries in fixed-size 256-row padded groups so cuBLAS GEMM tiling never
+        # depends on total Nq or multi-block streamed wave-split boundaries.
+        _Q_GRP = 256
+        v_q_all = torch.empty_like(wq)
+        b_q_all = torch.empty(Nq, dtype=torch.float32, device=dev)
+        for _g0 in range(0, Nq, _Q_GRP):
+            _g1 = min(Nq, _g0 + _Q_GRP)
+            _gn = _g1 - _g0
+            if _gn == _Q_GRP:
+                _vg = self._apply_w_linear(wq[_g0:_g1], dt)
+                v_q_all[_g0:_g1] = _vg
+                b_q_all[_g0:_g1] = torch.matmul(_vg, dt["mu_c"])
+            else:
+                _wp = torch.zeros((_Q_GRP, wq.shape[1]), dtype=torch.float32, device=dev)
+                _wp[:_gn] = wq[_g0:_g1]
+                _vg = self._apply_w_linear(_wp, dt)
+                v_q_all[_g0:_g1] = _vg[:_gn]
+                b_q_all[_g0:_g1] = torch.matmul(_vg, dt["mu_c"])[:_gn]
 
         out_all = np.full((Nq, k_eff), -1, dtype=np.int32)
         out_sc = np.full((Nq, k_eff), -1e9, dtype=np.float32) if return_scores else None
@@ -539,7 +555,16 @@ class UniversalFoldManifold:
             val_sub = valid[qs:qe]
             vq_sub = v_q_all[qs:qe].reshape(bq, M, ds)
             bq_sub = b_q_all[qs:qe].unsqueeze(1)
-            lut_flat = torch.einsum("qmd,mkd->qmk", vq_sub, cb).contiguous().reshape(bq, M * K_pq)
+            lut_flat = torch.empty((bq, M * K_pq), dtype=torch.float32, device=dev)
+            for _l0 in range(0, bq, _Q_GRP):
+                _l1 = min(bq, _l0 + _Q_GRP)
+                _ln = _l1 - _l0
+                if _ln == _Q_GRP:
+                    lut_flat[_l0:_l1] = torch.einsum("qmd,mkd->qmk", vq_sub[_l0:_l1], cb).contiguous().reshape(_ln, M * K_pq)
+                else:
+                    _vp = torch.zeros((_Q_GRP, M, ds), dtype=torch.float32, device=dev)
+                    _vp[:_ln] = vq_sub[_l0:_l1]
+                    lut_flat[_l0:_l1] = torch.einsum("qmd,mkd->qmk", _vp, cb)[:_ln].contiguous().reshape(_ln, M * K_pq)
 
             if inv_rank_d is not None:
                 best_k = torch.full((bq, k_eff), -(1 << 62), dtype=torch.int64, device=dev)

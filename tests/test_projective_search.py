@@ -46,12 +46,23 @@ def test_profile_withholds_identical_targets_and_aligned_query_copies():
         anchor = np.zeros(n, np.int32)
         out = np.full((n, 2), np.nan)
         weights = np.ones(n)
+        from types import SimpleNamespace
+        query = SimpleNamespace(q_offsets=qo, q_aa_flat=qa, q_stride=1)
+        nominated = (anchor, ids, anchor, anchor, to, ta, [], None)
+        aligned = fc._align_nominations(lib, query, nominated).aligned
+        norm = np.zeros(n)
+        factors = np.ones((n, 3))
+        factors[:, 2] = 0.
         lib.fast_cpu_peer_delta(
             1, ptr(starts), ptr(ids), ptr(anchor), ptr(anchor), ptr(qo), ptr(qa), 1,
             ptr(to), ptr(ta), fc.FAST_HALF_BAND, fc.FAST_GO, fc.FAST_GE, fc.FAST_FS,
             fc.FAST_STOP_PEN, ptr(fc._ancestry_model()), ptr(weights), ptr(out),
+            ptr(norm), ptr(factors), ptr(aligned), None, None,
         )
         assert np.all(np.isfinite(out))
+        other = np.array([int(any(not np.array_equal(z, s) and not np.array_equal(z[:len(seq)], seq)
+                                    for z in targets)) for s in targets])
+        np.testing.assert_array_equal(factors[:, 2], other)
         return out
 
     # A target must not train its own score merely by being stored twice.
@@ -209,11 +220,11 @@ def test_composition_uses_exact_reachable_band_rows(stride):
             assert a.p_qlen[k] == len(positions)
 
 
-def test_v0190_legacy_cal_dict_rejected_and_abi_v8(tmp_path):
-    """Fix 4 regression: legacy v0.18.0 cal dict without method tag MUST raise ValueError; ABI == 8."""
-    assert fc.SEQCPU_ABI_VERSION == 8
+def test_legacy_cal_dict_rejected_and_joint_abi(tmp_path):
+    """Fix 4 regression: legacy v0.18.0 cal dict without method tag MUST raise ValueError; ABI == 10."""
+    assert fc.SEQCPU_ABI_VERSION == 10
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == 8
+    assert int(lib.parallax_seqcpu_abi_version()) == 10
     bundled = fc.load_bundled_fast_cal()
     assert bundled.get("method") == fc.FAST_CAL_METHOD
     legacy_cal = {
@@ -228,6 +239,8 @@ def test_v0190_legacy_cal_dict_rejected_and_abi_v8(tmp_path):
     fc.makedb_aa_only(db_fa, idx_d, quiet=True)
     with pytest.raises(ValueError, match="Incompatible --fast calibration"):
         fc.fast_search(q_fa, idx_d, out_tsv=tmp_path / "out.tsv", mode="blastp", cal=legacy_cal, quiet=True)
+    with pytest.raises(ValueError, match="Incompatible --fast calibration"):
+        fc.fast_search(q_fa, idx_d, mode="blastp", cal={**bundled, "method": "sequence_b62_projective_excess"})
 
 
 def test_v0190_logspace_prior_no_nan_bypass_50kb_stopfree():
@@ -268,6 +281,7 @@ def test_v0190_logspace_prior_no_nan_bypass_50kb_stopfree():
             0, 1, 1, 16, 1, tie.ctypes.data, rem.ctypes.data, eligible.ctypes.data,
             fc._UNGAPPED_LAMBDA, None, float(surv),
             out_t.ctypes.data, out_s.ctypes.data, out_qp.ctypes.data, out_tp.ctypes.data, out_c.ctypes.data,
+            0., None, len(out_t), None, None,
         )
         assert int(out_c[0]) == 0 and int(out_c[1]) == 0, f"50kb stop-free prior NaN bypass for surv={surv}: out_c={out_c}"
 
@@ -340,3 +354,277 @@ def test_v0190_fast_tblastn_long_chromosome_sensitivity_and_batch_invariance(tmp
     r1   = [ln for ln in (tmp_path / "b1.tsv").read_text().splitlines() if ln.startswith("p0\t")]
     r101 = [ln for ln in (tmp_path / "b101.tsv").read_text().splitlines() if ln.startswith("p0\t")]
     assert r1 == r101 and len(r1) >= 1
+
+
+def test_name_ties_do_not_break_exact_prefix(tmp_path):
+    # Duplicate labels compete before the user-visible cap, including
+    # equal E-values and equal sequences on different physical blocks.
+    rng = np.random.default_rng(36091)
+    sequence = fc._u8_to_protein_str(rng.integers(0, 20, 140, dtype=np.uint8))
+    q = tmp_path / "q.fa"
+    q.write_text(f">query\n{sequence}\n")
+    p = tmp_path / "s.fa"
+    names = ["duplicate"] * 12 + [f"s{j}" for j in range(12)]
+    p.write_text("".join(f">{name}\n{sequence}\n" for name in names))
+    db = tmp_path / "db"
+    fc.makedb_aa_only(p, db, block_aa_limit=5*len(sequence), quiet=True)
+
+    def run(cap):
+        dest = tmp_path / f"hits-{cap}"
+        info = fc.fast_search(q, db, dest, mode="blastp", max_target_seqs=cap, quiet=True)
+        rows = dest.read_bytes().splitlines()
+        assert info["n_hits"] == len(rows)
+        return rows
+
+    whole = run(100)
+    assert [row.split(b"\t")[1].decode() for row in whole] == sorted(set(names))
+    assert run(10) == whole[:10]
+
+
+@pytest.mark.parametrize("code", [1, 4])
+def test_interleaved_batch_cannot_translate_across_query_ends(code):
+    seqs = ["", "A", "CA", "GAATTG", "TGA", "NAGT", "CCGTCNAAA", "C", "acgta"]
+    q = fc._query_columns([(str(i), s) for i, s in enumerate(seqs)], "blastx", code)
+    lut = fc.get_codon_table(code)
+    for strand, i in enumerate(q.strand_to_q):
+        src = seqs[i].encode()
+        if q.strand_is_rc[strand]:
+            src = src.translate(fc._RC_TRANS)[::-1]
+        got = q.q_aa_flat[q.q_offsets[strand]:q.q_offsets[strand+1]]
+        np.testing.assert_array_equal(got, fc._dna_to_3frame_interleaved(src, lut))
+
+
+def test_shared_span_area_matches_integrated_start_count():
+    # Integrate the two start counts against *one* excursion; a product
+    # of separately averaged edge factors is too small on short inputs.
+    import math
+
+    targets = np.array([1., 24., 38., 115., 812.])
+    m, average, trials, k = 38., 210., 2000, .001
+    rate = fc._UNGAPPED_H
+    var = fc._RENEWAL_VARIANCE
+    points, weights = np.polynomial.legendre.leggauss(96)
+
+    def expected(mu, b):
+        if not mu:
+            return m*b
+        sd = math.sqrt(var*mu)
+        full = .5 * math.erfc((mu-1)/(sd * math.sqrt(2)))
+        half = min(m, b) / 2
+        x = 1 + half * (points + 1)
+        pdf = np.exp(-.5*((x - mu)/sd)**2)/(sd*math.sqrt(2*math.pi))
+        return m*b*full + half * np.sum(weights * pdf * (m+1-x) * (b+1-x))
+
+    lo, hi = 0., math.log(trials*k*m*average)/rate
+    for _ in range(60):
+        mu = (lo+hi)/2
+        if trials*k*expected(mu, average) > math.exp(rate*mu):
+            lo = mu
+        else:
+            hi = mu
+    got = fc._pair_bonferroni_area_vec(
+        np.full_like(targets, m), targets, average*trials, trials, k, rate, True,
+    )
+    np.testing.assert_allclose(got, [trials*expected(mu,t) for t in targets], rtol=5e-11)
+
+
+def test_packed_trace_overflow_replays_same_path_and_output(tmp_path, monkeypatch):
+    rng = np.random.default_rng(513)
+    seq = rng.integers(0, 20, 340, dtype=np.uint8)
+    names = ["tø", "β2", "other", "近"]
+    variants = []
+    for i in range(4):
+        t = np.delete(seq, np.arange(35 + i, 62 + i))
+        t[i::12] = (t[i::12] + 1) % 20
+        variants.append(fc._u8_to_protein_str(t))
+    src = tmp_path / "s.fa"
+    src.write_text("".join(f">{n}\n{s}\n" for n, s in zip(names, variants)))
+    q = tmp_path / "q.fa"
+    q.write_text("".join(f">{n}\n{fc._u8_to_protein_str(seq)}\n" for n in ("q", "コピー")))
+    db = tmp_path / "db"
+    fc.makedb_aa_only(src, db, quiet=True)
+
+    def run(exact):
+        out = tmp_path / "out.tsv"
+        hits = fc.fast_search(q, db, out, mode="blastp", _exact_prefix=exact, quiet=True)
+        assert hits["n_hits"] == 8
+        return out.read_text().splitlines()
+
+    long = run(True)
+    expected = [line.split("\t", 2)[-1] for line in long]
+    assert run(False) == expected
+    monkeypatch.setattr(fc, "FAST_DEFAULT_CHUNK_NT", 1)
+    assert run(True) == long
+    assert run(False) == expected
+
+
+@pytest.mark.parametrize("mode", ["blastp", "blastx"])
+def test_dense_identical_families_match_physical_enumeration(tmp_path, mode):
+    # Every subject is a strong match. The reserve cuts *through* a set
+    # of identical subjects. Reorder the copies, spread them across blocks,
+    # then compare an explicitly expanded enumeration to the fast path.
+    rng = np.random.default_rng(575)
+    reference = rng.integers(0, 20, size=95, dtype=np.uint8)
+    variants = []
+    for i, width in enumerate((11, 7, 8, 5)):
+        alt = reference.copy()
+        alt[i::15] = (alt[i::15] + i + 1) % 20
+        variants.extend([fc._u8_to_protein_str(alt)] * width)
+    codons = fc.get_codon_table(1)[:64]
+
+    def encode(letters):
+        if mode == "blastp":
+            return fc._u8_to_protein_str(letters)
+        triplets = [int(np.flatnonzero(codons == a)[0]) for a in letters]
+        return "".join("ACGT"[i // d % 4] for i in triplets for d in (16, 4, 1))
+
+    q = tmp_path / "queries.fa"
+    q.write_text("".join(f">q{i}\n{encode(np.roll(reference, i))}\n" for i in range(6)))
+    out = tmp_path / "hits.tsv"
+    lib = fc._load_seqcpu_lib()
+    expected = None
+    for blocks in (1, 4):
+        p, root = tmp_path / "subjects.fa", tmp_path / f"index{blocks}"
+        p.write_text("".join(f">s{j}\n{variants[j]}\n" for j in rng.permutation(len(variants))))
+        fc.makedb_aa_only(p, root, block_aa_limit=(len(variants)+blocks-1)//blocks*len(reference), quiet=True)
+        idx = fc.FastAAIndex(root)
+        fc._catalog(idx, lib)
+        assert idx._copies is not None
+        for explicit in (False, True):
+            if explicit:
+                idx._previous = idx._copies = None
+            for k, chunk in ((33, 100_000), (5, 370)):
+                hit = fc.fast_search(q, idx, out, mode=mode, top_k=3, max_target_seqs=k,
+                                     chunk_size=chunk, quiet=True, _exact_prefix=True)
+                rows = out.read_bytes().splitlines()
+                assert len(rows) == hit["n_hits"] == min(k, len(variants)) * 6
+                if expected is None:
+                    expected = [rows[i:i + len(variants)] for i in range(0, len(rows), len(variants))]
+                assert rows == [row for group in expected for row in group[:k]]
+
+
+def test_nonfinite_or_nonpositive_calibration_rejected_before_native_fit(tmp_path):
+    cal = fc.load_bundled_fast_cal()
+    s = tmp_path / "example.fa"
+    db = tmp_path / "example.db"
+    s.write_text(">a\nACDEFGHIKLMNPQRSTVWY\n")
+    fc.makedb_aa_only(s, db, quiet=True)
+    for value in (0., -1., np.nan, np.inf):
+        cf = {**cal, "blastp": {**cal["blastp"], "h_entropy": value}}
+        with pytest.raises(ValueError, match="finite and positive"):
+            fc.fast_search(s, db, mode="blastp", cal=cf, quiet=True)
+
+
+@pytest.mark.parametrize("stride", [1, 3])
+def test_interval_likelihood_uses_the_original_molecule(stride):
+    from types import SimpleNamespace
+    import math
+
+    # Both windows come from one molecule. The second is on its reverse
+    # strand. The two intervals include a partial codon at the inward edge.
+    m, n = 53, 59
+    raw = stride*m + stride - 1
+    strand_to_q = np.zeros(2, np.int32)
+    query = SimpleNamespace(q_stride=stride, q_lens_aa=np.array([float(m)]),
+                            q_raw_lens=[raw], strand_to_q=strand_to_q,
+                            strand_is_rc=np.array([False, True]),
+                            strand_wstart=np.array([0, 0]),
+                            strand_wend=np.array([raw-2*stride, raw-stride]))
+    pq = np.arange(2, dtype=np.int32)
+    tlens = np.full(2, n, dtype=np.int32)
+    aligned = np.zeros((2,10), dtype=np.int32)
+    aligned[0,:4] = [stride, raw - 3*stride, 7, n-3]
+    aligned[1,:4] = [0, raw - 4*stride, 1, n-4]
+    transfers = np.array([[3., 2., 1.3], [.4, .6, 2.]])
+    profile = np.array([3., -4.])
+    bank = (np.array([n],np.int64),np.array([1],np.int64),None)
+    got = fc._geometry(fc._load_seqcpu_lib(), query, pq, strand_to_q, tlens,
+                       aligned, bank, transfers, profile)
+    h = fc._terminal_law()
+    exp = []
+    for i, (x, y, s, t) in enumerate(aligned[:,:4].tolist()):
+        left = i * stride
+        ql, qr = (left+x)//stride, (raw-left-y-stride)//stride
+        tl, tr = s, n-1-t
+        a, b = m*(m+1)/2 * h[ql]*h[qr], n*(n+1)/2 * h[tl]*h[tr]
+        rate = fc._UNGAPPED_LAMBDA * fc.FAST_GE
+        # All physical subjects have the same length in this database;
+        # the normalized likelihood of that length is exactly one.
+        w = math.sqrt(math.sqrt((m-ql)*(m-qr)*(n-tl)*(n-tr)) * a*b)
+        w *= math.tanh(rate/2) * math.exp(-rate/2 * (abs(ql-tl)+abs(qr-tr)))
+        covered = y - x + stride
+        odds = math.sqrt(covered/raw * (t-s+1)/n)
+        residue = (1+odds*math.exp(profile[i]))/(1+odds)
+        base = 1+b+a+w
+        transfer = ((1+b)*transfers[i,0]+a*transfers[i,1]+w)/base
+        chance = math.exp(-transfers[i,2])
+        lr = transfer * residue
+        den = 1-chance + chance*lr
+        exp.append(math.log(base / 4 * lr / den))
+    np.testing.assert_allclose(got, exp, rtol=1e-13, atol=1e-13)
+
+
+def test_probability_arrays_use_the_scalar_double_functions():
+    import math
+
+    # Lengths deliberately straddle vector tails. The last few ULPs must
+    # not depend on the vector implementation that NumPy dispatches here.
+    for op in ("exp", "log", "expm1"):
+        values = np.linspace(-120., 34., 4099).reshape(4099, 1)
+        if op == "log":
+            values = np.abs(values) + 1.
+        expected = np.array(list(map(getattr(math, op), values[:, 0])))
+        got = getattr(fc, "_" + op)(values)
+        np.testing.assert_array_equal(got[:, 0], expected)
+        np.testing.assert_array_equal(getattr(fc, "_" + op)(values[::-3]), got[::-3])
+
+def test_display_limit_does_not_remove_a_better_gapped_hit(tmp_path):
+    # A long uninterrupted fragment wins at seed time. The actual best
+    # alignment has two shorter fragments separated by a long insertion.
+    rng = np.random.default_rng(354)
+    seq = fc._u8_to_protein_str(rng.integers(0, 20, 148, dtype=np.uint8))
+    insert = fc._u8_to_protein_str(rng.integers(0, 20, 19, dtype=np.uint8))
+    gapped = seq[:74] + insert + seq[74:]
+    q, t, db = tmp_path / "q.fa", tmp_path / "t.fa", tmp_path / "index"
+    q.write_text(f">q\n{seq}\n")
+    t.write_text(f">partial\n{seq[:108]}\n>gapped\n{gapped}\n")
+    fc.makedb_aa_only(t, db, quiet=True)
+
+    def run(cap):
+        dest = tmp_path / f"hits-{cap}"
+        fc.fast_search(q, db, dest, mode="blastp", top_k=1, max_target_seqs=cap, quiet=True)
+        return dest.read_bytes().splitlines()
+
+    all_hits = run(2)
+    assert [line.split(b"\t")[1] for line in all_hits] == [b"gapped", b"partial"]
+    assert run(1) == all_hits[:1]
+
+
+def test_length_prediction_has_unit_mean_on_physical_targets():
+    lengths = np.array([23, 87, 130, 855], np.int64)
+    copies = np.array([2000, 1, 5, 37], np.int64)
+    query = np.array([1, 23, 112, 900, 100_000], np.int64)
+    scale = np.empty(len(query))
+    fc._load_seqcpu_lib().fast_cpu_length_normalizer(
+        len(lengths), fc._ptr(lengths), fc._ptr(copies), len(query), fc._ptr(query), fc._ptr(scale),
+    )
+    d = np.sqrt(query[:, None]) - np.sqrt(lengths)
+    weights = np.exp(scale[:, None] - d*d)
+    assert np.isfinite(weights).all()
+    np.testing.assert_allclose(np.average(weights, axis=1, weights=copies), 1., rtol=2e-11)
+
+
+def test_partial_family_is_local_to_a_query_not_a_batch():
+    # The first query kept three copies on one strand and two on the
+    # other. For the second query the family is complete on both.
+    pt = np.array([0, 1, 2, 0, 1, 0, 1, 2, 0, 1, 2], np.int32)
+    pq = np.repeat(np.arange(4, dtype=np.int32), [3, 2, 3, 3])
+    order = np.arange(3, dtype=np.uint32)
+    panel = (pq, pt, pq, pt, None, None, None, order, pt == 0)
+    copies = np.array([3, 0, 0], np.int32)
+    query = np.array([0, 0, 1, 1], np.int32)
+    fit, (rows, first, width) = fc._fold_copies(panel, copies, query)
+    np.testing.assert_array_equal(width, [1, 1, 1, 1, 1, 3, 3])
+    np.testing.assert_array_equal(fit[1], rows[first])
+    np.testing.assert_array_equal(np.repeat(fit[0], width), pq)
+    np.testing.assert_array_equal(rows, pt)

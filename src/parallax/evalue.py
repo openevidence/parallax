@@ -111,6 +111,54 @@ def _smooth_eff_len(L: float, mu_hsp: float) -> float:
 
 
 @njit(cache=True)
+def _assembly_areas(query_lengths, strand_lengths, copies, total, k0, entropy):
+    """One renewal length per query; add the available alignment starts at every pair of ends."""
+    result = np.empty(len(query_lengths), dtype=np.float64)
+    for i in range(len(query_lengths)):
+        q = max(1.0, float(query_lengths[i]))
+        mu = math.log(max(1.0, k0 * q * total)) / max(1e-6, entropy)
+        starts = 0.0
+        for j in range(len(strand_lengths)):
+            starts += copies[j] * _smooth_eff_len(strand_lengths[j], mu)
+        result[i] = 2.0 * _smooth_eff_len(q, mu) * starts
+    return result
+
+
+class TranslatedSubjectSpace:
+    """Effective search area of a nucleotide assembly searched with protein queries.
+
+    A frameshift alignment can start on either strand. Use the raw translated
+    size of the *whole* assembly to compute the edge loss, then sum the
+    available starts after correcting each original record separately. A
+    contig is neither the average subject nor a new test for each tile.
+    No protein in the submitted batch contributes to another's area.
+    """
+
+    def __init__(self, nt_lengths):
+        nt = np.fromiter(nt_lengths, dtype=np.int64)
+        nt = nt[nt >= 3]  # no complete codon otherwise
+        sizes, self.copies = np.unique(nt, return_counts=True)
+        self.strand_lengths = sizes.astype(np.float64) / 3.0
+        self.total = float(nt.sum()) * (2.0 / 3.0)
+        self._offsets = None
+        self._tables = {}
+
+    def areas(self, target_ids, offsets, k0, entropy):
+        # The inner search is transposed: target_ids index the query proteins.
+        # Cache at most one protein block, not one array per candidate or tile.
+        if self._offsets is None or self._offsets.shape != offsets.shape or self._offsets.ctypes.data != offsets.ctypes.data:
+            self._offsets = offsets
+            self._lengths, self._inverse = np.unique(np.diff(offsets), return_inverse=True)
+            self._tables.clear()
+        key = (k0, entropy)
+        if key not in self._tables:
+            self._tables[key] = _assembly_areas(
+                self._lengths, self.strand_lengths, self.copies, self.total, k0, entropy,
+            )[self._inverse]
+        return self._tables[key][target_ids]
+
+
+@njit(cache=True)
 def edge_corrected_area(
     q_len: float, db_total_aa: float, db_n_targets: int,
     K0: float, h_entropy: float, is_protein: bool = False,
@@ -193,6 +241,63 @@ def compute_pair_areas_batch_numba(
         raw_prod = max(1.0, K0 * (n_strands * L_frame) * N_db)
         l_hsp = max(0.0, math.log(raw_prod) * inv_h)
         out[k] = (n_strands * _smooth_eff_len(L_frame, l_hsp)) * float(n_t) * _smooth_eff_len(max(1.0, tl), l_hsp)
+    return out
+
+
+@njit(parallel=True, cache=True)
+def compute_swapped_tblastn_areas_batch_numba(
+    pair_q: np.ndarray, pair_t: np.ndarray, orig_s_nt_lens: np.ndarray, t_offsets: np.ndarray,
+    n_subj_aa: float, n_subj_strands: int, K0: float, h_entropy: float,
+) -> np.ndarray:
+    """Exact Altschul-Gish tblastn pair area for swapped search(subject_tiles, query_prot_idx):
+    protein query length `tl` vs nucleotide subject strand length `orig_s_nt_lens[qi] / 3.0`
+    against `(n_subj_aa = 2/3 * N_subj_nt, n_subj_strands = 2 * N_subj_seqs)`.
+    Matches `pair_edge_corrected_area(tl, sl/3, n_subj_aa, n_subj_strands, K0, h, True)` to 1e-15.
+    """
+    P = pair_q.shape[0]
+    out = np.empty(P, dtype=np.float64)
+    n_str = float(max(1, n_subj_strands))
+    N_db = max(1.0, n_subj_aa)
+    inv_h = 1.0 / max(1e-6, h_entropy)
+    for k in prange(P):
+        qi = int(pair_q[k]) >> 1
+        ti = int(pair_t[k])
+        ql_prot = max(1.0, float(t_offsets[ti + 1] - t_offsets[ti]))
+        sl_aa = max(1.0, float(orig_s_nt_lens[qi]) / 3.0)
+        raw_prod = max(1.0, K0 * ql_prot * N_db)
+        l_hsp = max(0.0, math.log(raw_prod) * inv_h)
+        out[k] = _smooth_eff_len(ql_prot, l_hsp) * n_str * _smooth_eff_len(sl_aa, l_hsp)
+    return out
+
+
+@njit(parallel=True, cache=True)
+def compute_tblastx_areas_batch_numba(
+    pair_q: np.ndarray, pair_t: np.ndarray, orig_q_nt_lens: np.ndarray, orig_t_nt_lens: np.ndarray,
+    n_subj_aa: float, n_subj_frames: int, K0: float, h_entropy: float, swapped_dir2: bool,
+) -> np.ndarray:
+    """Exact symmetric bidirectional Altschul-Gish tblastx pair area (all 36 frame pairs):
+    2 query fsw3 strands of length `Lq_nt / 3.0` vs `n_subj_frames = 6 * N_subj_seqs` subject
+    reading frames of length `Ls_nt / 3.0` and total subject translated residues `n_subj_aa = 2.0 * N_subj_nt`.
+    Matches `pair_edge_corrected_area(Lq_nt, Ls_nt/3, 2*N_subj_nt, 6*N_subj_seqs, K0, h, False)` to 1e-15
+    in both Direction 1 (`swapped_dir2=False`) and Direction 2 (`swapped_dir2=True`).
+    """
+    P = pair_q.shape[0]
+    out = np.empty(P, dtype=np.float64)
+    n_fr = float(max(1, n_subj_frames))
+    N_db = max(1.0, n_subj_aa)
+    inv_h = 1.0 / max(1e-6, h_entropy)
+    for k in prange(P):
+        qi = int(pair_q[k]) >> 1
+        ti = int(pair_t[k])
+        if swapped_dir2:
+            lq_aa = max(1.0, float(orig_t_nt_lens[ti]) / 3.0)
+            ls_aa = max(1.0, float(orig_q_nt_lens[qi]) / 3.0)
+        else:
+            lq_aa = max(1.0, float(orig_q_nt_lens[qi]) / 3.0)
+            ls_aa = max(1.0, float(orig_t_nt_lens[ti]) / 3.0)
+        raw_prod = max(1.0, K0 * (2.0 * lq_aa) * N_db)
+        l_hsp = max(0.0, math.log(raw_prod) * inv_h)
+        out[k] = (2.0 * _smooth_eff_len(lq_aa, l_hsp)) * n_fr * _smooth_eff_len(ls_aa, l_hsp)
     return out
 
 

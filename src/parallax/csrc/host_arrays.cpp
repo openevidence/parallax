@@ -18,7 +18,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 6; }
+extern "C" i32 parallax_arrays_abi_version() { return 7; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -522,9 +522,9 @@ extern "C" void joint_mgf_two_sided_cpp(
         }
     }
 
-    // Step 1: Precompute target E_Ta[u, g, a] and P_T3[u, g, a] with ZERO exp() calls!
+    // Step 1: Precompute target E_Ta[u, g, a] and P_T3[u, g, a] (slot 20 = sentinel t3 >= 20, s3 = 0) with ZERO exp() calls!
     std::vector<double> E_Ta((size_t)UT * G * 20);
-    std::vector<double> P_T3((size_t)UT * G * 20);
+    std::vector<double> P_T3((size_t)UT * G * 21);
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 32)
 #endif
@@ -532,9 +532,9 @@ extern "C" void joint_mgf_two_sided_cpp(
         const i64 ti = uniq_t[u];
         const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
         double* da = E_Ta.data() + (size_t)u * G * 20;
-        double* d3 = P_T3.data() + (size_t)u * G * 20;
+        double* d3 = P_T3.data() + (size_t)u * G * 21;
         std::fill(da, da + (size_t)G * 20, 0.0);
-        std::fill(d3, d3 + (size_t)G * 20, 0.0);
+        std::fill(d3, d3 + (size_t)G * 21, 0.0);
         double n_v = 0.0;
         for (i64 j = ts; j < te; ++j) {
             const int ta = t_aa_flat[j];
@@ -542,9 +542,8 @@ extern "C" void joint_mgf_two_sided_cpp(
             n_v += 1.0;
             const int t3 = t_3di_flat[j] & 31;
             const int tb = has_tb ? t_bias_flat[j] : 0;
-            if (t3 < 20) {
-                for (int g = 0; g < G; ++g) d3[(size_t)g * 20 + t3] += has_tb ? Etb[(size_t)g * 256 + tb] : 1.0;
-            }
+            const int slot3 = (t3 < 20) ? t3 : 20;
+            for (int g = 0; g < G; ++g) d3[(size_t)g * 21 + slot3] += has_tb ? Etb[(size_t)g * 256 + tb] : 1.0;
             if (has_rvq) {
                 const u16 rc = t_rvq_flat[j];
                 const int r0 = rc & 15, r1 = (rc >> 4) & 15, r2 = (rc >> 8) & 15, r3 = (rc >> 12) & 15;
@@ -574,8 +573,9 @@ extern "C" void joint_mgf_two_sided_cpp(
             for (int g = 0; g < G; ++g) {
                 for (int a = 0; a < 20; ++a) {
                     da[(size_t)g * 20 + a] = bg_aa[(size_t)g * 20 + a];
-                    d3[(size_t)g * 20 + a] = bg3[a];
+                    d3[(size_t)g * 21 + a] = bg3[a];
                 }
+                d3[(size_t)g * 21 + 20] = 0.0;
             }
         } else {
             const double st = std::sqrt(max(1.0, n_v));
@@ -584,15 +584,16 @@ extern "C" void joint_mgf_two_sided_cpp(
             for (int g = 0; g < G; ++g) {
                 for (int a = 0; a < 20; ++a) {
                     da[(size_t)g * 20 + a] = inv_n * da[(size_t)g * 20 + a] + bt * bg_aa[(size_t)g * 20 + a];
-                    d3[(size_t)g * 20 + a] = inv_n * d3[(size_t)g * 20 + a] + bt * bg3[a];
+                    d3[(size_t)g * 21 + a] = inv_n * d3[(size_t)g * 21 + a] + bt * bg3[a];
                 }
+                d3[(size_t)g * 21 + 20] = inv_n * d3[(size_t)g * 21 + 20];
             }
         }
     }
 
-    // Step 2: Precompute query PI_Q[uq, a] and E_Q3[uq, g, c] ONCE per unique query window!
+    // Step 2: Precompute query PI_Q[uq, a] and E_Q3[uq, g, c] (slot 20 = target sentinel s3 = 0) ONCE per unique query window!
     std::vector<double> PI_Q((size_t)UQ * 20, 0.0);
-    std::vector<double> E_Q3((size_t)UQ * G * 20, 0.0);
+    std::vector<double> E_Q3((size_t)UQ * G * 21, 0.0);
     std::vector<u8> Q_OK((size_t)UQ, 0);
     const double qb_mult = has_tb ? 0.5 : 1.0;
     const i64 step_p = is_protein ? 1 : 3;
@@ -604,7 +605,7 @@ extern "C" void joint_mgf_two_sided_cpp(
         const i64 Lq = uq_len[uq];
         if (Lq <= 0) continue;
         double qa_cnt[20] = {};
-        double* eq3 = E_Q3.data() + (size_t)uq * G * 20;
+        double* eq3 = E_Q3.data() + (size_t)uq * G * 21;
         double n_q = 0.0;
         for (i64 pos = 0; pos < Lq; pos += step_p) {
             const i64 p = qs + pos;
@@ -617,26 +618,38 @@ extern "C" void joint_mgf_two_sided_cpp(
                 const i8* qp = q_prof_flat + p * 20;
                 for (int g = 0; g < G; ++g) {
                     const double mult_qb = std::exp(-al * lam_grid[g] * qb);
+                    double v_sent = mult_qb;
+                    if (v_sent > EXP25) v_sent = EXP25;
+                    else if (v_sent < EXPM25) v_sent = EXPM25;
                     const double* lut = Eqprof.data() + (size_t)g * 256;
-                    double* acc = eq3 + (size_t)g * 20;
+                    double* acc = eq3 + (size_t)g * 21;
                     for (int c = 0; c < 20; ++c) {
                         double val = lut[(int)qp[c] + 128] * mult_qb;
                         if (val > EXP25) val = EXP25;
                         else if (val < EXPM25) val = EXPM25;
                         acc[c] += val;
                     }
+                    acc[20] += v_sent;
                 }
             } else {
-                const int q3i = q_3di_flat[p] & 31;
+                const int q3i = (int)q_3di_flat[p];
                 for (int g = 0; g < G; ++g) {
                     const double mult_qb = std::exp(-al * lam_grid[g] * qb);
-                    const double* lut = Em3.data() + ((size_t)g * 20 + min(19, q3i)) * 20;
-                    double* acc = eq3 + (size_t)g * 20;
-                    for (int c = 0; c < 20; ++c) {
-                        double val = lut[c] * mult_qb;
-                        if (val > EXP25) val = EXP25;
-                        else if (val < EXPM25) val = EXPM25;
-                        acc[c] += val;
+                    double v_sent = mult_qb;
+                    if (v_sent > EXP25) v_sent = EXP25;
+                    else if (v_sent < EXPM25) v_sent = EXPM25;
+                    double* acc = eq3 + (size_t)g * 21;
+                    if (q3i < 20) {
+                        const double* lut = Em3.data() + ((size_t)g * 20 + q3i) * 20;
+                        for (int c = 0; c < 20; ++c) {
+                            double val = lut[c] * mult_qb;
+                            if (val > EXP25) val = EXP25;
+                            else if (val < EXPM25) val = EXPM25;
+                            acc[c] += val;
+                        }
+                        acc[20] += v_sent;
+                    } else {
+                        for (int c = 0; c <= 20; ++c) acc[c] += v_sent;
                     }
                 }
             }
@@ -649,8 +662,9 @@ extern "C" void joint_mgf_two_sided_cpp(
         for (int a = 0; a < 20; ++a) piq[a] = (1.0 - bq) * (qa_cnt[a] / n_q) + bq * aa_bg[a];
         for (int g = 0; g < G; ++g) {
             for (int c = 0; c < 20; ++c) {
-                eq3[(size_t)g * 20 + c] = inv_n * eq3[(size_t)g * 20 + c] + bq * bg_3[(size_t)g * 20 + c];
+                eq3[(size_t)g * 21 + c] = inv_n * eq3[(size_t)g * 21 + c] + bq * bg_3[(size_t)g * 20 + c];
             }
+            eq3[(size_t)g * 21 + 20] = inv_n * eq3[(size_t)g * 21 + 20] + bq;
         }
         Q_OK[uq] = 1;
     }
@@ -664,18 +678,20 @@ extern "C" void joint_mgf_two_sided_cpp(
         if (!Q_OK[uq]) { out[k] = 1.0f; continue; }
         const i64 ut = pair_t_inv[k];
         const double* piq = PI_Q.data() + (size_t)uq * 20;
-        const double* eq3 = E_Q3.data() + (size_t)uq * G * 20;
+        const double* eq3 = E_Q3.data() + (size_t)uq * G * 21;
         const double* eta = E_Ta.data() + (size_t)ut * G * 20;
-        const double* pt3 = P_T3.data() + (size_t)ut * G * 20;
+        const double* pt3 = P_T3.data() + (size_t)ut * G * 21;
         double lam_star = lam_grid[G - 1];
         double prev_m = 0.0;
         for (int g = 0; g < G; ++g) {
-            const size_t goff = (size_t)g * 20;
+            const size_t goff20 = (size_t)g * 20;
+            const size_t goff21 = (size_t)g * 21;
             double ma = 0.0, m3 = 0.0;
             for (int a = 0; a < 20; ++a) {
-                ma += piq[a] * eta[goff + a];
-                m3 += eq3[goff + a] * pt3[goff + a];
+                ma += piq[a] * eta[goff20 + a];
+                m3 += eq3[goff21 + a] * pt3[goff21 + a];
             }
+            m3 += eq3[goff21 + 20] * pt3[goff21 + 20];
             const double cur_m = ma * m3;
             if (g == 0) {
                 if (cur_m > 1.0) { lam_star = lam_grid[0] * 0.5; break; }
@@ -684,14 +700,18 @@ extern "C" void joint_mgf_two_sided_cpp(
                 const double y0 = std::log(max(prev_m, 1e-15));
                 const double y1 = std::log(max(cur_m, 1e-15));
                 if (g + 1 < G) {
-                    const size_t g2 = (size_t)(g + 1) * 20;
+                    const size_t g2_20 = (size_t)(g + 1) * 20;
+                    const size_t g2_21 = (size_t)(g + 1) * 21;
                     double ma2 = 0.0, m32 = 0.0;
-                    for (int a = 0; a < 20; ++a) { ma2 += piq[a] * eta[g2 + a]; m32 += eq3[g2 + a] * pt3[g2 + a]; }
+                    for (int a = 0; a < 20; ++a) { ma2 += piq[a] * eta[g2_20 + a]; m32 += eq3[g2_21 + a] * pt3[g2_21 + a]; }
+                    m32 += eq3[g2_21 + 20] * pt3[g2_21 + 20];
                     lam_star = quad_log_mgf_root(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g + 1], std::log(max(ma2 * m32, 1e-15)));
                 } else if (g - 2 >= 0) {
-                    const size_t gm = (size_t)(g - 2) * 20;
+                    const size_t gm_20 = (size_t)(g - 2) * 20;
+                    const size_t gm_21 = (size_t)(g - 2) * 21;
                     double ma2 = 0.0, m32 = 0.0;
-                    for (int a = 0; a < 20; ++a) { ma2 += piq[a] * eta[gm + a]; m32 += eq3[gm + a] * pt3[gm + a]; }
+                    for (int a = 0; a < 20; ++a) { ma2 += piq[a] * eta[gm_20 + a]; m32 += eq3[gm_21 + a] * pt3[gm_21 + a]; }
+                    m32 += eq3[gm_21 + 20] * pt3[gm_21 + 20];
                     lam_star = quad_log_mgf_root(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g - 2], std::log(max(ma2 * m32, 1e-15)));
                 } else {
                     lam_star = lam_grid[g - 1] + (-y0 / max(1e-15, y1 - y0)) * (lam_grid[g] - lam_grid[g - 1]);
@@ -710,14 +730,14 @@ extern "C" void joint_mgf_two_sided_cpp(
 //    Because each lag rho[lag] is independent of K_bw, precomputing rho up to
 //    max_K per unique query window & per unique target is 100% bit-identical!
 // =============================================================================
-static inline void seq_rho_lags_nw(const u8* arr, i64 start, i64 length, i64 step, int K_max, double* rho) {
+static inline void seq_rho_lags_nw(const u8* arr, i64 start, i64 length, i64 step, int K_max, double* rho, int mask = 31) {
     for (int i = 0; i < K_max; ++i) rho[i] = 0.0;
     const i64 n_res = (step > 1) ? ((length + step - 1) / step) : length;
     if (n_res < 6 || K_max <= 0) return;
     double cnt[20] = {};
     double n_v = 0.0;
     for (i64 idx = 0; idx < n_res; ++idx) {
-        const int v = arr[start + idx * step] & 31;
+        const int v = arr[start + idx * step] & mask;
         if (v < 20) { cnt[v] += 1.0; n_v += 1.0; }
     }
     if (n_v < 6.0) return;
@@ -728,8 +748,8 @@ static inline void seq_rho_lags_nw(const u8* arr, i64 start, i64 length, i64 ste
     for (int lag = 1; lag <= mk; ++lag) {
         double m = 0.0, tot = 0.0;
         for (i64 idx = 0; idx < n_res - lag; ++idx) {
-            const int v1 = arr[start + idx * step] & 31;
-            const int v2 = arr[start + (idx + lag) * step] & 31;
+            const int v1 = arr[start + idx * step] & mask;
+            const int v2 = arr[start + (idx + lag) * step] & mask;
             if (v1 < 20 && v2 < 20) { tot += 1.0; if (v1 == v2) m += 1.0; }
         }
         if (tot >= 4.0) {
@@ -793,7 +813,7 @@ extern "C" void tau_3di_pairs_cpp(
                 if (L <= 0) continue;
                 std::fill(tmp_r.begin(), tmp_r.end(), 0.0);
                 seq_rho_lags_nw(q_3di_flat, q_offsets[uq_idx[uq]] + uq_off[uq] + ph, L, step,
-                                q_kmax[uq], tmp_r.data());
+                                q_kmax[uq], tmp_r.data(), 255);
                 for (int k = 0; k < q_kmax[uq]; ++k) {
                     if (tmp_r[k] > 0.0) dst_r[k] += tmp_r[k] * inv_act_ph;
                 }
@@ -1053,8 +1073,8 @@ extern "C" void joint_mgf_query_precomp_cpp(
         if (uq_off_eff) uq_off_eff[uq] = uq_off[uq];
         if (uq_len_eff) uq_len_eff[uq] = (i32)Lq | ((is_protein ? 0 : ph_mask) << 28);
         double qa_cnt[20] = {};
-        double* eq3 = E_Q3 + (size_t)uq * G * 20;
-        std::fill(eq3, eq3 + (size_t)G * 20, 0.0);
+        double* eq3 = E_Q3 + (size_t)uq * G * 21;
+        std::fill(eq3, eq3 + (size_t)G * 21, 0.0);
         double n_q = 0.0;
         (void)step_p;
         for (i64 pos = 0; pos < Lq; ++pos) {
@@ -1069,26 +1089,38 @@ extern "C" void joint_mgf_query_precomp_cpp(
                 const i8* qp = q_prof_flat + p * 20;
                 for (int g = 0; g < G; ++g) {
                     const double mult_qb = std::exp(-al * lam_grid[g] * qb);
+                    double v_sent = mult_qb;
+                    if (v_sent > EXP25) v_sent = EXP25;
+                    else if (v_sent < EXPM25) v_sent = EXPM25;
                     const double* lut = Eqprof.data() + (size_t)g * 256;
-                    double* acc = eq3 + (size_t)g * 20;
+                    double* acc = eq3 + (size_t)g * 21;
                     for (int c = 0; c < 20; ++c) {
                         double val = lut[(int)qp[c] + 128] * mult_qb;
                         if (val > EXP25) val = EXP25;
                         else if (val < EXPM25) val = EXPM25;
                         acc[c] += val;
                     }
+                    acc[20] += v_sent;
                 }
             } else {
-                const int q3i = q_3di_flat[p] & 31;
+                const int q3i = (int)q_3di_flat[p];
                 for (int g = 0; g < G; ++g) {
                     const double mult_qb = std::exp(-al * lam_grid[g] * qb);
-                    const double* lut = Em3.data() + ((size_t)g * 20 + min(19, q3i)) * 20;
-                    double* acc = eq3 + (size_t)g * 20;
-                    for (int c = 0; c < 20; ++c) {
-                        double val = lut[c] * mult_qb;
-                        if (val > EXP25) val = EXP25;
-                        else if (val < EXPM25) val = EXPM25;
-                        acc[c] += val;
+                    double v_sent = mult_qb;
+                    if (v_sent > EXP25) v_sent = EXP25;
+                    else if (v_sent < EXPM25) v_sent = EXPM25;
+                    double* acc = eq3 + (size_t)g * 21;
+                    if (q3i < 20) {
+                        const double* lut = Em3.data() + ((size_t)g * 20 + q3i) * 20;
+                        for (int c = 0; c < 20; ++c) {
+                            double val = lut[c] * mult_qb;
+                            if (val > EXP25) val = EXP25;
+                            else if (val < EXPM25) val = EXPM25;
+                            acc[c] += val;
+                        }
+                        acc[20] += v_sent;
+                    } else {
+                        for (int c = 0; c <= 20; ++c) acc[c] += v_sent;
                     }
                 }
             }
@@ -1100,9 +1132,11 @@ extern "C" void joint_mgf_query_precomp_cpp(
         const double inv_n = (1.0 - bq) / n_q;
         double* piq = PI_Q + (size_t)uq * 20;
         for (int a = 0; a < 20; ++a) piq[a] = (1.0 - bq) * (qa_cnt[a] / n_q) + bq * aa_bg[a];
-        for (int g = 0; g < G; ++g)
+        for (int g = 0; g < G; ++g) {
             for (int c = 0; c < 20; ++c)
-                eq3[(size_t)g * 20 + c] = inv_n * eq3[(size_t)g * 20 + c] + bq * bg_3[(size_t)g * 20 + c];
+                eq3[(size_t)g * 21 + c] = inv_n * eq3[(size_t)g * 21 + c] + bq * bg_3[(size_t)g * 20 + c];
+            eq3[(size_t)g * 21 + 20] = inv_n * eq3[(size_t)g * 21 + 20] + bq;
+        }
         Q_OK[uq] = 1;
     }
 }
@@ -1164,7 +1198,7 @@ extern "C" void joint_mgf_target_solve_cpp(
         }
     }
     std::vector<double> E_Ta((size_t)UT * G * 20);
-    std::vector<double> P_T3((size_t)UT * G * 20);
+    std::vector<double> P_T3((size_t)UT * G * 21);
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 32)
 #endif
@@ -1172,9 +1206,9 @@ extern "C" void joint_mgf_target_solve_cpp(
         const i64 ti = uniq_t[u];
         const i64 ts = t_offsets[ti], te = t_offsets[ti + 1];
         double* da = E_Ta.data() + (size_t)u * G * 20;
-        double* d3 = P_T3.data() + (size_t)u * G * 20;
+        double* d3 = P_T3.data() + (size_t)u * G * 21;
         std::fill(da, da + (size_t)G * 20, 0.0);
-        std::fill(d3, d3 + (size_t)G * 20, 0.0);
+        std::fill(d3, d3 + (size_t)G * 21, 0.0);
         double n_v = 0.0;
         for (i64 j = ts; j < te; ++j) {
             const int ta = t_aa_flat[j];
@@ -1182,9 +1216,8 @@ extern "C" void joint_mgf_target_solve_cpp(
             n_v += 1.0;
             const int t3 = t_3di_flat[j] & 31;
             const int tb = has_tb ? t_bias_flat[j] : 0;
-            if (t3 < 20) {
-                for (int g = 0; g < G; ++g) d3[(size_t)g * 20 + t3] += has_tb ? Etb[(size_t)g * 256 + tb] : 1.0;
-            }
+            const int slot3 = (t3 < 20) ? t3 : 20;
+            for (int g = 0; g < G; ++g) d3[(size_t)g * 21 + slot3] += has_tb ? Etb[(size_t)g * 256 + tb] : 1.0;
             if (has_rvq) {
                 const u16 rc = t_rvq_flat[j];
                 const int r0 = rc & 15, r1 = (rc >> 4) & 15, r2 = (rc >> 8) & 15, r3 = (rc >> 12) & 15;
@@ -1211,15 +1244,19 @@ extern "C" void joint_mgf_target_solve_cpp(
             }
         }
         if (n_v <= 0.0) {
-            for (int g = 0; g < G; ++g)
-                for (int a = 0; a < 20; ++a) { da[(size_t)g * 20 + a] = bg_aa[(size_t)g * 20 + a]; d3[(size_t)g * 20 + a] = bg3[a]; }
+            for (int g = 0; g < G; ++g) {
+                for (int a = 0; a < 20; ++a) { da[(size_t)g * 20 + a] = bg_aa[(size_t)g * 20 + a]; d3[(size_t)g * 21 + a] = bg3[a]; }
+                d3[(size_t)g * 21 + 20] = 0.0;
+            }
         } else {
             const double st = std::sqrt(max(1.0, n_v)), bt = st / (n_v + st), inv_n = (1.0 - bt) / n_v;
-            for (int g = 0; g < G; ++g)
+            for (int g = 0; g < G; ++g) {
                 for (int a = 0; a < 20; ++a) {
                     da[(size_t)g * 20 + a] = inv_n * da[(size_t)g * 20 + a] + bt * bg_aa[(size_t)g * 20 + a];
-                    d3[(size_t)g * 20 + a] = inv_n * d3[(size_t)g * 20 + a] + bt * bg3[a];
+                    d3[(size_t)g * 21 + a] = inv_n * d3[(size_t)g * 21 + a] + bt * bg3[a];
                 }
+                d3[(size_t)g * 21 + 20] = inv_n * d3[(size_t)g * 21 + 20];
+            }
         }
     }
 #ifdef _OPENMP
@@ -1230,14 +1267,16 @@ extern "C" void joint_mgf_target_solve_cpp(
         if (!Q_OK[uq]) { out[k] = 1.0f; continue; }
         const i64 ut = pair_t_inv[k];
         const double* piq = PI_Q + (size_t)uq * 20;
-        const double* eq3 = E_Q3 + (size_t)uq * G * 20;
+        const double* eq3 = E_Q3 + (size_t)uq * G * 21;
         const double* eta = E_Ta.data() + (size_t)ut * G * 20;
-        const double* pt3 = P_T3.data() + (size_t)ut * G * 20;
+        const double* pt3 = P_T3.data() + (size_t)ut * G * 21;
         double lam_star = lam_grid[G - 1], prev_m = 0.0;
         for (int g = 0; g < G; ++g) {
-            const size_t goff = (size_t)g * 20;
+            const size_t goff20 = (size_t)g * 20;
+            const size_t goff21 = (size_t)g * 21;
             double ma = 0.0, m3 = 0.0;
-            for (int a = 0; a < 20; ++a) { ma += piq[a] * eta[goff + a]; m3 += eq3[goff + a] * pt3[goff + a]; }
+            for (int a = 0; a < 20; ++a) { ma += piq[a] * eta[goff20 + a]; m3 += eq3[goff21 + a] * pt3[goff21 + a]; }
+            m3 += eq3[goff21 + 20] * pt3[goff21 + 20];
             const double cur_m = ma * m3;
             if (g == 0) {
                 if (cur_m > 1.0) { lam_star = lam_grid[0] * 0.5; break; }
@@ -1245,14 +1284,18 @@ extern "C" void joint_mgf_target_solve_cpp(
             } else if (cur_m > 1.0) {
                 const double y0 = std::log(max(prev_m, 1e-15)), y1 = std::log(max(cur_m, 1e-15));
                 if (g + 1 < G) {
-                    const size_t g2 = (size_t)(g + 1) * 20;
+                    const size_t g2_20 = (size_t)(g + 1) * 20;
+                    const size_t g2_21 = (size_t)(g + 1) * 21;
                     double ma2 = 0.0, m32 = 0.0;
-                    for (int a = 0; a < 20; ++a) { ma2 += piq[a] * eta[g2 + a]; m32 += eq3[g2 + a] * pt3[g2 + a]; }
+                    for (int a = 0; a < 20; ++a) { ma2 += piq[a] * eta[g2_20 + a]; m32 += eq3[g2_21 + a] * pt3[g2_21 + a]; }
+                    m32 += eq3[g2_21 + 20] * pt3[g2_21 + 20];
                     lam_star = quad_log_mgf_root(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g + 1], std::log(max(ma2 * m32, 1e-15)));
                 } else if (g - 2 >= 0) {
-                    const size_t gm = (size_t)(g - 2) * 20;
+                    const size_t gm_20 = (size_t)(g - 2) * 20;
+                    const size_t gm_21 = (size_t)(g - 2) * 21;
                     double ma2 = 0.0, m32 = 0.0;
-                    for (int a = 0; a < 20; ++a) { ma2 += piq[a] * eta[gm + a]; m32 += eq3[gm + a] * pt3[gm + a]; }
+                    for (int a = 0; a < 20; ++a) { ma2 += piq[a] * eta[gm_20 + a]; m32 += eq3[gm_21 + a] * pt3[gm_21 + a]; }
+                    m32 += eq3[gm_21 + 20] * pt3[gm_21 + 20];
                     lam_star = quad_log_mgf_root(lam_grid[g - 1], y0, lam_grid[g], y1, lam_grid[g - 2], std::log(max(ma2 * m32, 1e-15)));
                 } else {
                     lam_star = lam_grid[g - 1] + (-y0 / max(1e-15, y1 - y0)) * (lam_grid[g] - lam_grid[g - 1]);

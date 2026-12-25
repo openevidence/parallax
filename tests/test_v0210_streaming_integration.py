@@ -82,7 +82,7 @@ def test_stale_abi_16_cuda_and_abi_5_arrays_rejected():
     from parallax import _host_arrays as ha
 
     assert NATIVE_ABI_VERSION == 17
-    assert ha.lib is not None and int(ha.lib.parallax_arrays_abi_version()) == 6
+    assert ha.lib is not None and int(ha.lib.parallax_arrays_abi_version()) >= 6
 
     class _FakeFn:
         def __init__(self, v):

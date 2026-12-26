@@ -687,11 +687,15 @@ class RelativeEncoder(nn.Module):
             if capacity not in keys:
                 keys[capacity] = projection_key(weight, self.config, capacity)
             groups.setdefault(keys[capacity], []).append(w)
+        # The plan remains keyed to the full capacity. Dispatch smaller physical
+        # slabs so the feed-forward activation has at most a square of its own
+        # feature dimension in flight, without slicing any attention window.
+        payload = min(PACKED_TOKENS, getattr(self.config, "d_ff", PACKED_TOKENS))
         for group in groups.values():
             batch, used = [], 0
             for w in group:
                 tokens = len(w[3]) + 2
-                if batch and (used + tokens > PACKED_TOKENS or len(batch) >= PACKED_ROWS):
+                if batch and (used + tokens > payload or len(batch) >= PACKED_ROWS):
                     yield batch
                     batch, used = [], 0
                 batch.append(w)
@@ -705,15 +709,17 @@ class RelativeEncoder(nn.Module):
         weight = self.encoder.embed_tokens.weight
         cfg = self.config
         width = cfg.num_heads * cfg.d_kv
-        words = tokens * max(3 * width, cfg.d_ff)
-        att = getattr(self, "_pk_attn_buf", None)
-        if (att is None or att.shape[0] < tokens or att.shape[1] != width
-                or att.device != weight.device or att.dtype != weight.dtype):
-            self._pk_attn_buf = weight.new_empty((tokens, width))
+        # Q, K, V and the attention output overlap in time. The wide
+        # feed-forward activation starts only after all four are dead.
+        from ._lt import _ALIGNMENT
+        align = _ALIGNMENT // weight.element_size()
+        offset = (tokens * 3 * width + align - 1) // align * align
+        words = max(offset + tokens * width, tokens * cfg.d_ff)
         slab = getattr(self, "_pk_big_buf", None)
         if (slab is None or slab.numel() < words or slab.device != weight.device
                 or slab.dtype != weight.dtype):
             self._pk_big_buf = weight.new_empty(words)
+        self._pk_attn_buf = self._pk_big_buf[offset:offset + tokens * width].view(tokens, width)
 
     def forward_packed(
         self,
@@ -740,8 +746,6 @@ class RelativeEncoder(nn.Module):
         bias_1d = self._toeplitz_rel_bias_1d(int(max_seqlen), x.device)
         self.reserve_packed(N_tok)
         attn_out = self._pk_attn_buf[:N_tok]
-        if real_tokens < N_tok:
-            attn_out[real_tokens:].zero_()
         qkv = self._pk_big_buf[: N_tok * 3 * Z].view(N_tok, 3 * Z)
         h_ff = self._pk_big_buf[: N_tok * int(c.d_ff)].view(N_tok, int(c.d_ff))
         blk_m = blk_n = 64
@@ -763,10 +767,14 @@ class RelativeEncoder(nn.Module):
                     N_HEADS=H, D_KV=D_KV, BLOCK_M=blk_m, BLOCK_N=blk_n,
                     GROUPED_KEYS=grouped_keys, num_warps=4, num_stages=1,
                 )
+                # The previous feed-forward write also covered the padding.
+                if real_tokens < N_tok:
+                    attn_out[real_tokens:].zero_()
                 op(attn_out, blk._o_wt, x)
+                del v
                 v2 = ff.layer_norm(x)
                 wip(v2, blk._wi_wt, h_ff)
-                del v, v2
+                del v2
                 wop(h_ff, blk._wo_wt, x)
         return self.encoder.final_layer_norm(x)[:real_tokens]
 

@@ -57,6 +57,28 @@ def encode_rvq_4x16(residuals: np.ndarray, codebooks: np.ndarray, device: str = 
 # Dense Embedding Product Quantizer (M=60 for 480-d backward compat, M=64 for 640/1024/1280-d)
 PQ_M = 60
 PQ_K = 256
+PQ_TILE = 32_768
+RVQ_TILE = 524_288
+_FIT_ROWS = 120_000
+_FIT_GROUP = 12
+
+
+def pq_workspace(shape: tuple[int, int], m: int, *, fit: bool) -> int:
+    """Peak temporary tensor bytes for fitting or assigning one PQ tile."""
+    n, d = map(int, shape)
+    row = np.dtype(np.float32).itemsize
+    codebook = PQ_K * (d + m)
+    if fit:
+        if n <= PQ_K:
+            return 0
+        rows, sub = min(n, _FIT_ROWS), min(m, _FIT_GROUP)
+        # Input, one product, one extra plane of norms, reductions and int64 assignments.
+        words = codebook + rows * (d + (sub + 1) * PQ_K + 3 * sub)
+    else:
+        # The input and its transpose overlap; only the latter coexists with the product.
+        rows = min(n, PQ_TILE)
+        words = codebook + rows * max(2 * d, d + m * PQ_K, (PQ_K + 3) * m)
+    return row * words
 
 
 def pq_m_for_dim(D: int) -> int:
@@ -103,7 +125,7 @@ def fit_pq60(
         sub = emb_ord.reshape(N, M, ds).transpose(1, 0, 2)
         cb[:, :N, :] = sub
         return cb
-    n_fit = min(N, 120_000)
+    n_fit = min(N, _FIT_ROWS)
     idx_sub = np.linspace(0, N - 1, n_fit, dtype=np.int64) if N > n_fit else np.arange(N, dtype=np.int64)
     use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device if use_gpu else "cpu")
@@ -115,14 +137,20 @@ def fit_pq60(
     x_m_dev = torch.from_numpy(x_m_cpu).to(dev)
     c_dev = torch.from_numpy(c_cpu).to(dev)
     for _ in range(n_iters):
-        for m0 in range(0, M, 12):
-            m1 = min(M, m0 + 12)
+        for m0 in range(0, M, _FIT_GROUP):
+            m1 = min(M, m0 + _FIT_GROUP)
             xm = x_m_dev[m0:m1]
             cm = c_dev[m0:m1]
             x2 = (xm * xm).sum(dim=-1, keepdim=True)
             c2 = (cm * cm).sum(dim=-1).unsqueeze(1)
-            dist = x2 + c2 - 2.0 * torch.bmm(xm, cm.transpose(1, 2))
-            assign_np = dist.argmin(dim=-1).cpu().numpy()  # exact argmin
+            # Preserve both the matrix reduction and (x² + c²) - 2·dot.
+            # Adding the two norms separately changes assignments at ties.
+            dist = torch.bmm(xm, cm.transpose(1, 2))
+            dist.mul_(-2.)
+            for i in range(m1 - m0):
+                dist[i].add_(x2[i] + c2[i])
+            assign_np = dist.argmin(dim=-1).cpu().numpy()
+            del dist, x2, c2
             # Deterministic float64 cluster accumulation on CPU (zero CUDA atomic nondeterminism!)
             for mi in range(m1 - m0):
                 a_i = assign_np[mi]
@@ -136,7 +164,7 @@ def fit_pq60(
     return c_cpu.astype(np.float32)
 
 @torch.no_grad()
-def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", batch: int = 32_768) -> np.ndarray:
+def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", batch: int = PQ_TILE) -> np.ndarray:
     """Encode centered L2-normalized (N, D) float32 embeddings into (N, M) uint8 PQ codes."""
     N, D = emb_c.shape
     M = int(centroids.shape[0])
@@ -152,8 +180,16 @@ def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", 
         e = min(N, s + batch)
         xb = torch.from_numpy(np.ascontiguousarray(emb_c[s:e], dtype=np.float32)).to(dev).reshape(e - s, M, ds)
         xm = xb.permute(1, 0, 2).contiguous()
-        dist = c2 - 2.0 * torch.bmm(xm, c_t.transpose(1, 2))
+        # Retain the complete batched product shape: changing even the
+        # number of subspaces can change GPU dot rounding at a midpoint.
+        # Apply both pointwise operations in its own storage and discard
+        # it before the next batch.
+        del xb
+        dist = torch.bmm(xm, c_t.transpose(1, 2))
+        del xm
+        dist.mul_(-2.0).add_(c2)
         out[s:e] = dist.argmin(dim=-1).transpose(0, 1).to(torch.uint8).cpu().numpy()
+        del dist
     return out
 
 
@@ -373,7 +409,7 @@ def pq60_topk_windows_cosine(
 
 
 @torch.no_grad()
-def encode_rvq_4x16_tensor(residuals_gpu: torch.Tensor, cb_gpu: torch.Tensor, batch: int = 524_288) -> torch.Tensor:
+def encode_rvq_4x16_tensor(residuals_gpu: torch.Tensor, cb_gpu: torch.Tensor, batch: int = RVQ_TILE) -> torch.Tensor:
     """Zero-copy on-GPU RVQ 4x16 encoder returning int32 codes directly on GPU via addmm."""
     N = int(residuals_gpu.shape[0])
     dev = residuals_gpu.device

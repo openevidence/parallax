@@ -54,9 +54,9 @@ class MaskedProstT5CNN3DiHead(nn.Module):
 
     def forward(self, h_res: torch.Tensor, res_mask: torch.Tensor) -> torch.Tensor:
         # h_res: (B, L, D), res_mask: (B, 1, L)
-        x = h_res.float().transpose(1, 2).unsqueeze(-1)
+        x = h_res.to(dtype=torch.float32, copy=True).transpose(1, 2).unsqueeze(-1)
         m = res_mask.to(device=x.device, dtype=x.dtype).unsqueeze(-1)
-        x = x * m
+        x.mul_(m)
         n_layers = len(self.classifier)
         for idx, mod in enumerate(self.classifier):
             x = mod(x)
@@ -77,9 +77,9 @@ class MaskedResConvPSSMHead(nn.Module):
         self.proj_out = _layers.Conv1d(d_hid, 20, kernel_size=1)
 
     def forward(self, h_res: torch.Tensor, res_mask: torch.Tensor) -> torch.Tensor:
-        x = h_res.float().transpose(1, 2)
+        x = h_res.to(dtype=torch.float32, copy=True).transpose(1, 2)
         m = res_mask.to(device=x.device, dtype=x.dtype)
-        x = self.proj_in(x * m) * m
+        x = self.proj_in(x.mul_(m)) * m
         r = F.gelu(self.norm1(self.conv1(x).transpose(1, 2)).transpose(1, 2)) * m
         x = (x + r) * m
         r = F.gelu(self.norm2(self.conv2(x).transpose(1, 2)).transpose(1, 2)) * m
@@ -437,7 +437,7 @@ class FastESM3DiRunner:
                     scores.append(pssm[:n, :length].float())
                 if pool is not None:
                     pm = F.pad(pool[sl], pad)
-                    sums.append((hidden.float() * pm.unsqueeze(-1)).sum(dim=1)[:n])
+                    sums.append(hidden.to(dtype=torch.float32, copy=True).mul_(pm.unsqueeze(-1)).sum(dim=1)[:n])
         return tuple(torch.cat(parts) if parts else None
                      for parts in (top, confidences, profiles, scores, sums))
 

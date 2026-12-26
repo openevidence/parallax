@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.27.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.27.0)
+[![Release](https://img.shields.io/badge/release-v0.28.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.28.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,23 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.27.0
+## What's New in v0.28.0
+
+- **Bounded <= 5 GiB GPU VRAM for Search & Indexing (Pure Python, Zero C++/CUDA/ABI Changes):** Aliases aligned attention and FFN scratch in the packed Triton encoder, tiles RVQ posterior quantization and in-place PQ distance fitting/encoding, centers target embeddings in place, and shards GPU seed CSR tables with exact global `max_df` filtering and live VRAM headroom checks.
+- **29%–45% Lower Peak Process VRAM & 100% SHA-256 Bit-Identical Outputs:** On one-shot L40S CLI runs against 558k Swiss-Prot, peak `nvidia-smi` VRAM drops 8,662 → **4,766 MiB** (-45.0%, 77.440 → **70.228 s**) on *Sulfolobus* CDS and 8,068 → **4,554 MiB** (-43.6%, 60.636 → **59.860 s**) on 10k `blastp`, with CATH40 dropping to 4,220–4,246 MiB and 5k `makedb` dropping 5,822 → **4,124 MiB** — all 100% SHA-256 bit-identical.
+- **Honest Tradeoffs & Full Verification:** Full 558k Swiss-Prot `makedb` (-61.5% VRAM) trades +4.34% wall time and 1.12M-target 2-block search trades +12.4% wall time; multi-chunk searches on high-VRAM GPUs retain CSR slabs (9.56–9.86 GiB) for speed while bounding to <= 5 GiB on tight / 8 GB GPUs. All 5/5 null classes are 100% identical; 351 passed, 1 skipped GPU pytest + CPU wave-split PASS (ABI 18/7/11).
+
+### v0.28.0 Paired One-Shot CLI Peak VRAM & Speed Summary (L40S, vs. v0.27.0)
+
+| Benchmark | v0.27.0 | v0.28.0 | Notes |
+|---|---:|---:|---|
+| *Sulfolobus* CDS × 558k `blastx` peak VRAM (L40S) | 8662 MiB | 4766 MiB | -45.0% VRAM, 77.440 → 70.228 s, SHA-256 exact |
+| 10k × 558k Swiss-Prot `blastp` peak VRAM (L40S) | 8068 MiB | 4554 MiB | -43.6% VRAM, 60.636 → 59.860 s, SHA-256 exact |
+| CATH40 5% fs `blastx` peak VRAM (L40S) | 6842 MiB | 4246 MiB | -37.9% VRAM, SHA-256 exact |
+| CATH40 `blastp` peak VRAM (L40S) | 6062 MiB | 4220 MiB | -30.4% VRAM, 7.652 → 6.820 s, SHA-256 exact |
+| Fresh 5k `makedb` peak VRAM (L40S) | 5822 MiB | 4124 MiB | -29.2% VRAM, 15.453 → 15.127 s, byte-exact index |
+
+### Highlights from v0.27.0
 
 - **Bit-Exact `--fast` Pure-CPU Acceleration (SeqCPU ABI 11):** Adds 4-wide AVX2 context matching (runtime-dispatched with clean scalar fallback), exact same-diagonal span coverage, and an L2-resident lossless `TripleSets` projection oracle amortized against block residue count so small databases never slow down.
 - **Bounded Residency & Molecule-Complete Pagination:** Evicts scanned block pages with `madvise(MADV_DONTNEED)` while keeping open block mappings resilient to index touches, rebuilds, or unlinks; paginates post-prefilter alignment into molecule-complete pages; and uses `max(csize, FAST_DEFAULT_CHUNK_NT)` by default (honoring explicit `chunk_size`).
@@ -411,7 +427,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.27.0},
+  version = {0.28.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

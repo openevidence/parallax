@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.28.0] - 2026-12-25
+
+### Added & Changed
+- **Bounded `<= 5 GiB` GPU VRAM for Search & Indexing (`src/parallax/_relative.py`, `src/parallax/esm3di.py`, `src/parallax/quantize.py`, `src/parallax/prefilter.py`, `src/parallax/engine.py`, `src/parallax/modes.py` — Pure Python, +131 Net `src/` Lines, Zero C++/CUDA/ABI Changes):**
+  - Aliases aligned attention and FFN scratch buffers inside the packed Triton encoder (`_relative.py`) with `d_ff`-capped packed slabs and in-place head masking (`esm3di.py`), cutting encoder peak VRAM ~1.5–2.0 GiB with zero numerical drift.
+  - Streams RVQ posterior quantization in 524,288-row tiles, computes PQ distances in place in both `fit_pq60` and `encode_pq60` (`quantize.py`), centers target embeddings in place (saving ~2.2 GiB host RAM on Swiss-Prot), and releases encoder scratch / parks owned runners before PQ indexing.
+  - Adds exact global-`max_df` target-sharded GPU seed CSR (`prefilter.py`) with live `mem_get_info` headroom verification, automatic tight-VRAM fallback, and `retain_postings=True` slab reuse on multi-chunk / repeat searches.
+
+### Benchmark Highlights & Honest Tradeoffs (Paired vs. v0.27.0, L40S One-Shot CLI, `benchmarks/v0280_paired_summary.json`)
+- **29%–45% Lower Peak `nvidia-smi` VRAM & 100% SHA-256 Bit-Identical Outputs:**
+  - *Sulfolobus* CDS × 558k `blastx`: peak VRAM 8,662 → **4,766 MiB** (-45.0%), wall 77.440 → **70.228 s** (1.103× faster), host RSS 8,259.1 → 8,173.7 MB, SHA-256 identical.
+  - 10k × 558k Swiss-Prot `blastp`: peak VRAM 8,068 → **4,554 MiB** (-43.6%), wall 60.636 → **59.860 s**, host RSS 7,512.4 → 7,485.6 MB, SHA-256 identical.
+  - CATH40 `blastp` & 5% fs `blastx`: peak VRAM 6,062 → **4,220 MiB** (-30.4%, 7.652 → 6.820 s) & 6,842 → **4,246 MiB** (-37.9%, 15.149 → 15.174 s), SHA-256 identical.
+  - Fresh 5k `makedb`: peak VRAM 5,822 → **4,124 MiB** (-29.2%), wall 15.453 → **15.127 s**, byte-exact index digest.
+- **Honest Tradeoffs & Full Verification:** Large full-Swiss-Prot `makedb` (-61.5% VRAM on H100) trades +4.34% wall time, and 1.12M-target 2-block search trades +12.4% wall time; multi-chunk searches on high-VRAM GPUs retain postings slabs (9.56–9.86 GiB) to eliminate rebuild overhead while automatically bounding to <= 5 GiB on tight / 8 GB GPUs. All 5/5 null classes (including `-k 10 vs -k 1000` prefix invariance) are 100% identical; 351 passed, 1 skipped GPU pytest + CPU wave-split PASS; 0 bytes C++/CUDA diff (ABI 18/7/11).
+
 ## [0.27.0] - 2026-12-25
 
 ### Added & Changed

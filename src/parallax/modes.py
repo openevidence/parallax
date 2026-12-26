@@ -32,7 +32,7 @@ from .tables import (
     CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_STOP_PEN,
     STOP_IDX, protein_to_aa_idx,
 )
-from .prefilter import choose_block_seed_params, AA_TO_M11, prefilter_unified_fast, prefilter_unified_cuda
+from .prefilter import choose_block_seed_params, prefilter_unified_fast
 from .dp import (
     fsw3_dual_score_batch_cpu, fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
@@ -50,7 +50,7 @@ from ._host_arrays import (
 from .engine import (
     _apply_multiblock_adaptive_extension, _bind_dp_confidence, _sparse_ext_cap,
     ParallaxIndex,
-    _get_ban_masks, ParallaxModels, ParallaxBlock, index, search,
+    _block_prefilter, _get_ban_masks, ParallaxModels, ParallaxBlock, index, search,
     iter_sequence_chunks as iter_sequence_chunks, _sequence_chunks, read_sequences, _open_text_out,
     parse_outfmt, format_hit_line, _block_fingerprint,
     SPARSE_TOP_K, MIN_UNGAPPED_SCORE, DEFAULT_CHUNK_NT,
@@ -183,6 +183,7 @@ def _blastp_chunk_against_block(
     skip_keys: np.ndarray | None = None,
     requests=None,
     k_prune: int | None = None,
+    retain_postings: bool = True,
 ):
     Nq = len(q_names)
     win_q_idx = np.nonzero(q_aa_lens >= 3)[0].astype(np.int32)
@@ -251,35 +252,14 @@ def _blastp_chunk_against_block(
                     pair_q = pair_q[keep_sk]; pair_t = pair_t[keep_sk]
             return pair_q, pair_t
         else:
-            csr_gpu = blk.get_gpu_csr(dev, models=models) if use_gpu_blk else None
-            csr = csr_gpu if csr_gpu is not None else blk.get_transient_csr()
+            csr_gpu = blk.get_gpu_csr(dev, models=models, retain=retain_postings) if use_gpu_blk else None
 
-
-            q_gpu_pref = {**q_gpu, "q_alpha": q_gpu["q_alpha_pref"]} if (q_gpu is not None and "q_alpha_pref" in q_gpu) else q_gpu
             def _run_pref(wq_i, wq_o, wq_l, top_k, store=False):
-                if csr_gpu is not None:
-                    return prefilter_unified_cuda(
-                        wq_i, wq_o, wq_l, q_gpu_pref, t_gpu, csr_gpu,
-                        models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                        blk.n_targets, top_k, csr["max_df"], MIN_UNGAPPED_SCORE,
-                        (not pass2_joint_only), use_joint_channel,
-                        csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 1,
-                        keep_ids_on_device=store,
-                    )
-                return prefilter_unified_fast(
-                    wq_i, wq_o, wq_l, s_offsets, q_aa_flat, q_3di_flat,
-                    q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias,
-                    ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
-                    BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
-                    csr["m6_ind"], csr["m6_t"], csr["m6_p"],
-                    csr["m6s_ind"], csr["m6s_t"], csr["m6s_p"],
-                    csr["m6a_ind"], csr["m6a_t"], csr["m6a_p"],
-                    csr["m6b_ind"], csr["m6b_t"], csr["m6b_p"],
-                    csr["d5_ind"], csr["d5_t"], csr["d5_p"],
-                    csr["d5s_ind"], csr["d5s_t"], csr["d5s_p"],
-                    blk.n_targets, top_k, csr["max_df"], MIN_UNGAPPED_SCORE,
-                    (not pass2_joint_only), use_joint_channel,
-                    csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 1,
+                return _block_prefilter(
+                    blk, models, (wq_i, wq_o, wq_l),
+                    (s_offsets, q_aa_flat, q_3di_flat, q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias),
+                    top_k, not pass2_joint_only, use_joint_channel, 1,
+                    csr_gpu, q_gpu, t_gpu, host=prefilter_unified_fast, targets=ha, store=store,
                 )
 
             def statistics():
@@ -984,6 +964,7 @@ def blastp(
                         pass2_joint_only=pass2_joint_only,
                         skip_keys=(skip_by_bi.get(0) if skip_by_bi is not None else None), requests=requests,
                         k_prune=k_prune,
+                        retain_postings=isinstance(target_index, ParallaxIndex) or not exhausted,
                     )
                     if save_dense and d_out:
                         dense_cache_p1[0] = d_out[0]
@@ -1008,38 +989,22 @@ def blastp(
                         k_sw_max = int(k_per_sub.max()) if len(k_per_sub) else 0
                     else:
                         sub_q_arr = None; k_per_sub = None; k_sw_max = 0
-                    p_gpu_pref = {**p_gpu, "q_alpha": p_gpu["q_alpha_pref"]} if (p_gpu is not None and "q_alpha_pref" in p_gpu) else p_gpu
                     _sp_g = choose_block_seed_params(idx.total_aa)
-                    _max_df_g = _sp_g[4]
                     sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
                     subwindows = BlockTopK(k_sw_max)
                     _ban_g = _get_ban_masks(idx, dev if use_gpu else None, models)
                     for blk in idx.blocks:
                         t_gpu_b = blk._seed_store(dev, models=models) if use_gpu else None
                         ugb = use_gpu and (t_gpu_b is not None) and (p_gpu is not None)
-                        csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models) if ugb else None
-                        csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
-                        ha_b = blk._target_views() if csr_g_b is None else None
+                        csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models, retain=False) if ugb else None
                         if W_bp > 0 and blk.n_targets > 0:
-                            if csr_g_b is not None:
-                                ct_b, cs_b = prefilter_unified_cuda(
-                                    win_q_idx, win_q_off, win_q_len, p_gpu_pref, t_gpu_b, csr_g_b,
-                                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                                    blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                                    (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 1,
-                                )
-                            else:
-                                ct_b, cs_b = prefilter_unified_fast(
-                                    win_q_idx, win_q_off, win_q_len, p_off, p_aa, p_3di,
-                                    p_al_p if use_joint_channel else p_al_z, p_bias,
-                                    ha_b["t_offsets"], ha_b["t_aa"], ha_b["t_3di"], ha_b["t_bias"],
-                                    BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
-                                    csr_b["m6_ind"], csr_b["m6_t"], csr_b["m6_p"], csr_b["m6s_ind"], csr_b["m6s_t"], csr_b["m6s_p"],
-                                    csr_b["m6a_ind"], csr_b["m6a_t"], csr_b["m6a_p"], csr_b["m6b_ind"], csr_b["m6b_t"], csr_b["m6b_p"],
-                                    csr_b["d5_ind"], csr_b["d5_t"], csr_b["d5_p"], csr_b["d5s_ind"], csr_b["d5s_t"], csr_b["d5s_p"],
-                                    blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                                    (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 1,
-                                )
+                            ct_b, cs_b = _block_prefilter(
+                                blk, models, (win_q_idx, win_q_off, win_q_len),
+                                (p_off, p_aa, p_3di, p_al_p if use_joint_channel else p_al_z, p_bias),
+                                min(blk.n_targets, k_sp_g), not pass2_joint_only, use_joint_channel, 1,
+                                csr_g_b, p_gpu, t_gpu_b, host=prefilter_unified_fast,
+                                seed_params=_sp_g, ban_masks=_ban_g,
+                            )
                             sparse.add(blk.block_id, ct_b, cs_b)
                             del ct_b, cs_b
                         _fm_raw = getattr(models, "fold_manifold", None)
@@ -1058,7 +1023,7 @@ def blastp(
                             subwindows.add(blk.block_id, si_b, ss_b)
                             del si_b, ss_b
                         blk.release_transient()
-                        del ha_b, t_gpu_b, csr_g_b, csr_b
+                        del t_gpu_b, csr_g_b
                     g_sp_b, g_sp_t = sparse.result()
                     g_dn_b, g_dn_t = dense.result()
                     g_sw_b, g_sw_t = subwindows.result()

@@ -418,7 +418,54 @@ if _HAS_CUDA_CSR:
         _CUDA_LIB.parallax_cuda_prefilter_cache.restype = ctypes.c_int
 
 
-def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None, ban_masks=None) -> dict | None:
+_TABLES = ('m6', 'm6s', 'm6a', 'm6b', 'd5', 'd5s')
+_TASKS = 131072
+_FINAL = 65536
+
+
+def _posting_layout(residues, targets, keys):
+    """Device bytes excluding posting words. Includes one minimum query lane."""
+    bits = min(31, (((1 << 32) - residues) // max(1, targets)).bit_length() - 1)
+    pages = targets + (residues >> bits)
+    packets = 16 * ((residues + 6) // 7) if hasattr(_CUDA_LIB, 'parallax_cuda_pack_target_packets') else 4 * residues
+    # Two diagonals, 16-byte tasks, finish arrays, histogram, counters,
+    # a window triple and one (id, score). Wider batches are sized at use.
+    scratch = 12 * targets + 16 * _TASKS + 8 * _FINAL + 4 * (256 + 5 + 3 + 2)
+    directory = AA_TO_M11.size + 8 * (sum(keys) + len(keys)) + 16 * pages
+    # The cursor and one exclusion mask die before the first lookup.
+    return bits, pages, directory + max(5 * max(keys), packets + scratch)
+
+
+def _posting_tiles(offsets, residues, keys, tile):
+    """Cut only between records. A single giant target stays whole."""
+    if not 0 < tile < residues:
+        return (), 0
+    starts = offsets.cpu().numpy()
+    chunks = []
+    peak = lo = 0
+    while lo < len(starts) - 1:
+        start = int(starts[lo])
+        # Jump past a record spanning arbitrarily many tiles in one step.
+        last = max(start + tile, int(starts[lo + 1]))
+        hi = int(np.searchsorted(starts, last, side='right')) - 1
+        end = int(starts[hi])
+        rows, n = hi - lo, end - start
+        fixed = _posting_layout(n, rows, keys)[2]
+        peak = max(peak, fixed + n * len(keys) * 4 + (rows + 1) * 8)
+        chunks.append((lo, hi, start, end))
+        lo = hi
+    return (tuple(chunks), peak) if len(chunks) > 1 else ((), 0)
+
+
+def _mask_on_device(mask, device):
+    import torch
+    if not isinstance(mask, torch.Tensor):
+        data = np.ascontiguousarray(mask, dtype=bool)
+        mask = torch.from_numpy(data if data.flags.writeable else data.copy())
+    return mask.to(device=device, dtype=torch.bool)
+
+
+def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_params=None, ban_masks=None, *, residue_tile=0, slab_bytes=None, _channels=(True, True)) -> dict | None:
     """Construct the exact transient CSR directly in device memory on the current stream."""
     import torch
     offsets = t_gpu["t_offsets"]
@@ -430,15 +477,27 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
         seed_params = choose_block_seed_params(n_aa)
     wm, nm, w3, n3, max_df = seed_params
     dev = offsets.device
-    names = ("m6", "m6s", "m6a", "m6b", "d5", "d5s")
+    names = _TABLES
     nkeys = (nm,) * 4 + (n3,) * 2
-    need = sum(k + 1 for k in nkeys) * 8 + max(nkeys) * 4 + n_aa * 4 + AA_TO_M11.nbytes
-    page_bits = min(31, (((1 << 32) - n_aa) // max(1, n_targets)).bit_length() - 1)
-    n_pages = n_targets + (n_aa >> page_bits)
-    need += n_pages * 16
-    if need > budget:
-        return None
+    page_bits, n_pages, need = _posting_layout(n_aa, n_targets, nkeys)
     with torch.cuda.device(dev):
+        if slab_bytes is not None and need + n_aa * len(names) * 4 > min(slab_bytes, budget):
+            # Every projected word can contribute one 32-bit posting. One
+            # additional word covers a packed target residue, even on older
+            # devices. The fixed directory is independent of this payload.
+            room = min(slab_bytes, budget) - sum(nkeys) - _posting_layout(0, 0, nkeys)[2]
+            if room <= 0:
+                return None
+            residue_tile = max(1, room // (4 * (len(names) + 1)))
+        shards, shard_bytes = _posting_tiles(offsets, n_aa, nkeys, residue_tile)
+        if shards:
+            # Six global exclusion bitmaps remain live; pages and the count
+            # cursor are transient. No query has to start to detect a deficit.
+            peak = max(shard_bytes, n_pages * 16 + 5 * max(nkeys))
+            if peak + sum(nkeys) + AA_TO_M11.size > budget:
+                return None
+        elif need > budget:
+            return None
         pages = torch.empty((n_pages, 4), dtype=torch.int32, device=dev)
         stream = torch.cuda.current_stream(dev).cuda_stream
         aa2m11 = torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)
@@ -460,17 +519,38 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                 raise RuntimeError(f"CUDA posting-table kernel failed with error {rc}")
             return cursor
 
+        if shards:
+            # A local target score depends on occurrences within that target,
+            # but eligibility depends on the frequency over the entire block.
+            # Retain just the six global exclusion bitmaps between windows.
+            masks = []
+            for table in range(len(names)):
+                counts = launch(table)
+                ban = counts > max_df if max_df > 0 else torch.zeros_like(counts, dtype=torch.bool)
+                if ban_masks is not None and ban_masks[table] is not None:
+                    ban.logical_or_(_mask_on_device(ban_masks[table], dev))
+                masks.append(ban)
+            out.pop('pages')
+            out['shards'] = shards
+            out['exclusions'] = masks
+            out['stride'] = stride
+            out['shard_bytes'] = shard_bytes
+            out['parameters'] = tuple(seed_params)
+            return out
+
         for table, name in enumerate(names):
+            if not _channels[int(table >= 4)]:
+                if table == 0:
+                    launch(0)  # The first count kernel also writes the page directory.
+                # A disabled channel generates no tasks; the native interface
+                # needs addresses for the unused columns, not full tables.
+                out[name + '_ind'] = torch.zeros(1, dtype=torch.int64, device=dev)
+                continue
             counts = launch(table)
             if max_df > 0:
                 counts.masked_fill_(counts > max_df, 0)
             if ban_masks is not None and ban_masks[table] is not None:
-                bm_t = ban_masks[table]
-                if not isinstance(bm_t, torch.Tensor):
-                    bm_t = torch.from_numpy(bm_t).to(dev)
-                elif bm_t.device != dev:
-                    bm_t = bm_t.to(dev)
-                counts.masked_fill_(bm_t, 0)
+                counts.masked_fill_(_mask_on_device(ban_masks[table], dev), 0)
             ind = torch.empty(nkeys[table] + 1, dtype=torch.int64, device=dev)
             ind[0] = 0
             torch.cumsum(counts, dim=0, dtype=torch.int64, out=ind[1:])
@@ -557,6 +637,66 @@ def build_block_seed_csr(
     return out
 
 
+def _prefilter_shards(
+    win_q_idx, win_q_off, win_q_len, q_gpu, t_gpu, plan, rvq_cb, b62, m3di,
+    top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, on_device,
+):
+    """Use the same total order on disjoint whole-target intervals."""
+    import torch
+    wm, nm, w3, n3, _ = plan['parameters']
+    device = t_gpu['t_offsets'].device
+    n_windows = len(win_q_idx)
+    # At most one cacheful of extra keys: current slice, concatenation and
+    # top-k values/indices. The survivors themselves are eight bytes per hit.
+    rows = max(1, _get_cuda_l2_sm(device.index)[0] // (5 * 8 * top_k_out))
+    merged = torch.empty((n_windows, top_k_out), dtype=torch.int64, device=device)
+    for lo, hi, start, end in plan['shards']:
+        # The encoder may have reloaded, or the device may have a new tenant.
+        # The caller handles an allocation failure exactly like a failed upload.
+        room = torch.cuda.mem_get_info(device)[0]
+        if room < plan['shard_bytes']:
+            torch.cuda.empty_cache()
+            room = torch.cuda.mem_get_info(device)[0]
+        if room < plan['shard_bytes']:
+            raise torch.cuda.OutOfMemoryError('No room for a target posting tile')
+        chunk = {'t_offsets': t_gpu['t_offsets'][lo:hi + 1] - start}
+        for key in ('t_aa', 't_3di', 't_bias'):
+            chunk[key] = None if t_gpu[key] is None else t_gpu[key][start:end]
+        csr = build_block_seed_csr_cuda(
+            chunk, plan['shard_bytes'] - 8 * (hi-lo + 1), plan['stride'],
+            plan['parameters'], plan['exclusions'], _channels=(use_aa, use_3di),
+        )
+        if csr is None:
+            raise torch.cuda.OutOfMemoryError('Cannot allocate target posting tile')
+        ids, scores = prefilter_unified_cuda(
+            win_q_idx, win_q_off, win_q_len, q_gpu, chunk, csr, rvq_cb, b62, m3di,
+            hi-lo, top_k_out, max_df, min_u_score, use_aa, use_3di, wm, nm, w3, n3,
+            q_stride, _return_tensors=True,
+        )
+        del csr, chunk
+        for begin in range(0, n_windows, rows):
+            sl = slice(begin, begin + rows)
+            # The high word orders positive scores by their exact bits. The
+            # low word orders tied hits by ascending global ID. Zero is empty.
+            keys = scores[sl].view(torch.int32).long().bitwise_left_shift_(32)
+            keys.bitwise_or_((~(ids[sl] + lo)).long().bitwise_and_(0xffffffff))
+            keys.masked_fill_(ids[sl] < 0, 0)
+            if lo:
+                keys = torch.topk(torch.cat((merged[sl], keys), dim=1), top_k_out, dim=1).values
+            merged[sl] = keys
+            del keys
+        del ids, scores
+    if on_device:
+        return merged.int().bitwise_not_()
+    ids = np.empty((n_windows, top_k_out), np.int32)
+    scores = np.empty((n_windows, top_k_out), np.float32)
+    for begin in range(0, n_windows, rows):
+        sl = slice(begin, begin + rows)
+        ids[sl] = merged[sl].int().bitwise_not_().cpu().numpy()
+        scores[sl] = (merged[sl] >> 32).int().view(torch.float32).cpu().numpy()
+    return ids, scores
+
+
 def prefilter_unified_cuda(
     win_q_idx, win_q_off, win_q_len,
     q_gpu: dict, t_gpu: dict, csr_gpu: dict,
@@ -567,6 +707,7 @@ def prefilter_unified_cuda(
     q_stride: int = 3,
     *,
     keep_ids_on_device: bool = False,
+    _return_tensors: bool = False,
 ):
     """Multi-CTA L2-resident packed-target GPU prefilter (exact parity with C++ & Numba, multi-GPU safe!)."""
     import torch
@@ -574,6 +715,15 @@ def prefilter_unified_cuda(
     if W == 0 or n_targets <= 0 or top_k_out <= 0:
         return np.full((W, max(0, top_k_out)), -1, dtype=np.int32), np.zeros((W, max(0, top_k_out)), dtype=np.float32)
 
+    if 'shards' in csr_gpu:
+        if (w_m11, n_m11_keys, w_3di, n_3di_keys, max_df) != csr_gpu['parameters']:
+            raise ValueError('Posting tiles must use their global word parameters and frequency limit')
+        if n_targets + 1 != t_gpu['t_offsets'].numel():
+            raise ValueError('Posting tiles must cover the target block')
+        return _prefilter_shards(
+            win_q_idx, win_q_off, win_q_len, q_gpu, t_gpu, csr_gpu, rvq_cb, b62, m3di,
+            top_k_out, max_df, min_u_score, use_aa, use_3di, q_stride, keep_ids_on_device,
+        )
     dev = q_gpu["q_aa"].device
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
     torch.cuda.set_device(dev_idx)
@@ -618,10 +768,10 @@ def prefilter_unified_cuda(
     packet_bytes = words * target.element_size()
     wave = (packet_bytes * resident + cache * ranks - 1) // (cache * ranks)
     s_win_l2 = max(1, cache // per_win_b)
-    max_fin = 65536
+    max_fin = _FINAL
     max_q_len = int(wl_np.max()) if W > 0 else 1
     # Size task buffer generously (max_q_len * 96) so multi-domain proteins never trigger full-batch rc<0 replay!
-    max_tpw = max(131072, max_q_len * 96)
+    max_tpw = max(_TASKS, max_q_len * 96)
     task_b_per_win = max_tpw * 16 + max_fin * 8 + 4 * 1024 * 1024
     # Allow another target-sized array for score replay, in the same
     # quarter-of-free-memory budget as the other transient arrays.
@@ -692,6 +842,8 @@ def prefilter_unified_cuda(
         if rc != 0:
             raise RuntimeError(f"CUDA unified prefilter kernel launch failed with error {rc}")
         break
+    if _return_tensors:
+        return cand_t_g, cand_s_g
     if keep_ids_on_device:
         return cand_t_g
     return cand_t_g.cpu().numpy(), cand_s_g.cpu().numpy()

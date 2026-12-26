@@ -50,6 +50,7 @@ from .tables import (
     protein_to_aa_idx, get_codon_table,
 )
 from .quantize import (
+    RVQ_TILE, pq_workspace,
     encode_rvq_4x16, encode_rvq_4x16_tensor, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, pq_m_for_dim,
 )
 from ._fold_manifold import (
@@ -682,13 +683,26 @@ class ParallaxBlock:
             keys += ("t_bias",)
         return self._upload_store(device, {key: getattr(self, key) for key in keys}, models=models)
 
-    def get_gpu_csr(self, device: str | torch.device, seed_params=None, ban_masks=None, *, store=None, models=None) -> dict | None:
+    def get_gpu_csr(self, device: str | torch.device, seed_params=None, ban_masks=None, *, store=None, models=None, retain=True) -> dict | None:
         """VRAM-guarded GPU CSR upload (exact same algorithm as CPU; falls back cleanly if VRAM tight)."""
         dev = torch.device(device)
         if not _HAS_CUDA_PREF or dev.type != "cuda" or not torch.cuda.is_available():
             return None
         dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        # Retained blocks are paid for once across a query stream. If this
+        # block will not be retained, limit the posting payload to the byte
+        # size of one canonical DP store (AA, state, bias, two RVQ bytes).
+        reserve = 3 * (1024 ** 3)
         if self._gpu_csr is not None and self._gpu_csr_dev == dev_idx:
+            pending = self._gpu_csr.get('shard_bytes', 0)
+            if pending and torch.cuda.mem_get_info(dev_idx)[0] < reserve + pending:
+                torch.cuda.empty_cache()
+                if torch.cuda.mem_get_info(dev_idx)[0] < reserve + pending:
+                    if models is not None and hasattr(models, 'park_runner'):
+                        models.park_runner()
+                    if torch.cuda.mem_get_info(dev_idx)[0] < reserve + pending:
+                        self._gpu_csr.clear()
+                        self._gpu_csr = None
             return self._gpu_csr
         if self._gpu_csr_tried and self._gpu_csr_dev == dev_idx:
             return None
@@ -703,11 +717,10 @@ class ParallaxBlock:
                     torch.cuda.empty_cache()
                     free_bytes, _ = torch.cuda.mem_get_info(dev_idx)
                     try:
+                        budget = free_bytes - reserve
                         self._gpu_csr = build_block_seed_csr_cuda(
-                            t_gpu,
-                            free_bytes - 3 * (1024 ** 3),
-                            seed_params=sp_use,
-                            ban_masks=ban_masks,
+                            t_gpu, budget, seed_params=sp_use, ban_masks=ban_masks,
+                            slab_bytes=budget if retain else 5 * DEFAULT_BLOCK_AA_LIMIT,
                         )
                     except torch.cuda.OutOfMemoryError:
                         self._gpu_csr = None
@@ -725,7 +738,7 @@ class ParallaxBlock:
         )
         need_bytes += self.total_aa * 4
         free_bytes, _ = torch.cuda.mem_get_info(dev_idx)
-        if free_bytes < need_bytes + 3 * (1024 ** 3):
+        if free_bytes < need_bytes + reserve:
             return None
         g = {key: csr[key] for key in ("w_m11", "n_m11_keys", "w_3di", "n_3di_keys", "max_df")}
         g["aa2m11"] = torch.from_numpy(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)).to(dev)
@@ -1104,19 +1117,29 @@ def _encode_target_block(
                 t_3di[ps_i:pe_i] = (s3_t1[ii] & np.uint8(0x1F)) | (t3_code << np.uint8(5))
                 c_aa.append(aa_arr); c_ps.append(pssm_l[ii]); spans.append((ps_i, pe_i))
             if c_aa:
-                aa_c = torch.from_numpy(np.concatenate(c_aa).astype(np.int64)).to(dev).clamp(max=19)
-                ps_c = torch.from_numpy(np.concatenate(c_ps, axis=0)).to(dev)
-                p_evo = torch.softmax(ps_c + aa_bg_log_t, dim=-1)
-                p_post = 0.5 * b62_probs_t[aa_c] + 0.5 * p_evo
-                delta_m_g = (torch.log(p_post.clamp_min(1e-5)) - aa_bg_log_t) - b62_nats_t[aa_c]
-                rvq_sub = encode_rvq_4x16_tensor(delta_m_g, rvq_cb_t).cpu().numpy().astype(np.uint16)
-                del delta_m_g
+                # Stream the residue-wise posterior in the same physical
+                # row tiles already used by the residual quantizer. The
+                # codebook sequence and reduction order stay unchanged.
+                aa_host = np.concatenate(c_aa)
+                ps_host = np.concatenate(c_ps, axis=0)
+                rvq_sub = np.empty(len(aa_host), np.uint16)
+                for start in range(0, len(aa_host), RVQ_TILE):
+                    region = slice(start, start + RVQ_TILE)
+                    aa_c = torch.from_numpy(aa_host[region].astype(np.int64)).to(dev).clamp(max=19)
+                    ps_c = torch.from_numpy(ps_host[region]).to(dev)
+                    p_evo = torch.softmax(ps_c + aa_bg_log_t, dim=-1)
+                    p_post = 0.5 * b62_probs_t[aa_c] + 0.5 * p_evo
+                    delta_m_g = (torch.log(p_post.clamp_min(1e-5)) - aa_bg_log_t) - b62_nats_t[aa_c]
+                    del aa_c, ps_c, p_evo, p_post
+                    rvq_sub[region] = encode_rvq_4x16_tensor(delta_m_g, rvq_cb_t).cpu().numpy()
+                    del delta_m_g
+                del aa_host, ps_host
                 cur = 0
                 for ps_i, pe_i in spans:
                     L = pe_i - ps_i
                     t_rvq[ps_i:pe_i] = rvq_sub[cur : cur + L]
                     cur += L
-                del aa_c, ps_c, p_evo, p_post, rvq_sub
+                del rvq_sub
             del pssm_l, s3_t1, pooled
             gc.collect()
 
@@ -1133,6 +1156,27 @@ def _block_fingerprint(recs: list[tuple[str, str]], block_aa_limit: int, model_s
         h.update(sq.encode("utf-8", errors="ignore"))
         h.update(b";")
     return h.hexdigest()[:24]
+
+
+def _product_stage(models, own, peak, emb, m, fn, *args, **kwargs):
+    """Do not overlap a large distance product and a reloadable encoder."""
+    device = models.device
+    if peak is None or models.runner is None:
+        return fn(emb, *args, device=device, **kwargs)
+    need = pq_workspace(emb.shape, m, fit=fn is fit_pq60)
+    free = torch.cuda.mem_get_info(device)[0]
+    spent = torch.cuda.memory_allocated(device)
+    park = getattr(models, 'park_runner', None)
+    if park is not None and (need > free or (own and need > max(0, peak - spent))):
+        park()
+    try:
+        return fn(emb, *args, device=device, **kwargs)
+    except torch.cuda.OutOfMemoryError:
+        if park is None or not park():
+            raise
+    # Leave the exception scope first: its traceback can hold the failed tile.
+    torch.cuda.empty_cache()
+    return fn(emb, *args, device=device, **kwargs)
 
 
 def index(
@@ -1153,8 +1197,11 @@ def index(
     SHA-256 match the current inputs are skipped safely; mismatched blocks are rebuilt cleanly.
     """
     t0 = time.perf_counter()
-    if models is None:
+    owns_model = models is None
+    if owns_model:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
+    gpu = str(models.device).startswith('cuda') and torch.cuda.is_available()
+    encode_peak = 0 if gpu else None
     out = Path(out_dir)
     blocks_root = out / "blocks"
     blocks_root.mkdir(parents=True, exist_ok=True)
@@ -1182,7 +1229,7 @@ def index(
     total_aa = 0
 
     def _flush_block(bid: int, recs_ord: list[tuple[str, str]]):
-        nonlocal t_emb_mean, pq_centroids, total_targets, total_aa
+        nonlocal t_emb_mean, pq_centroids, total_targets, total_aa, encode_peak
         bdir = blocks_root / f"b{bid:04d}"
         done_p = bdir / ".done"
         fp = _block_fingerprint(recs_ord, block_aa_limit, models.model_sha256)
@@ -1200,9 +1247,21 @@ def index(
                 return
         bdir.mkdir(parents=True, exist_ok=True)
         done_p.unlink(missing_ok=True)
+        if gpu:
+            previous = torch.cuda.max_memory_allocated(models.device)
         names, t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw = _encode_target_block(
             recs_ord, models, encode_chunk, _already_sorted=True,
         )
+        if gpu:
+            # Only evidence from THIS encoding phase counts. If a previous
+            # process peak hides it, the current allocation is a lower bound.
+            current = torch.cuda.max_memory_allocated(models.device)
+            observed = current if current > previous else torch.cuda.memory_allocated(models.device)
+            encode_peak = max(encode_peak, observed)
+            net = getattr(getattr(models.runner, 'model', None), 'backbone', None)
+            if hasattr(net, 'release_turbo_scratch'):
+                net.release_turbo_scratch()
+            del net
         canon_ord = np.arange(len(recs_ord), dtype=np.int64)
         _fm_idx = getattr(models, "fold_manifold", None)
         if t_emb_mean is None:
@@ -1218,7 +1277,8 @@ def index(
             else:
                 t_emb_mean = np.zeros(getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)), dtype=np.float32)
             np.save(t_emb_mean_p, t_emb_mean)
-        t_emb_c = t_emb_raw - t_emb_mean[None, :]
+        t_emb_c = t_emb_raw
+        t_emb_c -= t_emb_mean[None, :]
         t_emb_c /= np.maximum(1e-8, np.linalg.norm(t_emb_c, axis=1, keepdims=True))
         pq_m = pq_m_for_dim(getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)))
         if pq_centroids is None:
@@ -1229,9 +1289,11 @@ def index(
             ):
                 pq_centroids = np.array(_fm_idx.pq_centroids_univ, dtype=np.float32, copy=True)
             else:
-                pq_centroids = fit_pq60(t_emb_c, device=models.device, canon_order=canon_ord) if len(t_emb_c) > 0 else np.zeros((pq_m, 256, getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)) // pq_m), dtype=np.float32)
+                pq_centroids = _product_stage(models, owns_model, encode_peak, t_emb_c, pq_m,
+                                              fit_pq60, canon_order=canon_ord)
             np.save(pq_cb_p, pq_centroids)
-        t_pq = encode_pq60(t_emb_c, pq_centroids, device=models.device) if len(t_emb_c) > 0 else np.empty((0, int(pq_centroids.shape[0])), dtype=np.uint8)
+        t_pq = _product_stage(models, owns_model, encode_peak, t_emb_c, len(pq_centroids),
+                              encode_pq60, pq_centroids)
 
         np.save(bdir / "t_offsets.npy", t_offsets)
         np.save(bdir / "t_aa.npy", t_aa)
@@ -1644,6 +1706,44 @@ def _is_swapped_nuc_override(nao) -> bool:
     return nao is not None and (nao[0] == "swapped_tblastn" or (nao[0] == "tblastx" and bool(nao[5])))
 
 
+def _block_prefilter(block, models, windows, host_query, top_k, use_aa, use_3di, stride,
+                     csr_gpu, q_gpu, t_gpu, *, host, targets=None, store=False,
+                     seed_params=None, ban_masks=None):
+    """Run the same seed test with device or host postings, including on late OOM."""
+    def settings(csr):
+        return (block.n_targets, top_k, csr['max_df'], MIN_UNGAPPED_SCORE, use_aa, use_3di,
+                csr['w_m11'], csr['n_m11_keys'], csr['w_3di'], csr['n_3di_keys'], stride)
+
+    if csr_gpu and q_gpu is not None and t_gpu is not None:
+        query = dict(q_gpu, q_alpha=q_gpu.get('q_alpha_pref', q_gpu['q_alpha']))
+        for attempt in range(2):
+            try:
+                return prefilter_unified_cuda(
+                    *windows, query, t_gpu, csr_gpu, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    *settings(csr_gpu), keep_ids_on_device=store,
+                )
+            except torch.cuda.OutOfMemoryError:
+                pass  # Drop the traceback and failed workspace before retrying.
+            if attempt or not hasattr(models, 'park_runner') or not models.park_runner():
+                break
+            torch.cuda.empty_cache()
+        # Other chunks in the same pass hold this dict too. Clear in place
+        # so no references pin the failed table or retry stale workspaces.
+        csr_gpu.clear()
+        block._gpu_csr = None
+        torch.cuda.empty_cache()
+    csr = (block.get_transient_csr() if seed_params is None else
+           block.get_transient_csr(seed_params=seed_params, ban_masks=ban_masks))
+    ha = targets if targets is not None else block._target_views()
+    ids, scores = host(
+        *windows, *host_query, ha['t_offsets'], ha['t_aa'], ha['t_3di'], ha['t_bias'],
+        BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
+        *(csr[f'{name}_{field}'] for name in ('m6', 'm6s', 'm6a', 'm6b', 'd5', 'd5s')
+          for field in ('ind', 't', 'p')), *settings(csr),
+    )
+    return torch.from_numpy(ids) if store else (ids, scores)
+
+
 def _search_chunk_against_block(
     qdata: dict, q_alpha_joint: np.ndarray, q_alpha_pref: np.ndarray, q_alpha_zero: np.ndarray, q_bias: np.ndarray,
     blk: ParallaxBlock, idx: ParallaxIndex, models: ParallaxModels,
@@ -1656,6 +1756,7 @@ def _search_chunk_against_block(
     prev_survivors: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
     pass2_joint_only: bool = False,
     skip_keys: np.ndarray | None = None,
+    retain_postings: bool = True,
 ) -> list[list[dict]]:
     """Run one encoded query chunk against one mmap DB block; returns per-query list of surviving window hits."""
     Nq = len(qdata["q_names"])
@@ -1690,36 +1791,15 @@ def _search_chunk_against_block(
         if len(pair_q) == 0:
             return per_q_hits
     else:
-        csr_gpu = blk.get_gpu_csr(dev, models=models) if use_gpu_blk else None
-        csr = csr_gpu if csr_gpu is not None else blk.get_transient_csr()
+        csr_gpu = blk.get_gpu_csr(dev, models=models, retain=retain_postings) if use_gpu_blk else None
 
-
-        q_gpu_pref = {**q_gpu, "q_alpha": q_gpu["q_alpha_pref"]} if (q_gpu is not None and "q_alpha_pref" in q_gpu) else q_gpu
         def _run_prefilter(wq_i, wq_o, wq_l, top_k, store=False):
-            if csr_gpu is not None:
-                return prefilter_unified_cuda(
-                    wq_i, wq_o, wq_l, q_gpu_pref, t_gpu, csr_gpu,
-                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                    blk.n_targets, top_k, csr["max_df"], MIN_UNGAPPED_SCORE,
-                    (not pass2_joint_only), use_joint_channel,
-                    csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 3,
-                    keep_ids_on_device=store,
-                )
-            return prefilter_unified_fast(
-                wq_i, wq_o, wq_l,
-                qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
-                q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias,
-                ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
-                BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
-                csr["m6_ind"], csr["m6_t"], csr["m6_p"],
-                csr["m6s_ind"], csr["m6s_t"], csr["m6s_p"],
-                csr["m6a_ind"], csr["m6a_t"], csr["m6a_p"],
-                csr["m6b_ind"], csr["m6b_t"], csr["m6b_p"],
-                csr["d5_ind"], csr["d5_t"], csr["d5_p"],
-                csr["d5s_ind"], csr["d5s_t"], csr["d5s_p"],
-                blk.n_targets, top_k, csr["max_df"], MIN_UNGAPPED_SCORE,
-                (not pass2_joint_only), use_joint_channel,
-                csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 3,
+            return _block_prefilter(
+                blk, models, (wq_i, wq_o, wq_l),
+                (qdata['s_offsets'], qdata['q_aa'], qdata['q_3di'],
+                 q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias),
+                top_k, not pass2_joint_only, use_joint_channel, 3,
+                csr_gpu, q_gpu, t_gpu, host=prefilter_unified_fast, targets=ha, store=store,
             )
 
         windows = (qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"])
@@ -2442,7 +2522,7 @@ def search(
                 qd_p, qa_j_p, qa_p_p, qa_z_p, qb_p,
                 blk0, idx, models, e_work, k_work,
                 use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev,
-                qg_p, use_gpu, t_accum, prev_survivors=ps0, pass2_joint_only=pass2_joint_only, skip_keys=(skip_by_bi.get(0) if skip_by_bi is not None else None),
+                qg_p, use_gpu, t_accum, retain_postings=retain_postings, prev_survivors=ps0, pass2_joint_only=pass2_joint_only, skip_keys=(skip_by_bi.get(0) if skip_by_bi is not None else None),
             )
             need_seed_list = seed_hits_out is not None and e_work > _e_seed_cap
             span_cache = {} if need_seed_list else None
@@ -2463,38 +2543,22 @@ def search(
         k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
         w_has = (np.linalg.norm(qd_p["win_pooled"], axis=2) > 1e-6).any(axis=1) if (use_dense_prefilter and use_joint_channel and W_ch > 0) else np.zeros(0, dtype=bool)
         vw = np.nonzero(w_has)[0] if len(w_has) else np.empty(0, dtype=np.int64)
-        qg_pref = {**qg_p, "q_alpha": qg_p["q_alpha_pref"]} if (qg_p is not None and "q_alpha_pref" in qg_p) else qg_p
         _sp_g = choose_block_seed_params(idx.total_aa)
-        _max_df_g = _sp_g[4]
         sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
         _ban_g = _get_ban_masks(idx, dev if use_gpu else None, models)
         for blk in idx.blocks:
             t_gpu_b = blk._seed_store(dev, models=models) if use_gpu else None
             ugb = use_gpu and (t_gpu_b is not None) and (qg_p is not None)
-            csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models) if ugb else None
-            csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
-            ha_b = blk._target_views() if csr_g_b is None else None
+            csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models, retain=False) if ugb else None
             if W_ch > 0 and blk.n_targets > 0:
-                if csr_g_b is not None:
-                    ct_b, cs_b = prefilter_unified_cuda(
-                        qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"],
-                        qg_pref, t_gpu_b, csr_g_b, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                        blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                        (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
-                    )
-                else:
-                    ct_b, cs_b = prefilter_unified_fast(
-                        qd_p["win_q_idx"], qd_p["win_q_off"], qd_p["win_q_len"],
-                        qd_p["s_offsets"], qd_p["q_aa"], qd_p["q_3di"],
-                        qa_p_p if use_joint_channel else qa_z_p, qb_p,
-                        ha_b["t_offsets"], ha_b["t_aa"], ha_b["t_3di"], ha_b["t_bias"],
-                        BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
-                        csr_b["m6_ind"], csr_b["m6_t"], csr_b["m6_p"], csr_b["m6s_ind"], csr_b["m6s_t"], csr_b["m6s_p"],
-                        csr_b["m6a_ind"], csr_b["m6a_t"], csr_b["m6a_p"], csr_b["m6b_ind"], csr_b["m6b_t"], csr_b["m6b_p"],
-                        csr_b["d5_ind"], csr_b["d5_t"], csr_b["d5_p"], csr_b["d5s_ind"], csr_b["d5s_t"], csr_b["d5s_p"],
-                        blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                        (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
-                    )
+                ct_b, cs_b = _block_prefilter(
+                    blk, models, (qd_p['win_q_idx'], qd_p['win_q_off'], qd_p['win_q_len']),
+                    (qd_p['s_offsets'], qd_p['q_aa'], qd_p['q_3di'],
+                     qa_p_p if use_joint_channel else qa_z_p, qb_p),
+                    min(blk.n_targets, k_sp_g), not pass2_joint_only, use_joint_channel, 3,
+                    csr_g_b, qg_p, t_gpu_b, host=prefilter_unified_fast,
+                    seed_params=_sp_g, ban_masks=_ban_g,
+                )
                 sparse.add(blk.block_id, ct_b, cs_b)
                 del ct_b, cs_b
             if len(vw) > 0 and blk.n_targets > 0 and not swapped:
@@ -2502,7 +2566,7 @@ def search(
                 dense.add(blk.block_id, di_b, ds_b)
                 del di_b, ds_b
             blk.release_transient()
-            del ha_b, t_gpu_b, csr_g_b, csr_b
+            del t_gpu_b, csr_g_b
         g_sp_b, g_sp_t = sparse.result()
         g_dn_b, g_dn_t = dense.result()
         if g_sp_t.size > 0 and g_sp_t.shape[1] > k_sp_init:
@@ -2733,6 +2797,7 @@ def search(
         if first is not None:
             chunks = chain((first,), chunks)
         has_queries = first is not None
+        retain_postings = isinstance(target_index, ParallaxIndex) or (has_queries and not first[1])
         if not has_queries or not idx.blocks:
             pass
         else:
@@ -2878,7 +2943,6 @@ def search(
                             k_sp_init = k_sp_g if _mc_swp else min(idx.n_targets, SPARSE_TOP_K)
                             k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
                             _sp_g = choose_block_seed_params(idx.total_aa)
-                            _max_df_g = _sp_g[4]
                             _ban_g = _get_ban_masks(idx, dev if use_gpu else None, models)
                             chunk_vws: dict[int, np.ndarray] = {}
                             for ci in chunk_ids:
@@ -2889,37 +2953,22 @@ def search(
                             # Stage 1 (block-outer): prefilter ALL chunks against each block once!
                             for bi, blk in enumerate(idx.blocks):
                                 t_gpu_b = blk._seed_store(dev, models=models) if use_gpu else None
-                                csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models) if (use_gpu and t_gpu_b is not None) else None
-                                csr_b = csr_g_b if csr_g_b is not None else blk.get_transient_csr(seed_params=_sp_g, ban_masks=_ban_g)
-                                ha_b = blk._target_views() if csr_g_b is None else None
+                                csr_g_b = blk.get_gpu_csr(dev, seed_params=_sp_g, ban_masks=_ban_g, store=t_gpu_b, models=models, retain=len(chunk_ids) > 1) if (use_gpu and t_gpu_b is not None) else None
                                 for ci in chunk_ids:
                                     qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias = _load_chunk_npz(prefix, ci)
                                     W_ch = len(qdata["win_q_idx"])
                                     vw = chunk_vws[ci]
                                     pf_d = {}
                                     if W_ch > 0 and blk.n_targets > 0:
-                                        q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias) if csr_g_b is not None else None
-                                        if csr_g_b is not None and q_gpu is not None:
-                                            q_gpu_pref = {**q_gpu, "q_alpha": q_gpu["q_alpha_pref"]}
-                                            ct_b, cs_b = prefilter_unified_cuda(
-                                                qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"],
-                                                q_gpu_pref, t_gpu_b, csr_g_b, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                                                blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                                                (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
-                                            )
-                                        else:
-                                            ct_b, cs_b = prefilter_unified_fast(
-                                                qdata["win_q_idx"], qdata["win_q_off"], qdata["win_q_len"],
-                                                qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
-                                                q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias,
-                                                ha_b["t_offsets"], ha_b["t_aa"], ha_b["t_3di"], ha_b["t_bias"],
-                                                BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
-                                                csr_b["m6_ind"], csr_b["m6_t"], csr_b["m6_p"], csr_b["m6s_ind"], csr_b["m6s_t"], csr_b["m6s_p"],
-                                                csr_b["m6a_ind"], csr_b["m6a_t"], csr_b["m6a_p"], csr_b["m6b_ind"], csr_b["m6b_t"], csr_b["m6b_p"],
-                                                csr_b["d5_ind"], csr_b["d5_t"], csr_b["d5_p"], csr_b["d5s_ind"], csr_b["d5s_t"], csr_b["d5s_p"],
-                                                blk.n_targets, min(blk.n_targets, k_sp_g), _max_df_g, MIN_UNGAPPED_SCORE,
-                                                (not pass2_joint_only), use_joint_channel, csr_b["w_m11"], csr_b["n_m11_keys"], csr_b["w_3di"], csr_b["n_3di_keys"], 3,
-                                            )
+                                        q_gpu = _upload_q(qdata, q_alpha_joint, q_alpha_pref, q_bias) if csr_g_b else None
+                                        ct_b, cs_b = _block_prefilter(
+                                            blk, models, (qdata['win_q_idx'], qdata['win_q_off'], qdata['win_q_len']),
+                                            (qdata['s_offsets'], qdata['q_aa'], qdata['q_3di'],
+                                             q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias),
+                                            min(blk.n_targets, k_sp_g), not pass2_joint_only, use_joint_channel, 3,
+                                            csr_g_b, q_gpu, t_gpu_b, host=prefilter_unified_fast,
+                                            seed_params=_sp_g, ban_masks=_ban_g,
+                                        )
                                         pf_d["ct"] = ct_b; pf_d["cs"] = cs_b
                                         del q_gpu
                                     if len(vw) > 0 and blk.n_targets > 0:
@@ -2932,7 +2981,7 @@ def search(
                                     np.savez(td / f"pf_{prefix}_{bi:04d}_{ci:06d}.npz", **pf_d)
                                     del qdata, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias, pf_d
                                 blk.release_transient()
-                                del ha_b, t_gpu_b, csr_g_b, csr_b
+                                del t_gpu_b, csr_g_b
                             # Merge per-chunk global top-K + optional prev_surv!
                             for ci in chunk_ids:
                                 sparse, dense = BlockTopK(k_sp_g), BlockTopK(k_dn_g)
@@ -3504,30 +3553,12 @@ def calibrate_alp(
         # 2. Candidate generation matching runtime prefilter (or exact all-pairs for compact DBs)
         if csr_cpu is not None and n_targets_db > SPARSE_TOP_K:
             wq_i, wq_o, wq_l = qb_d["win_q_idx"], qb_d["win_q_off"], qb_d["win_q_len"]
-            if csr_gpu is not None and qb_d["q_gpu"] is not None and t_gpu_d is not None:
-                cand_t, _ = prefilter_unified_cuda(
-                    wq_i, wq_o, wq_l, {**qb_d["q_gpu"], "q_alpha": qb_d["q_gpu"]["q_alpha_pref"]}, t_gpu_d, csr_gpu,
-                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                    n_targets_db, SPARSE_TOP_K, csr_cpu["max_df"], MIN_UNGAPPED_SCORE,
-                    True, True, csr_cpu["w_m11"], csr_cpu["n_m11_keys"],
-                    csr_cpu["w_3di"], csr_cpu["n_3di_keys"], qs,
-                )
-            else:
-                cand_t, _ = prefilter_unified_fast(
-                    wq_i, wq_o, wq_l, qb_d["s_offsets"], qb_d["q_aa"], qb_d["q_3di"],
-                    qb_d["q_alpha_pref"], qb_d["q_bias"],
-                    ha_d["t_offsets"], ha_d["t_aa"], ha_d["t_3di"], ha_d["t_bias"],
-                    BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
-                    csr_cpu["m6_ind"], csr_cpu["m6_t"], csr_cpu["m6_p"],
-                    csr_cpu["m6s_ind"], csr_cpu["m6s_t"], csr_cpu["m6s_p"],
-                    csr_cpu["m6a_ind"], csr_cpu["m6a_t"], csr_cpu["m6a_p"],
-                    csr_cpu["m6b_ind"], csr_cpu["m6b_t"], csr_cpu["m6b_p"],
-                    csr_cpu["d5_ind"], csr_cpu["d5_t"], csr_cpu["d5_p"],
-                    csr_cpu["d5s_ind"], csr_cpu["d5s_t"], csr_cpu["d5s_p"],
-                    n_targets_db, SPARSE_TOP_K, csr_cpu["max_df"], MIN_UNGAPPED_SCORE,
-                    True, True, csr_cpu["w_m11"], csr_cpu["n_m11_keys"],
-                    csr_cpu["w_3di"], csr_cpu["n_3di_keys"], qs,
-                )
+            cand_t, _ = _block_prefilter(
+                blk_evo, models, (wq_i, wq_o, wq_l),
+                (qb_d['s_offsets'], qb_d['q_aa'], qb_d['q_3di'], qb_d['q_alpha_pref'], qb_d['q_bias']),
+                SPARSE_TOP_K, True, True, qs, csr_gpu, qb_d['q_gpu'], t_gpu_d,
+                host=prefilter_unified_fast, targets=ha_d,
+            )
             vm = cand_t >= 0
             wi, _ = np.nonzero(vm)
             pq = wq_i[wi].astype(np.int32); pt = cand_t[vm].astype(np.int32)

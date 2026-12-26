@@ -1,0 +1,243 @@
+{
+  "version": "0.28.0",
+  "base_version": "0.27.0",
+  "base_sha": "f7ffe0be59a7c2f8e5c01059db5e98dd0f1a5ca0",
+  "tested_src_sha": "db36ce63305a7bdb2cacbda05be627ad44802817",
+  "abi_versions": {
+    "NATIVE_ABI_VERSION": 18,
+    "ARRAYS_ABI_VERSION": 7,
+    "SEQCPU_ABI_VERSION": 11
+  },
+  "cpp_cuda_diff_bytes": 0,
+  "pytest_summary": "351 passed, 1 skipped, 2 warnings in 240.52s (0:04:00)",
+  "cpu_wave_split": "2 passed, 1 skipped, 348 deselected in 13.32s",
+  "l40s_paired_cli_vram": {
+    "cath40_bp": {
+      "sha256_exact": true,
+      "v27": {
+        "peak_vram_mib": 6062,
+        "sha256": "f4187c1f39b2431041bb425b4386277216772fb7d2613b56de4b060f3e5722da",
+        "vmhwm_mb": 5673.8,
+        "wall_s": 7.652
+      },
+      "v28": {
+        "peak_vram_mib": 4220,
+        "sha256": "f4187c1f39b2431041bb425b4386277216772fb7d2613b56de4b060f3e5722da",
+        "vmhwm_mb": 5674.9,
+        "wall_s": 6.82
+      }
+    },
+    "cath40_fs5": {
+      "sha256_exact": true,
+      "v27": {
+        "peak_vram_mib": 6842,
+        "sha256": "bcc02176b1b9f8c7eafd38beb9bd5221dd52505cbaf05d83b9fff3afffa256a7",
+        "vmhwm_mb": 6809.7,
+        "wall_s": 15.149
+      },
+      "v28": {
+        "peak_vram_mib": 4246,
+        "sha256": "bcc02176b1b9f8c7eafd38beb9bd5221dd52505cbaf05d83b9fff3afffa256a7",
+        "vmhwm_mb": 6806.7,
+        "wall_s": 15.174
+      }
+    },
+    "cds_sulfolobus_558k": {
+      "sha256_exact": true,
+      "v27": {
+        "peak_vram_mib": 8662,
+        "sha256": "529e333e63079b7f2c1efd3e17b6bc2c7229f132c4e7c3eee7f49d7839797d97",
+        "vmhwm_mb": 8259.1,
+        "wall_s": 77.44
+      },
+      "v28": {
+        "peak_vram_mib": 4766,
+        "sha256": "529e333e63079b7f2c1efd3e17b6bc2c7229f132c4e7c3eee7f49d7839797d97",
+        "vmhwm_mb": 8173.7,
+        "wall_s": 70.228
+      }
+    },
+    "sprot_10k_558k": {
+      "sha256_exact": true,
+      "v27": {
+        "peak_vram_mib": 8068,
+        "sha256": "4b51a8d306b23fb2f92db7a2583d4f6be92aa6fb3f8b0b69896b5bb6554f1c20",
+        "vmhwm_mb": 7512.4,
+        "wall_s": 60.636
+      },
+      "v28": {
+        "peak_vram_mib": 4554,
+        "sha256": "4b51a8d306b23fb2f92db7a2583d4f6be92aa6fb3f8b0b69896b5bb6554f1c20",
+        "vmhwm_mb": 7485.6,
+        "wall_s": 59.86
+      }
+    }
+  },
+  "l40s_paired_makedb_5k": {
+    "idx_sha256_exact": true,
+    "v27": {
+      "idx_sha256": "d7a5582c1b677958e999ec6d293315e18095bdacb94493645200be3d56d7e6d8",
+      "peak_vram_mib": 5822,
+      "vmhwm_mb": 5568.2,
+      "wall_s": 15.453
+    },
+    "v28": {
+      "idx_sha256": "d7a5582c1b677958e999ec6d293315e18095bdacb94493645200be3d56d7e6d8",
+      "peak_vram_mib": 4124,
+      "vmhwm_mb": 5617.4,
+      "wall_s": 15.127
+    }
+  },
+  "l40s_nulls_5class_paired": {
+    "v27": {
+      "c1": {
+        "null_dinuc_2000.fna": [
+          6,
+          0,
+          0
+        ],
+        "null_hg38_intergenic_1000.fna": [
+          91,
+          77,
+          65
+        ],
+        "null_lowcomp_1000.fna": [
+          0,
+          0,
+          0
+        ],
+        "polyg20_68k": [
+          50,
+          0,
+          0
+        ]
+      },
+      "c2": {
+        "3b_symdiff": 0,
+        "base_sha256": "ddd737eb409092a1f69495a03a67437fb7572fc80afc479280d9ca5c9ea00c77",
+        "k10_vs_k1000_prefix_mism": 0,
+        "qshuf_symdiff": 0,
+        "tshuf_symdiff": 0
+      },
+      "c3": {
+        "flip_share": 0,
+        "seeds": 5,
+        "unique_sha256": 1
+      },
+      "c4": {
+        "A_to_B": [
+          10,
+          0,
+          0
+        ],
+        "B_to_A": [
+          9,
+          0,
+          0
+        ]
+      },
+      "c5": {
+        "unif_1500": {
+          "n": 1500,
+          "q": [
+            0,
+            0,
+            0
+          ]
+        },
+        "unif_500": {
+          "n": 500,
+          "q": [
+            3,
+            0,
+            0
+          ]
+        },
+        "unif_5000": {
+          "n": 5000,
+          "q": [
+            1,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "v28": {
+      "c1": {
+        "null_dinuc_2000.fna": [
+          6,
+          0,
+          0
+        ],
+        "null_hg38_intergenic_1000.fna": [
+          91,
+          77,
+          65
+        ],
+        "null_lowcomp_1000.fna": [
+          0,
+          0,
+          0
+        ],
+        "polyg20_68k": [
+          50,
+          0,
+          0
+        ]
+      },
+      "c2": {
+        "3b_symdiff": 0,
+        "base_sha256": "ddd737eb409092a1f69495a03a67437fb7572fc80afc479280d9ca5c9ea00c77",
+        "k10_vs_k1000_prefix_mism": 0,
+        "qshuf_symdiff": 0,
+        "tshuf_symdiff": 0
+      },
+      "c3": {
+        "flip_share": 0,
+        "seeds": 5,
+        "unique_sha256": 1
+      },
+      "c4": {
+        "A_to_B": [
+          10,
+          0,
+          0
+        ],
+        "B_to_A": [
+          9,
+          0,
+          0
+        ]
+      },
+      "c5": {
+        "unif_1500": {
+          "n": 1500,
+          "q": [
+            0,
+            0,
+            0
+          ]
+        },
+        "unif_500": {
+          "n": 500,
+          "q": [
+            3,
+            0,
+            0
+          ]
+        },
+        "unif_5000": {
+          "n": 5000,
+          "q": [
+            1,
+            0,
+            0
+          ]
+        }
+      }
+    }
+  },
+  "tradeoffs_note": "All 4 one-shot CLI searches and fresh 5k makedb cut peak nvidia-smi process VRAM by 29%-45% (all <= 4.77 GiB on L40S) with 100% SHA-256 byte-exact TSV & index parity. On full 558,661-target Swiss-Prot makedb on H100, peak VRAM drops 11,973 -> 4,609 MiB (-61.5%) and host RSS drops -2.13 GiB with a +4.34% wall tradeoff; 1.12M-target 2-block search drops 6,909 -> 4,499 MiB with a +12.4% wall tradeoff. In multi-chunk / repeat searches on high-VRAM GPUs, retain_postings=True keeps CSR slabs resident (9.56-9.86 GiB) to avoid rebuild overhead while automatically sharding / falling back cleanly to <= 5 GiB on tight / 8 GB GPUs.",
+  "provenance_note": "Rebased cleanly onto live v0.27.0 (f7ffe0be) with 0 bytes diff across _relative.py, esm3di.py, prefilter.py, quantize.py, and __init__.py (inheriting v0.25.1 R2's 4-line k_prune/cap_per_q fix in modes.py/engine.py and v0.27.0 R2's UBSan empty-gather guard); outside-cwd GPU pytest (351 passed, 1 skipped, 2 warnings in 240.52s (0:04:00)) and CPU wave_split (2 passed, 1 skipped, 348 deselected in 13.32s) measured directly on db36ce63; L40S one-shot CLI peak VRAM, fresh 5k makedb, and all 5/5 paired nulls measured on identical bounded-VRAM code (dce9a36e)."
+}

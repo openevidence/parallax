@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.28.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.28.1)
+[![Release](https://img.shields.io/badge/release-v0.29.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.29.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,22 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.28.1
+## What's New in v0.29.0
+
+- **Exact Incremental `makedb --resume` & Streamed Product Quantization (Pure Python, Zero C++/CUDA/ABI Changes):** Row-local IEEE-754 interval certificates (`_certificate.py`) and cryptographic build recipes (`_index_reuse.py`) let `parallax makedb --resume` reuse verified completed blocks and unchanged certified records across updated FASTAs with 100% byte-exact parity to fresh builds.
+- **12.89× Faster Incremental Updates & Bounded Streamed Host RAM:** Updating a 68,706-target CATH40 database (+1,500 new sequences) on L40S drops from 183.371 s to **14.231 s** (**12.89×** faster) at 4,320 MiB VRAM and 5,715.7 MB host RAM, while streamed fresh builds also run faster (183.371 → **180.375 s**) with -445.2 MB lower host RAM (6,434.0 → **5,988.8 MB**) and byte-exact index & search outputs.
+- **Full Verification:** Full PyTorch 2.x FP32/TF32 strictness & parked-runner guards; all 5/5 null classes 100% identical to v0.28.1; 405 passed, 1 skipped GPU pytest + CPU wave-split PASS (ABI 18/7/11).
+
+### v0.29.0 Paired Incremental & Streamed `makedb` Summary (L40S, vs. v0.28.1)
+
+| Benchmark | v0.28.1 | v0.29.0 | Notes |
+|---|---:|---:|---|
+| CATH40 68.7k `makedb --resume` (+1.5k) wall (L40S) | 183.371 s | 14.231 s | 12.89× faster, byte-exact DB & search TSV |
+| CATH40 68.7k `makedb --resume` (+1.5k) host RSS (L40S) | 6434.0 MB | 5715.7 MB | -718.3 MB host RAM, 4320 MiB VRAM |
+| CATH40 68.7k fresh `makedb` wall (L40S) | 183.371 s | 180.375 s | Faster fresh build, byte-exact DB |
+| CATH40 68.7k fresh `makedb` host RSS (L40S) | 6434.0 MB | 5988.8 MB | -445.2 MB host RAM via streamed PQ |
+
+### Highlights from v0.28.1
 
 - **Apple Silicon (`arm64`) Wheel Release & Bounded <= 5 GiB GPU VRAM:** Fixes a 1-ULP Apple Accelerate AMX tie assertion in `tests/test_device_workspace.py` (0 bytes algorithm `src/` change vs. v0.28.0; exact bit-for-bit parity against full `torch.bmm` plus exact-zero tie-breaking verified) so all Linux, macOS Intel, and macOS Apple Silicon wheels publish cleanly with v0.28.0's 29%–45% lower peak GPU VRAM.
 
@@ -431,7 +446,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.28.1},
+  version = {0.29.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

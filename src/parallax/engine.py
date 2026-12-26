@@ -50,7 +50,7 @@ from .tables import (
     protein_to_aa_idx, get_codon_table,
 )
 from .quantize import (
-    RVQ_TILE, pq_workspace,
+    PQ_TILE, RVQ_TILE, pq_workspace,
     encode_rvq_4x16, encode_rvq_4x16_tensor, fit_pq60, encode_pq60, pq60_topk_cosine, pq60_topk_windows_cosine, pq_m_for_dim,
 )
 from ._fold_manifold import (
@@ -430,6 +430,7 @@ class ParallaxModels:
             lambda: FastESM3DiRunner(self.model_dir, device=self.device),
         )
         self.model_sha256 = digest[:16]
+        self._checkpoint_sha256 = digest
         self.hidden_size = int(self.runner.hidden_size)
         cb = np.load(self.model_dir / "codebooks.npz")
         self.rvq_cb = np.ascontiguousarray(cb["rvq_cb"], dtype=np.float32)
@@ -1066,24 +1067,99 @@ class ParallaxIndex:
             )
 
 
+class _PooledTiles:
+    """Assign compacted rows only when rounding cannot change the outcome.
+
+    Store at most one physical tile of pending rows. Reuse cannot alter the
+    reduction shape, even in the worst case where every assignment is tied.
+    Each pending row returns to its original slot and matrix height before
+    committing the final product. Rows absent here were verified on disk.
+    """
+
+    def __init__(self, n, d, consume, preview=None):
+        self.n = n
+        self.origin = 0
+        self.consume = consume
+        self.preview = preview
+        capacity = min(n, PQ_TILE)
+        self.pos = np.empty(capacity, dtype=np.int64)
+        self.x = np.empty((capacity, d), dtype=np.float32)
+        self.used = 0
+
+    def push(self, ids, pooled):
+        for start in range(0, len(ids), PQ_TILE):
+            sl = slice(start, start + PQ_TILE)
+            idx, values = ids[sl] + self.origin, pooled[sl]
+            if self.preview is not None:
+                pending = self.preview(idx, values)
+                idx, values = idx[pending], values[pending]
+            if self.used + len(idx) > len(self.x):
+                self.flush()
+            target = slice(self.used, self.used + len(idx))
+            self.pos[target] = idx
+            self.x[target] = values
+            self.used += len(idx)
+
+    def flush(self):
+        if not self.used:
+            return
+        idx = self.pos[:self.used]
+        buf = np.empty_like(self.x)
+        start = 0
+        while start < self.used:
+            first = int(idx[start]) // PQ_TILE * PQ_TILE
+            stop = min(first + PQ_TILE, self.n)
+            end = int(np.searchsorted(idx, stop))
+            ids = idx[start:end]
+            tile = buf[:stop-first]
+            tile.fill(0.)
+            slots = ids - first
+            tile[slots] = self.x[start:end]
+            self.consume(ids, tile, slots)
+            start = end
+        self.used = 0
+
+
+def _center_rows(x, mean):
+    for i in range(0, len(x), PQ_TILE):
+        tile = x[i:i + PQ_TILE]
+        tile -= mean[None, :]
+        tile /= np.maximum(1e-8, np.linalg.norm(tile, axis=1, keepdims=True))
+
+
+def _residue_columns(directory, size, first, values):
+    """Append contiguous output ranges to their final files, not to scratch."""
+    for name, data in zip(("t_aa", "t_3di", "t_rvq", "t_bias"), values):
+        with (directory / (name + ".npy")).open("wb" if first else "ab") as file:
+            if first:
+                header = np.lib.format.header_data_from_array_1_0(data)
+                header["shape"] = (size,)
+                np.lib.format.write_array_header_1_0(file, header)
+            data.tofile(file)
+
+
 def _encode_target_block(
     recs: list[tuple[str, str]], models: ParallaxModels, encode_chunk: int = 8192, _already_sorted: bool = False,
-) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Encode a block of protein records into compact hot DP store (5 B/res) + raw float32 embeddings."""
+    _reuse=None, _stable=None, _tiles=None,
+) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Encode a block of protein records into compact hot DP store (5 B/res) + raw float32 embeddings when not streamed."""
     names = [nm for nm, _ in recs]
-    aa_list = [protein_to_aa_idx(seq) for _, seq in recs]
     n_t = len(recs)
     t_offsets = np.zeros(n_t + 1, dtype=np.int64)
-    lens = np.array([len(a) for a in aa_list], dtype=np.int64)
+    lens = np.fromiter((len(s) for _, s in recs), count=n_t, dtype=np.int64)
     if n_t > 0:
         np.cumsum(lens, out=t_offsets[1:])
     tot = int(t_offsets[-1])
 
     t_aa = np.empty(tot, dtype=np.uint8)
+    for (name, seq), a, b in zip(recs, t_offsets, t_offsets[1:]):
+        t_aa[a:b] = np.frombuffer(_canonical_index._aa_bytes_from_str(seq), dtype=np.uint8)
+    aa_list = [t_aa[a:b] for a, b in zip(t_offsets, t_offsets[1:])]
     t_3di = np.empty(tot, dtype=np.uint8)
     t_rvq = np.empty(tot, dtype=np.uint16)
-    _runner_tb = models.acquire_runner() if hasattr(models, 'acquire_runner') else models.runner
-    t_emb_raw = np.zeros((n_t, _runner_tb.hidden_size), dtype=np.float32)
+    acquire = getattr(models, 'acquire_runner', lambda: models.runner)
+    t_emb_raw = (np.zeros((n_t, acquire().hidden_size), dtype=np.float32)
+                 if _tiles is None else None)
 
     dev = torch.device(models.device if (str(models.device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
     aa_bg_log_t = torch.from_numpy(np.log(models.aa_bg)).to(dev)
@@ -1091,6 +1167,10 @@ def _encode_target_block(
     b62_nats_t = torch.from_numpy(BLOSUM62_NATS).to(dev)
     rvq_cb_t = torch.from_numpy(np.ascontiguousarray(models.rvq_cb, dtype=np.float32)).to(dev)
 
+    if _reuse is not None:
+        if not _already_sorted:
+            raise ValueError("Partial transfer requires canonical record order")
+        _reuse.transfer(encode_chunk, aa_list, t_offsets, t_aa, t_3di, t_rvq)
     if _already_sorted:
         canon_ord = np.arange(n_t, dtype=np.int64)
     else:
@@ -1102,17 +1182,19 @@ def _encode_target_block(
         for s in range(0, n_t, encode_chunk):
             e = min(n_t, s + encode_chunk)
             idxs = canon_ord[s:e]
+            if _reuse is not None:
+                idxs = idxs[~_reuse.hit[s:e]]
+                if not len(idxs):
+                    continue
             sub_aa = [aa_list[int(i)] for i in idxs]
-            s3_t1, _, conf_l, pssm_l, pooled = _runner_tb.encode_aa_list(sub_aa, need_pssm=True, need_pooled=True)
+            s3_t1, _, conf_l, pssm_l, pooled = acquire().encode_aa_list(sub_aa, need_pssm=True, need_pooled=True)
             c_aa = []; c_ps = []; spans = []
             for ii, orig_i in enumerate(idxs):
                 oi = int(orig_i)
-                t_emb_raw[oi] = pooled[ii]
                 aa_arr = sub_aa[ii]; L = len(aa_arr)
                 if L == 0:
                     continue
                 ps_i = int(t_offsets[oi]); pe_i = int(t_offsets[oi + 1])
-                t_aa[ps_i:pe_i] = aa_arr
                 t3_code = (1 + np.clip(np.rint(conf_l[ii] * 6.0).astype(np.int32), 0, 6)).astype(np.uint8)
                 t_3di[ps_i:pe_i] = (s3_t1[ii] & np.uint8(0x1F)) | (t3_code << np.uint8(5))
                 c_aa.append(aa_arr); c_ps.append(pssm_l[ii]); spans.append((ps_i, pe_i))
@@ -1120,9 +1202,20 @@ def _encode_target_block(
                 # Stream the residue-wise posterior in the same physical
                 # row tiles already used by the residual quantizer. The
                 # codebook sequence and reduction order stay unchanged.
-                aa_host = np.concatenate(c_aa)
-                ps_host = np.concatenate(c_ps, axis=0)
+                if _reuse is None:
+                    aa_host = np.concatenate(c_aa)
+                    ps_host = np.concatenate(c_ps, axis=0)
+                else:
+                    # Compact the encoder inputs, not a quantizer product.
+                    origin = int(t_offsets[s])
+                    aa_host = t_aa[origin:t_offsets[e]]
+                    ps_host = np.zeros((len(aa_host), c_ps[0].shape[1]), c_ps[0].dtype)
+                    for (ps_i, pe_i), scores in zip(spans, c_ps):
+                        ps_host[ps_i - origin:pe_i - origin] = scores
                 rvq_sub = np.empty(len(aa_host), np.uint16)
+                if _stable is not None:
+                    from ._certificate import residues
+                    separated = np.empty(len(aa_host), dtype=bool)
                 for start in range(0, len(aa_host), RVQ_TILE):
                     region = slice(start, start + RVQ_TILE)
                     aa_c = torch.from_numpy(aa_host[region].astype(np.int64)).to(dev).clamp(max=19)
@@ -1131,16 +1224,31 @@ def _encode_target_block(
                     p_post = 0.5 * b62_probs_t[aa_c] + 0.5 * p_evo
                     delta_m_g = (torch.log(p_post.clamp_min(1e-5)) - aa_bg_log_t) - b62_nats_t[aa_c]
                     del aa_c, ps_c, p_evo, p_post
-                    rvq_sub[region] = encode_rvq_4x16_tensor(delta_m_g, rvq_cb_t).cpu().numpy()
-                    del delta_m_g
+                    packed = encode_rvq_4x16_tensor(delta_m_g, rvq_cb_t)
+                    if _stable is not None:
+                        separated[region] = residues(delta_m_g, rvq_cb_t, packed).cpu().numpy()
+                    rvq_sub[region] = packed.cpu().numpy()
+                    del delta_m_g, packed
                 del aa_host, ps_host
+                if _stable is not None:
+                    offsets = t_offsets[s:e+1] - t_offsets[s]
+                    errors = np.r_[0, np.cumsum(~separated, dtype=np.int64)]
+                    _stable[s:e] = np.diff(errors[offsets]) == 0
+                    del separated, errors
                 cur = 0
                 for ps_i, pe_i in spans:
+                    if _reuse is not None:
+                        cur = ps_i - origin
                     L = pe_i - ps_i
                     t_rvq[ps_i:pe_i] = rvq_sub[cur : cur + L]
                     cur += L
                 del rvq_sub
-            del pssm_l, s3_t1, pooled
+            del pssm_l, s3_t1, conf_l, c_ps, c_aa
+            if _tiles is None:
+                t_emb_raw[idxs] = pooled
+            else:
+                _tiles.push(idxs, pooled)
+            del pooled
             gc.collect()
 
     t_bias = compute_target_3di_bias_u8(t_offsets, t_aa, t_3di, MAT3DI_NATS)
@@ -1194,8 +1302,15 @@ def index(
     """Stream-build a block-sharded mmap PARALLAX v2 index (5 B/res + 60 B/target PQ-60, zero persistent CSR).
 
     When `resume=True`, completed blocks whose content fingerprint, `block_aa_limit`, and model
-    SHA-256 match the current inputs are skipped safely; mismatched blocks are rebuilt cleanly.
+    SHA-256 match the current inputs can be skipped. A changed block from a compatible packed
+    encoder can also lend identical records with the same matrix geometry or a
+    verified unique choice of every code under float32 rounding.
+    Other records are recomputed in full, in the new canonical order. An older
+    index without per-block checksums is read normally but rebuilt on its first
+    resume. For caller-owned encoders, model_sha256 must identify the weights.
     """
+    from . import _index_reuse
+
     t0 = time.perf_counter()
     owns_model = models is None
     if owns_model:
@@ -1208,113 +1323,157 @@ def index(
 
     t_emb_mean_p = out / "t_emb_mean.npy"
     pq_cb_p = out / "pq_centroids.npy"
-    can_reuse_global = False
-    if resume and (out / "manifest.json").exists():
-        prev_man = json.loads((out / "manifest.json").read_text())
-        can_reuse_global = (
-            prev_man.get("model_sha256") == models.model_sha256
-            and int(prev_man.get("block_aa_limit", -1)) == int(block_aa_limit)
+    d, fixed_center, fixed_book = _index_reuse.globals_for(models, emb_center_mean)
+    pq_m = pq_m_for_dim(d)
+    learned = fixed_center is None or fixed_book is None
+    t_emb_mean = pq_centroids = None
+    if resume:
+        t_emb_mean, pq_centroids = _index_reuse.load_globals(
+            out, models.model_sha256, block_aa_limit, d, fixed_center, fixed_book,
         )
-    elif resume and (blocks_root / "b0000" / "block_meta.json").exists():
-        b0m = json.loads((blocks_root / "b0000" / "block_meta.json").read_text())
-        can_reuse_global = (
-            b0m.get("model_sha256") == models.model_sha256
-            and int(b0m.get("block_aa_limit", -1)) == int(block_aa_limit)
-        )
-    t_emb_mean = np.load(t_emb_mean_p) if (can_reuse_global and t_emb_mean_p.exists()) else None
-    pq_centroids = np.load(pq_cb_p) if (can_reuse_global and pq_cb_p.exists()) else None
+    can_resume = t_emb_mean is not None
 
     block_id = 0
     total_targets = 0
     total_aa = 0
+    key, lend = _index_reuse.recipe(
+        models, encode_chunk, _sha256_file, (fixed_center is not None, fixed_book is not None), owns_model,
+    )
 
     def _flush_block(bid: int, recs_ord: list[tuple[str, str]]):
-        nonlocal t_emb_mean, pq_centroids, total_targets, total_aa, encode_peak
+        nonlocal t_emb_mean, pq_centroids, total_targets, total_aa, encode_peak, can_resume
         bdir = blocks_root / f"b{bid:04d}"
         done_p = bdir / ".done"
         fp = _block_fingerprint(recs_ord, block_aa_limit, models.model_sha256)
-        if resume and done_p.exists() and (bdir / "block_meta.json").exists() and t_emb_mean is not None and pq_centroids is not None:
-            meta = json.loads((bdir / "block_meta.json").read_text())
-            if (
-                meta.get("fingerprint") == fp
-                and meta.get("model_sha256") == models.model_sha256
-                and int(meta.get("block_aa_limit", -1)) == int(block_aa_limit)
-            ):
+        previous = None
+        if can_resume:
+            meta, previous = _index_reuse.resume_block(
+                bdir, key, _sha256_file, recs_ord, fp, lend=lend,
+            )
+            if meta is not None:
                 total_targets += int(meta["n_targets"])
                 total_aa += int(meta["total_aa"])
                 if not quiet:
                     print(f"[parallax] Resuming: skipping verified block b{bid:04d} ({meta['n_targets']:,} seqs)", file=sys.stderr, flush=True)
                 return
+            if bid == 0 and learned:
+                # An unverified first block invalidates every dependent code.
+                t_emb_mean = pq_centroids = None
+                can_resume = False
         bdir.mkdir(parents=True, exist_ok=True)
         done_p.unlink(missing_ok=True)
         if gpu:
-            previous = torch.cuda.max_memory_allocated(models.device)
-        names, t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw = _encode_target_block(
-            recs_ord, models, encode_chunk, _already_sorted=True,
-        )
-        if gpu:
-            # Only evidence from THIS encoding phase counts. If a previous
-            # process peak hides it, the current allocation is a lower bound.
-            current = torch.cuda.max_memory_allocated(models.device)
-            observed = current if current > previous else torch.cuda.memory_allocated(models.device)
-            encode_peak = max(encode_peak, observed)
-            net = getattr(getattr(models.runner, 'model', None), 'backbone', None)
-            if hasattr(net, 'release_turbo_scratch'):
-                net.release_turbo_scratch()
-            del net
-        canon_ord = np.arange(len(recs_ord), dtype=np.int64)
-        _fm_idx = getattr(models, "fold_manifold", None)
-        if t_emb_mean is None:
-            if emb_center_mean is not None and len(emb_center_mean) == getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)):
-                t_emb_mean = np.array(emb_center_mean, dtype=np.float32, copy=True)
-            elif _fm_idx is not None and len(_fm_idx.mu_raw_np) == getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)):
-                t_emb_mean = np.array(_fm_idx.mu_raw_np, dtype=np.float32, copy=True)
-            elif len(t_emb_raw) > 0:
-                acc64 = np.zeros(getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)), dtype=np.float64)
+            initial_peak = torch.cuda.max_memory_allocated(models.device)
+        stable = np.ones(len(recs_ord), dtype=bool) if lend else None
+        def after_encode():
+            nonlocal encode_peak
+            if gpu:
+                # A previous job's high-water mark does not imply free memory.
+                current = torch.cuda.max_memory_allocated(models.device)
+                observed = current if current > initial_peak else torch.cuda.memory_allocated(models.device)
+                encode_peak = max(encode_peak, observed)
+                net = getattr(getattr(models.runner, 'model', None), 'backbone', None)
+                if hasattr(net, 'release_turbo_scratch'):
+                    net.release_turbo_scratch()
+
+        def consume(ids, tile, slots):
+            after_encode()
+            _center_rows(tile, t_emb_mean)
+            codes = _product_stage(models, owns_model, encode_peak, tile, pq_m,
+                                   encode_pq60, pq_centroids)
+            t_pq[ids] = codes[slots]
+            if stable is not None:
+                from ._certificate import certify_pooled
+                proved = np.ones(len(ids), dtype=bool)
+                certify_pooled(proved, tile[slots], pq_centroids, t_pq[ids], models.device)
+                stable[ids] &= proved
+
+        def preview(ids, rows):
+            # Prove the one possible winner, retaining ambiguous rows for
+            # the ordinary product at their original height and position.
+            from ._certificate import pooled_candidates
+            x = np.array(rows, dtype=np.float32, order="C", copy=True)
+            _center_rows(x, t_emb_mean)
+            codes, valid = pooled_candidates(x, pq_centroids, models.device)
+            t_pq[ids[valid]] = codes[valid]
+            return ~valid
+
+        if t_emb_mean is None and fixed_center is not None:
+            t_emb_mean = np.array(fixed_center, dtype=np.float32, copy=True)
+            np.save(t_emb_mean_p, t_emb_mean)
+        if pq_centroids is None and fixed_book is not None:
+            pq_centroids = np.array(fixed_book, dtype=np.float32, copy=True)
+            np.save(pq_cb_p, pq_centroids)
+        # Only the block used for calibration needs to retain the training
+        # embeddings. Subsequent blocks use this same product tile by tile.
+        t_pq = np.empty((len(recs_ord), pq_m), dtype=np.uint8)
+        tiles = (_PooledTiles(len(recs_ord), d, consume, preview if stable is not None else None)
+                 if t_emb_mean is not None and pq_centroids is not None else None)
+        # A refresh reads the prior generation before opening any replacement
+        # file. A learned calibration needs all its original training data.
+        # Otherwise the final output columns stream in encoder order.
+        n = len(recs_ord)
+        step = n if previous is not None or tiles is None else encode_chunk
+        t_offsets = np.zeros(n + 1, dtype=np.int64)
+        names = []
+        counts = np.zeros(20, dtype=np.int64)
+        total = sum(len(seq) for _, seq in recs_ord)
+        for start in range(0, max(1, n), max(1, step)):
+            region = slice(start, start + step)
+            if tiles is not None:
+                tiles.origin = start
+            group, offsets, aa, labels, codes, bias, t_emb_raw = _encode_target_block(
+                recs_ord[region], models, encode_chunk, _already_sorted=True, _reuse=previous,
+                _stable=None if stable is None else stable[region], _tiles=tiles,
+            )
+            names.extend(group)
+            t_offsets[start + 1:start + len(offsets)] = t_offsets[start] + offsets[1:]
+            counts += background(labels)
+            _residue_columns(bdir, total, start == 0, (aa, labels, codes, bias))
+            del aa, labels, codes, bias
+        if t_offsets[-1] != total or len(names) != n:
+            raise ValueError("Encoded record boundaries do not match the canonical input")
+        if tiles is not None:
+            tiles.flush()
+            del tiles
+        else:
+            after_encode()
+            if t_emb_mean is None:
+                acc64 = np.zeros(d, dtype=np.float64)
                 for cs in range(0, len(t_emb_raw), 16384):
                     acc64 += t_emb_raw[cs : cs + 16384].sum(axis=0, dtype=np.float64)
-                t_emb_mean = (acc64 / float(len(t_emb_raw))).astype(np.float32)
-            else:
-                t_emb_mean = np.zeros(getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)), dtype=np.float32)
-            np.save(t_emb_mean_p, t_emb_mean)
-        t_emb_c = t_emb_raw
-        t_emb_c -= t_emb_mean[None, :]
-        t_emb_c /= np.maximum(1e-8, np.linalg.norm(t_emb_c, axis=1, keepdims=True))
-        pq_m = pq_m_for_dim(getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)))
-        if pq_centroids is None:
-            if (
-                _fm_idx is not None
-                and getattr(_fm_idx, "pq_centroids_univ", None) is not None
-                and _fm_idx.pq_centroids_univ.shape == (pq_m, 256, getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024)) // pq_m)
-            ):
-                pq_centroids = np.array(_fm_idx.pq_centroids_univ, dtype=np.float32, copy=True)
-            else:
-                pq_centroids = _product_stage(models, owns_model, encode_peak, t_emb_c, pq_m,
+                t_emb_mean = (acc64 / max(1, len(t_emb_raw))).astype(np.float32)
+                np.save(t_emb_mean_p, t_emb_mean)
+            _center_rows(t_emb_raw, t_emb_mean)
+            if pq_centroids is None:
+                canon_ord = np.arange(len(recs_ord), dtype=np.int64)
+                pq_centroids = _product_stage(models, owns_model, encode_peak, t_emb_raw, pq_m,
                                               fit_pq60, canon_order=canon_ord)
-            np.save(pq_cb_p, pq_centroids)
-        t_pq = _product_stage(models, owns_model, encode_peak, t_emb_c, len(pq_centroids),
-                              encode_pq60, pq_centroids)
-
+                np.save(pq_cb_p, pq_centroids)
+            t_pq = _product_stage(models, owns_model, encode_peak, t_emb_raw, pq_m,
+                                  encode_pq60, pq_centroids)
+        if previous is not None:
+            t_pq[previous.hit] = previous.pooled[previous.hit]
+            if stable is not None:
+                stable[previous.hit] = previous.proven[previous.hit]
+            del previous
+        evidence = np.packbits(stable).tobytes().hex() if stable is not None else ""
         np.save(bdir / "t_offsets.npy", t_offsets)
-        np.save(bdir / "t_aa.npy", t_aa)
-        np.save(bdir / "t_3di.npy", t_3di)
-        np.save(bdir / "t_rvq.npy", t_rvq)
-        np.save(bdir / "t_bias.npy", t_bias)
         np.save(bdir / "t_pq.npy", t_pq)
         (bdir / "names.txt").write_text("\n".join(names) + ("\n" if names else ""))
         b_aa = int(t_offsets[-1])
-        bg3_counts = np.bincount(t_3di & 0x1F, minlength=20)[:20].astype(int).tolist()
+        bg3_counts = counts.tolist()
         (bdir / "block_meta.json").write_text(json.dumps({
             "block_id": bid, "n_targets": len(names), "total_aa": b_aa,
             "block_aa_limit": int(block_aa_limit), "model_sha256": models.model_sha256,
             "fingerprint": fp, "t_bias_model": T_BIAS_MODEL_ID, "bg3_counts": bg3_counts,
         }, indent=2))
-        done_p.write_text("ok\n")
+        done_p.write_text(_index_reuse.marker(bdir, key, _sha256_file, evidence))
         total_targets += len(names)
         total_aa += b_aa
         if not quiet:
             print(f"[parallax] Wrote block b{bid:04d}: {len(names):,} targets, {b_aa:,} AA ({time.perf_counter() - t0:.1f}s)", flush=True)
-        del t_offsets, t_aa, t_3di, t_rvq, t_bias, t_emb_raw, t_emb_c, t_pq, names
+        del t_offsets, t_emb_raw, t_pq, names
         gc.collect()
 
     for bid, recs_ord in _canonical_index.iter_canonical_target_blocks(
@@ -1336,7 +1495,7 @@ def index(
         "n_blocks": block_id,
         "total_targets": total_targets,
         "total_aa": total_aa,
-        "pq_m": int(pq_centroids.shape[0]) if pq_centroids is not None else pq_m_for_dim(getattr(models, 'hidden_size', getattr(models.runner, 'hidden_size', 1024))),
+        "pq_m": pq_m,
         "block_aa_limit": int(block_aa_limit),
         "model_sha256": models.model_sha256,
     }

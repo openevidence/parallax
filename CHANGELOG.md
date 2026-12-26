@@ -1,9 +1,14 @@
 # Changelog
 
+## [0.28.1] - 2026-12-25
+
+### Fixed
+- **Apple Silicon (`macos-15 / arm64`) Wheel CI Test Compatibility (`tests/test_device_workspace.py` — 0 Bytes Algorithm `src/` Change vs. v0.28.0):** Preserves exact bit-for-bit parity (`np.testing.assert_array_equal(got, np.concatenate(full))`) in `test_pq_subspaces_and_exact_ties_match_full_tensor`, allows 1-ULP Accelerate AMX column-tile ties between identical centroids 0 and 255 on random inputs (`np.isin(got[0], [0, 255]).all()`), and verifies exact lowest-index tie-breaking (`0`) on an exact-zero query vector. Unblocks macOS arm64 wheel publishing for the v0.28.0 bounded GPU VRAM release.
+
 ## [0.28.0] - 2026-12-25
 
 ### Added & Changed
-- **Bounded `<= 5 GiB` GPU VRAM for Search & Indexing (`src/parallax/_relative.py`, `src/parallax/esm3di.py`, `src/parallax/quantize.py`, `src/parallax/prefilter.py`, `src/parallax/engine.py`, `src/parallax/modes.py` — Pure Python, +131 Net `src/` Lines, Zero C++/CUDA/ABI Changes):**
+- **Bounded <= 5 GiB GPU VRAM for Search & Indexing (`src/parallax/_relative.py`, `src/parallax/esm3di.py`, `src/parallax/quantize.py`, `src/parallax/prefilter.py`, `src/parallax/engine.py`, `src/parallax/modes.py` — Pure Python, +131 Net `src/` Lines, Zero C++/CUDA/ABI Changes):**
   - Aliases aligned attention and FFN scratch buffers inside the packed Triton encoder (`_relative.py`) with `d_ff`-capped packed slabs and in-place head masking (`esm3di.py`), cutting encoder peak VRAM ~1.5–2.0 GiB with zero numerical drift.
   - Streams RVQ posterior quantization in 524,288-row tiles, computes PQ distances in place in both `fit_pq60` and `encode_pq60` (`quantize.py`), centers target embeddings in place (saving ~2.2 GiB host RAM on Swiss-Prot), and releases encoder scratch / parks owned runners before PQ indexing.
   - Adds exact global-`max_df` target-sharded GPU seed CSR (`prefilter.py`) with live `mem_get_info` headroom verification, automatic tight-VRAM fallback, and `retain_postings=True` slab reuse on multi-chunk / repeat searches.

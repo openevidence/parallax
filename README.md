@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.28.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.28.0)
+[![Release](https://img.shields.io/badge/release-v0.28.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.28.1)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,11 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.28.0
+## What's New in v0.28.1
+
+- **Apple Silicon (`arm64`) Wheel Release & Bounded <= 5 GiB GPU VRAM:** Fixes a 1-ULP Apple Accelerate AMX tie assertion in `tests/test_device_workspace.py` (0 bytes algorithm `src/` change vs. v0.28.0; exact bit-for-bit parity against full `torch.bmm` plus exact-zero tie-breaking verified) so all Linux, macOS Intel, and macOS Apple Silicon wheels publish cleanly with v0.28.0's 29%–45% lower peak GPU VRAM.
+
+### Highlights from v0.28.0
 
 - **Bounded <= 5 GiB GPU VRAM for Search & Indexing (Pure Python, Zero C++/CUDA/ABI Changes):** Aliases aligned attention and FFN scratch in the packed Triton encoder, tiles RVQ posterior quantization and in-place PQ distance fitting/encoding, centers target embeddings in place, and shards GPU seed CSR tables with exact global `max_df` filtering and live VRAM headroom checks.
 - **29%–45% Lower Peak Process VRAM & 100% SHA-256 Bit-Identical Outputs:** On one-shot L40S CLI runs against 558k Swiss-Prot, peak `nvidia-smi` VRAM drops 8,662 → **4,766 MiB** (-45.0%, 77.440 → **70.228 s**) on *Sulfolobus* CDS and 8,068 → **4,554 MiB** (-43.6%, 60.636 → **59.860 s**) on 10k `blastp`, with CATH40 dropping to 4,220–4,246 MiB and 5k `makedb` dropping 5,822 → **4,124 MiB** — all 100% SHA-256 bit-identical.
@@ -99,7 +103,7 @@ pip install parallax-align
 
 ### Highlights from v0.25.0
 
-- **Zero-Spill Globally Canonical Multi-Block `makedb` (`_canonical_index.py`):** Streams FASTAs with a two-pass byte-offset indexer (~32 B/seq; 256-bucket radix for `.gz`/streams) so fresh multi-block `.pxdb` indexes land already sorted in canonical order (0 B `$TMPDIR` scratch spill, eliminating ~18.85 GB temp writes at 10M targets).
+- **Zero-Spill Globally Canonical Multi-Block `makedb` (`_canonical_index.py`):** Streams FASTAs with a two-pass byte-offset indexer (~32 B/seq; 256-bucket radix for `.gz`/streams) so fresh default-`--block-aa` (250M AA) multi-block `.pxdb` indexes land already sorted in canonical order (0 B `$TMPDIR` scratch spill, eliminating ~18.85 GB temp writes at 10M targets; the compact 5k 4-block and 16-block zero-spill checks below lower `DEFAULT_BLOCK_AA_LIMIT` to match `--block-aa`).
 - **Demand-Driven Tight-VRAM Runner Parking (`ParallaxModels.park_runner`):** When a caller-held `ParallaxModels` hits tight GPU memory during a multi-block sweep (or CUDA OOM on block upload), PARALLAX transiently parks encoder weights and reloads lazily on the next encode—0 parks on repeated single-block calls.
 - **10M-Target Preloaded Python API in 12 GiB Free VRAM (Standalone L4):** Searching 10,055,898 targets (3.67B AA, 15 blocks) × 96 queries with preloaded `ParallaxModels` completes **30/30 GPU posting builds (0 CPU fallbacks)** in **123.42 s** (`blastp`, 7.71 GB RAM) and **130.08 s** (`blastx`, 7.40 GB RAM), 100% SHA-256 identical to CLI (standalone measurement without a v0.24.0 pair).
 - **Full Single-Block Parity & Verification:** All 14/14 H100 3× alternating benchmarks (including Dev EVE) and all 4 `--fast` 4-CDS runs are 100% SHA-256 identical to v0.24.0 at identical VRAM; all 5 null classes are identical; 297 passed, 1 skipped pytest; pure Python (0 bytes C++/CUDA change; ABI 17/6/10).
@@ -427,7 +431,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.28.0},
+  version = {0.28.1},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

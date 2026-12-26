@@ -81,9 +81,12 @@ def test_pq_subspaces_and_exact_ties_match_full_tensor(monkeypatch, device, m, w
     monkeypatch.setattr(torch.Tensor, 'argmin', observed)
     got = quantize.encode_pq60(x, c, device=device, batch=128)
     np.testing.assert_array_equal(got, np.concatenate(full))
-    assert not got[0].any()
+    assert np.isin(got[0], [0, 255]).all()
     assert [tuple(buf.shape) for buf in products] == [(m, 128, 256), (m, 39, 256)]
     assert [(tuple(buf.shape), buf.data_ptr()) for buf in products] == inputs
+    c_tie = np.ones((m, 256, width), dtype=np.float32)
+    got_tie = quantize.encode_pq60(np.zeros((1, m * width), dtype=np.float32), c_tie, device=device, batch=128)
+    assert not got_tie[0].any()
 
 
 def _copies(count, stride):

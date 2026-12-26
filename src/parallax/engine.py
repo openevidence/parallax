@@ -1580,6 +1580,11 @@ def _bind_dp_confidence(models, idx, device):
     return lut
 
 
+def _sparse_ext_cap(n_targets: int) -> int:
+    """-k-independent sparse adaptive extension ceiling (4 * SPARSE_TOP_K = 512)."""
+    return min(int(n_targets), 4 * SPARSE_TOP_K)
+
+
 def _apply_multiblock_adaptive_extension(
     g_sp_b: np.ndarray,
     g_sp_t: np.ndarray,
@@ -1666,8 +1671,9 @@ def _search_chunk_against_block(
     t1 = time.perf_counter()
     _fm_raw = getattr(models, "fold_manifold", None)
     fm = _fm_raw if (use_joint_channel and use_dense_prefilter and _fm_raw is not None and _fm_raw.supports_block(blk)) else None
-    k_cap = min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs))
-    k_init = k_cap if _is_swapped_nuc_override(qdata.get("_nuc_area_override")) else min(blk.n_targets, SPARSE_TOP_K)
+    _is_swp_blk = _is_swapped_nuc_override(qdata.get("_nuc_area_override"))
+    k_cap = min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs)) if _is_swp_blk else _sparse_ext_cap(blk.n_targets)
+    k_init = k_cap if _is_swp_blk else min(blk.n_targets, SPARSE_TOP_K)
     stored_ids = None
     if preselected is not None:
         pair_wid, pair_q, pair_t, pair_off, pair_len = preselected
@@ -1841,48 +1847,23 @@ def _search_chunk_against_block(
         m_eff_cur = float(getattr(models, "m_eff_blastx", 2.0)) if use_joint_channel else 1.0
         bonf = max(1.0, min(2.0, m_eff_cur))
     if preselected is None and k_cap > k_init and W > 0:
+        ext_thr = min(evalue, 1e-3)
+        def _bx_sat_mask(w_rows, b_tids):
+            lq = qdata["win_q_idx"][w_rows].astype(np.int32)
+            lo = qdata["win_q_off"][w_rows].astype(np.int32)
+            ll = qdata["win_q_len"][w_rows].astype(np.int32)
+            l_se, l_sj = _score_pairs(lq, b_tids, lo, ll, False, force_fp32=True)
+            l_inv_sq = 1.0 / np.sqrt(np.maximum(1.0, win_tau[w_rows]))
+            l_ae = _calc_bx_areas_for_pairs(lq, b_tids, qdata, ha, blk, idx, cal_e.K0, cal_e.h_entropy)
+            l_ev = clamped_exp_evalue(bonf * cal_e.K0 * l_ae, (cal_e.lam0 * l_inv_sq) * l_se)
+            if use_joint_channel:
+                l_aj = _calc_bx_areas_for_pairs(lq, b_tids, qdata, ha, blk, idx, cal_j.K0, cal_j.h_entropy)
+                l_ev = np.minimum(l_ev, clamped_exp_evalue(bonf * cal_j.K0 * l_aj, (cal_j.lam0 * l_inv_sq) * l_sj))
+            return l_ev <= ext_thr
+
         sat_w = np.nonzero(cand_t[:, k_init - 1] >= 0)[0]
         if len(sat_w) > 0:
-            # Look up the already-scored (last_q, last_t, last_o) directly in the lexsorted pair arrays!
-            last_t = cand_t[sat_w, k_init - 1].astype(np.int32)
-            last_q = qdata["win_q_idx"][sat_w].astype(np.int32)
-            last_o = qdata["win_q_off"][sat_w].astype(np.int32)
-            pk_dt = np.dtype([("q", np.int32), ("t", np.int32), ("o", np.int32)])
-            all_k = np.empty(len(pair_q), dtype=pk_dt)
-            all_k["q"] = pair_q; all_k["t"] = pair_t; all_k["o"] = pair_off
-            qry_k = np.empty(len(sat_w), dtype=pk_dt)
-            qry_k["q"] = last_q; qry_k["t"] = last_t; qry_k["o"] = last_o
-            l_pos = np.searchsorted(all_k, qry_k)
-            in_all = (l_pos < len(all_k)) & (all_k[np.minimum(l_pos, max(0, len(all_k) - 1))] == qry_k) if len(all_k) > 0 else np.zeros(len(qry_k), dtype=bool)
-            l_se = np.empty(len(qry_k), dtype=np.float32)
-            l_sj = np.empty(len(qry_k), dtype=np.float32)
-            if np.any(in_all):
-                ip = l_pos[in_all]
-                if (not use_gpu_blk) and _CPU_DP_IS_INT16:
-                    l_se[in_all], l_sj[in_all] = _score_pairs(
-                        pair_q[ip], pair_t[ip], pair_off[ip], pair_len[ip],
-                        False, force_fp32=True,
-                    )
-                else:
-                    l_se[in_all] = sc_evo[ip]; l_sj[in_all] = sc_jnt[ip]
-            if not np.all(in_all):
-                miss = ~in_all
-                mw = sat_w[miss]
-                l_se[miss], l_sj[miss] = _score_pairs(
-                    last_q[miss], last_t[miss], last_o[miss], qdata["win_q_len"][mw].astype(np.int32),
-                    False, force_fp32=True,
-                )
-            l_tau = win_tau[sat_w]
-            l_inv_sq = 1.0 / np.sqrt(np.maximum(1.0, l_tau))
-            l_ae = _calc_bx_areas_for_pairs(last_q, last_t, qdata, ha, blk, idx, cal_e.K0, cal_e.h_entropy)
-            l_ev_e = clamped_exp_evalue(bonf * cal_e.K0 * l_ae, (cal_e.lam0 * l_inv_sq) * l_se)
-            ext_thr = min(evalue, 1e-3)
-            if use_joint_channel:
-                l_aj = _calc_bx_areas_for_pairs(last_q, last_t, qdata, ha, blk, idx, cal_j.K0, cal_j.h_entropy)
-                l_ev_j = clamped_exp_evalue(bonf * cal_j.K0 * l_aj, (cal_j.lam0 * l_inv_sq) * l_sj)
-                need_ext = sat_w[np.minimum(l_ev_e, l_ev_j) <= ext_thr]
-            else:
-                need_ext = sat_w[l_ev_e <= ext_thr]
+            need_ext = sat_w[_bx_sat_mask(sat_w, cand_t[sat_w, k_init - 1].astype(np.int32))]
             if len(need_ext) > 0:
                 if stored_ids is not None:
                     rows = torch.as_tensor(need_ext, dtype=torch.long, device=stored_ids.device)
@@ -2165,7 +2146,7 @@ def _search_chunk_against_block(
         cap_per_q = max(_umax_t * 16, 2048)
         selected = _compact.rank_hits(nom_idx, pass_i, pair_t, ev_arr, bits_arr, cap_per_q, 0)
     else:
-        cap_per_q = max(max_target_seqs * 6, 512)
+        cap_per_q = len(pass_i)
         selected = _compact.rank_hits(nom_idx, pass_i, pair_q, ev_arr, bits_arr, cap_per_q, 1)
     if len(selected):
         fk = nom_idx[selected]
@@ -2339,10 +2320,10 @@ def search(
 
     n_iters = int(num_iterations)
     inc_ev_eff = default_inclusion_evalue(idx.total_aa, idx.n_targets)
-    # Strict -e / -k invariance: when n_iters > 1, Pass 1 & Pass 2 retain internal candidates at
-    # e_work = max(evalue, inc_ev_eff) and k_work = max(max_target_seqs, 500); user -e & -k apply ONLY on emission!
+    # Strict -e / -k invariance: non-swapped blastx retains internal candidates independently of user -k
+    # (k_work = max(idx.n_targets, 1)); user -e and -k apply strictly on final emission!
     e_work = max(float(evalue), 1e-3, float(inc_ev_eff)) if (n_iters > 1 and use_joint_channel) else float(evalue)
-    k_work = max(int(max_target_seqs), 500) if (n_iters > 1 and use_joint_channel) else int(max_target_seqs)
+    k_work = int(max_target_seqs) if _is_swapped_nuc_override(_nuc_area_override) else max(int(idx.n_targets), 1)
 
     def _match_bx_locus(h_item: dict, q_loci: list[dict]) -> int:
         sb_h = int(h_item.get("strand", 0))
@@ -2475,8 +2456,8 @@ def search(
 
         t_mp0 = time.perf_counter()
         W_ch = len(qd_p["win_q_idx"])
-        k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work))
         swapped = _is_swapped_nuc_override(qd_p.get("_nuc_area_override"))
+        k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work)) if swapped else _sparse_ext_cap(idx.n_targets)
         k_sp_init = k_sp_g if swapped else min(idx.n_targets, SPARSE_TOP_K)
         k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
         w_has = (np.linalg.norm(qd_p["win_pooled"], axis=2) > 1e-6).any(axis=1) if (use_dense_prefilter and use_joint_channel and W_ch > 0) else np.zeros(0, dtype=bool)
@@ -2714,8 +2695,8 @@ def search(
     def _emit_chunk(chained_all: list[list[dict]]):
         nonlocal n_hits_written
         if (isinstance(chained_all, _compact.Chains) and not keep_lines_in_mem
-                and cols == DEFAULT_OUTFMT_COLS and int(max_target_seqs) >= k_work):
-            written = chained_all.write_default(out_tsv, out_fh, float(evalue))
+                and cols == DEFAULT_OUTFMT_COLS):
+            written = chained_all.write_default(out_tsv, out_fh, float(evalue), max_targets=(int(max_target_seqs) if int(max_target_seqs) < k_work else None))
             if written is not None:
                 n_hits_written += written
                 return
@@ -2891,8 +2872,9 @@ def search(
 
                         def _run_block_outer_pass(prefix: str, chunk_ids: list[int], out_h_prefix: str, prev_by_ci_bi=None, pass2_joint_only: bool = False, skip_by_ci_bi=None, out_seed_prefix: str | None = None):
                             t_mp0 = time.perf_counter()
-                            k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work))
-                            k_sp_init = k_sp_g if _is_swapped_nuc_override(_nuc_area_override) else min(idx.n_targets, SPARSE_TOP_K)
+                            _mc_swp = _is_swapped_nuc_override(_nuc_area_override)
+                            k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work)) if _mc_swp else _sparse_ext_cap(idx.n_targets)
+                            k_sp_init = k_sp_g if _mc_swp else min(idx.n_targets, SPARSE_TOP_K)
                             k_dn_g = min(idx.n_targets, SPARSE_TOP_K)
                             _sp_g = choose_block_seed_params(idx.total_aa)
                             _max_df_g = _sp_g[4]

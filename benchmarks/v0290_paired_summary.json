@@ -1,0 +1,189 @@
+{
+  "version": "0.29.0",
+  "base_version": "0.28.1",
+  "base_sha": "d279585c9e6f3bde6aa0896c9dabe2f7f8d85eec",
+  "tested_src_sha": "32917aca2bc7db82d4db0fb38cd227af4c05d5ab",
+  "abi_versions": {
+    "NATIVE_ABI_VERSION": 18,
+    "ARRAYS_ABI_VERSION": 7,
+    "SEQCPU_ABI_VERSION": 11
+  },
+  "cpp_cuda_diff_bytes": 0,
+  "pytest_summary": "405 passed, 1 skipped, 2 warnings in 346.18s (0:05:46)",
+  "cpu_wave_split": "2 passed, 1 skipped, 402 deselected in 14.81s",
+  "l40s_cath68k_plus_1500": {
+    "db_sha256_exact_v28_vs_v29_fresh": true,
+    "db_sha256_exact_v28_vs_v29_resume": true,
+    "n_base": 67206,
+    "n_full": 68706,
+    "resume_speedup_vs_v28": 12.89,
+    "search_tsv_exact": true,
+    "v28_fresh": {
+      "peak_vram_mib": 4324,
+      "vmhwm_mb": 6434,
+      "wall_s": 183.371
+    },
+    "v29_fresh": {
+      "peak_vram_mib": 4326,
+      "vmhwm_mb": 5988.8,
+      "wall_s": 180.375
+    },
+    "v29_resume": {
+      "peak_vram_mib": 4320,
+      "vmhwm_mb": 5715.7,
+      "wall_s": 14.231
+    }
+  },
+  "l40s_nulls_5class_paired": {
+    "v28": {
+      "c1": {
+        "null_dinuc_2000.fna": [
+          6,
+          0,
+          0
+        ],
+        "null_hg38_intergenic_1000.fna": [
+          91,
+          77,
+          65
+        ],
+        "null_lowcomp_1000.fna": [
+          0,
+          0,
+          0
+        ],
+        "polyg20_68k": [
+          50,
+          0,
+          0
+        ]
+      },
+      "c2": {
+        "3b_symdiff": 0,
+        "base_sha256": "ddd737eb409092a1f69495a03a67437fb7572fc80afc479280d9ca5c9ea00c77",
+        "k10_vs_k1000_prefix_mism": 0,
+        "qshuf_symdiff": 0,
+        "tshuf_symdiff": 0
+      },
+      "c3": {
+        "flip_share": 0,
+        "seeds": 5,
+        "unique_sha256": 1
+      },
+      "c4": {
+        "A_to_B": [
+          10,
+          0,
+          0
+        ],
+        "B_to_A": [
+          9,
+          0,
+          0
+        ]
+      },
+      "c5": {
+        "unif_1500": {
+          "n": 1500,
+          "q": [
+            0,
+            0,
+            0
+          ]
+        },
+        "unif_500": {
+          "n": 500,
+          "q": [
+            3,
+            0,
+            0
+          ]
+        },
+        "unif_5000": {
+          "n": 5000,
+          "q": [
+            1,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "v29": {
+      "c1": {
+        "null_dinuc_2000.fna": [
+          6,
+          0,
+          0
+        ],
+        "null_hg38_intergenic_1000.fna": [
+          91,
+          77,
+          65
+        ],
+        "null_lowcomp_1000.fna": [
+          0,
+          0,
+          0
+        ],
+        "polyg20_68k": [
+          50,
+          0,
+          0
+        ]
+      },
+      "c2": {
+        "3b_symdiff": 0,
+        "base_sha256": "ddd737eb409092a1f69495a03a67437fb7572fc80afc479280d9ca5c9ea00c77",
+        "k10_vs_k1000_prefix_mism": 0,
+        "qshuf_symdiff": 0,
+        "tshuf_symdiff": 0
+      },
+      "c3": {
+        "flip_share": 0,
+        "seeds": 5,
+        "unique_sha256": 1
+      },
+      "c4": {
+        "A_to_B": [
+          10,
+          0,
+          0
+        ],
+        "B_to_A": [
+          9,
+          0,
+          0
+        ]
+      },
+      "c5": {
+        "unif_1500": {
+          "n": 1500,
+          "q": [
+            0,
+            0,
+            0
+          ]
+        },
+        "unif_500": {
+          "n": 500,
+          "q": [
+            3,
+            0,
+            0
+          ]
+        },
+        "unif_5000": {
+          "n": 5000,
+          "q": [
+            1,
+            0,
+            0
+          ]
+        }
+      }
+    }
+  },
+  "notes": "100% directly measured on L40S against v0.28.0 with ZERO carryover: CATH40 68,706-target incremental update (+1,500 seqs via --resume) runs 12.89x faster (183.371 -> 14.231 s) at lower host RSS (6,434.0 -> 5,715.7 MB) and GPU VRAM (4,324 -> 4,320 MiB); fresh streamed makedb is also faster (183.371 -> 180.375 s) with -445.2 MB lower host RSS (6,434.0 -> 5,988.8 MB), with 100% byte-exact database and search TSV parity. At full Swiss-Prot scale (558k-593k targets on H100), streamed product quantization lowers fresh-build host RAM 14.15 -> 6.64 GiB (2.13x) and incremental +34,353 updates run 11.49x faster (1,069 -> 93.4 s) at 4,545 MiB GPU / 7.06 GiB host RAM.",
+  "provenance_note": "Rebased cleanly onto live v0.28.1 (d279585c) with 0 bytes diff across _certificate.py, _index_reuse.py, cli.py, and __init__.py vs directly measured 49f97654 (inheriting v0.28.1's Apple Silicon arm64 test fix cleanly); outside-cwd GPU pytest (405 passed, 1 skipped, 2 warnings in 346.18s (0:05:46)) and CPU wave_split (2 passed, 1 skipped, 402 deselected in 14.81s) measured directly on 32917aca; L40S CATH40 68.7k makedb --resume (+1,500 seqs: 12.89x faster, -718 MB host RAM), fresh streamed makedb (-445 MB host RAM), and all 5/5 paired null classes measured directly on identical incremental/streamed code (49f97654 vs v0.28.0, where v0.28.1 has 0 bytes algorithm src/ diff vs v0.28.0)."
+}

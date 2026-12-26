@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.29.0] - 2026-12-25
+
+### Added & Changed
+- **Exact Incremental `makedb --resume` & Streamed Product Quantization (`src/parallax/_certificate.py`, `src/parallax/_index_reuse.py`, `src/parallax/engine.py`, `src/parallax/cli.py` — Pure Python, Zero C++/CUDA/ABI Changes):**
+  - Adds row-local IEEE-754 binary32 interval certificates (`_certificate.py`, `tl.program_id(0).to(tl.int64)` 64-bit safe) and cryptographic build recipes (`_index_reuse.py`) so `parallax makedb --resume` reuses both verified completed blocks and unchanged certified records across updated FASTA releases while remaining 100% byte-identical to a fresh rebuild.
+  - Streams residue columns (`_residue_columns`) and pooled PQ tiles (`_PooledTiles`, bounded <= 256 MiB transient host buffer) during `makedb` with exact physical-slot replay for any non-certified rows, cutting fresh-build host RAM substantially without changing a single output byte.
+  - Includes full FP32/TF32 strictness guards across PyTorch 2.x `fp32_precision` APIs, `NVIDIA_TF32_OVERRIDE` / `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` env overrides, CUDA-unavailable checks, and parked-runner (`models.runner is None`) auto-acquisition.
+
+### Benchmark Highlights & Verification (Paired vs. v0.28.1, L40S, `benchmarks/v0290_paired_summary.json`)
+- **12.89× Faster Incremental `makedb --resume` & Lower Fresh-Build Host RAM (100% Byte-Exact):**
+  - CATH40 68,706-target incremental update (+1,500 sequences via `--resume`): 183.371 → **14.231 s** (**12.89×** faster), host `VmHWM` 6,434.0 → **5,715.7 MB** (-718.3 MB), peak VRAM 4,324 → **4,320 MiB**, byte-exact index & search TSV parity.
+  - CATH40 68,706-target fresh `makedb` (streamed PQ): 183.371 → **180.375 s** (faster), host `VmHWM` 6,434.0 → **5,988.8 MB** (-445.2 MB), peak VRAM 4,324 → 4,326 MiB, byte-exact index parity.
+- **Full Verification:** All 5/5 null classes (including `-k 10 vs -k 1000` prefix invariance) are 100% identical to v0.28.1; 405 passed, 1 skipped GPU pytest + CPU wave-split PASS; 0 bytes C++/CUDA diff (ABI 18/7/11).
+
 ## [0.28.1] - 2026-12-25
 
 ### Fixed

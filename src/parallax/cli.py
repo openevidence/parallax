@@ -166,7 +166,7 @@ def main(argv: list[str] | None = None):
     p_db.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
     p_db.add_argument("--block-aa", type=int, default=DEFAULT_BLOCK_AA_LIMIT, help="Residues per mmap DB block")
     p_db.add_argument("--fast", action="store_true", help="Build a lightweight sequence-only CPU index (~220 MB for Swiss-Prot, zero neural encoder)")
-    p_db.add_argument("--resume", action="store_true", help="Skip verified completed blocks in an existing index directory")
+    p_db.add_argument("--resume", action="store_true", help="Reuse verified completed blocks and unchanged certified records in an existing index directory")
     p_db.add_argument("-q", "--quiet", action="store_true")
 
     # blastx

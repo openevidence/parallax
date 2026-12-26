@@ -409,7 +409,7 @@ class Chains:
                         's_qstart': q0, 's_qend': q1})
         return out
 
-    def write_default(self, path, handle, threshold):
+    def write_default(self, path, handle, threshold, max_targets=None):
         """Reuse the default TSV writer with forward, zero-based coordinates."""
         import os
         import stat
@@ -436,6 +436,19 @@ class Chains:
             sub = i[ix]
             names = np.array([self.block.names[t] for t in self.rows[sub, 0].tolist()], dtype=object)
             i[ix] = sub[np.lexsort((names, -bits[sub], e[sub], q[sub]))]
+        if max_targets is not None and max_targets > 0:
+            qi_s = q[i]
+            ti_s = self.rows[i, 0]
+            # Preserve all HSPs of the first max_targets distinct targets per query in exact sorted order
+            keys = (qi_s.astype(np.uint64) << np.uint64(32)) | ti_s.astype(np.uint64)
+            _, first_idx, inv = np.unique(keys, return_index=True, return_inverse=True)
+            ord_t = np.argsort(first_idx, kind="stable")
+            q_first = qi_s[first_idx[ord_t]]
+            keep_t = np.zeros(len(first_idx), dtype=bool)
+            keep_t[ord_t[_within(q_first, int(max_targets))]] = True
+            i = i[keep_t[inv]]
+            if not len(i):
+                return 0
         r = self.rows[i]
         tb = r[:, 6:].copy()
         rev = r[:, 1] & 1

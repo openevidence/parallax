@@ -48,7 +48,7 @@ from ._host_arrays import (
     compute_pair_areas_batch_numba, score_survivors_batch_numba,
 )
 from .engine import (
-    _apply_multiblock_adaptive_extension, _bind_dp_confidence,
+    _apply_multiblock_adaptive_extension, _bind_dp_confidence, _sparse_ext_cap,
     ParallaxIndex,
     _get_ban_masks, ParallaxModels, ParallaxBlock, index, search,
     iter_sequence_chunks as iter_sequence_chunks, _sequence_chunks, read_sequences, _open_text_out,
@@ -182,6 +182,7 @@ def _blastp_chunk_against_block(
     pass2_joint_only: bool = False,
     skip_keys: np.ndarray | None = None,
     requests=None,
+    k_prune: int | None = None,
 ):
     Nq = len(q_names)
     win_q_idx = np.nonzero(q_aa_lens >= 3)[0].astype(np.int32)
@@ -199,8 +200,8 @@ def _blastp_chunk_against_block(
     t1 = time.perf_counter()
     _fm_raw = getattr(models, "fold_manifold", None)
     fm = _fm_raw if (use_joint_channel and use_dense_prefilter and _fm_raw is not None and _fm_raw.supports_block(blk)) else None
-    k_init = SPARSE_TOP_K
-    k_cap = min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs))
+    k_init = min(blk.n_targets, SPARSE_TOP_K)
+    k_cap = _sparse_ext_cap(blk.n_targets)
     # Native stride-1 protein DP (3x fewer cells than stride-3; exact fp32 rescore above 480 nats!)
     cpu_arrs = {
         "q_offsets": s_offsets, "q_aa": q_aa_flat, "q_3di": q_3di_flat,
@@ -290,20 +291,23 @@ def _blastp_chunk_against_block(
             pair_q = win_q_idx[w_ids].astype(np.int32)
             pair_t = cand_t[valid_m].astype(np.int32)
             if k_cap > k_init and cand_t.shape[1] >= k_init:
-                sat_w = np.nonzero(cand_t[:, k_init - 1] >= 0)[0]
-                if len(sat_w) > 0:
-                    lt = cand_t[sat_w, k_init - 1].astype(np.int32); lq = win_q_idx[sat_w].astype(np.int32)
-                    lse, lsj = _score_p(lq, lt, np.zeros_like(lt), q_aa_lens[lq], False)
+                cal_e, cal_j, _, _, bonf = calibration()
+                ext_thr_bp = min(evalue, 1e-3)
+                def _bp_sat_mask(w_rows, b_tids):
+                    lq = win_q_idx[w_rows].astype(np.int32)
+                    lse, lsj = _score_p(lq, b_tids, np.zeros_like(b_tids), q_aa_lens[lq], False)
                     t_accum["n_dp_pairs"] += len(lq)
-                    cal_e, cal_j, _, _, bonf = calibration()
-                    ltau = q_tau[lq]
-                    linv = 1.0 / np.sqrt(np.maximum(1.0, ltau))
-                    lae = compute_pair_areas_batch_numba(lq, lt, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True)
+                    linv = 1.0 / np.sqrt(np.maximum(1.0, q_tau[lq]))
+                    lae = compute_pair_areas_batch_numba(lq, b_tids, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True)
                     lev = clamped_exp_evalue(bonf * cal_e.K0 * lae, (cal_e.lam0 * linv) * lse)
                     if use_joint_channel:
-                        laj = compute_pair_areas_batch_numba(lq, lt, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True)
+                        laj = compute_pair_areas_batch_numba(lq, b_tids, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True)
                         lev = np.minimum(lev, clamped_exp_evalue(bonf * cal_j.K0 * laj, (cal_j.lam0 * linv) * lsj))
-                    need_ext = sat_w[lev <= min(evalue, 1e-3)]
+                    return lev <= ext_thr_bp
+
+                sat_w = np.nonzero(cand_t[:, k_init - 1] >= 0)[0]
+                if len(sat_w) > 0:
+                    need_ext = sat_w[_bp_sat_mask(sat_w, cand_t[sat_w, k_init - 1].astype(np.int32))]
                     if len(need_ext) > 0:
                         if stored_ids is not None:
                             rows = torch.as_tensor(need_ext, dtype=torch.long, device=stored_ids.device)
@@ -326,7 +330,7 @@ def _blastp_chunk_against_block(
                 valid_f = wn > 1e-6
                 if valid_f.any():
                     vf = np.nonzero(valid_f)[0]
-                    k_dense = min(blk.n_targets, max(SPARSE_TOP_K, min(256, max_target_seqs // 2)))
+                    k_dense = min(blk.n_targets, 2 * SPARSE_TOP_K)
                     if fm is not None:
                         top_idx = fm.dense_topk_blastp(q_pooled[vf], blk, k_dense, device=dev)
                     else:
@@ -651,15 +655,16 @@ def _blastp_chunk_against_block(
 
         # Exact monotone branch-and-bound top-K Layer-3 wave pruning (ev_final >= ev_l2_min always -> 100% bit-exact!).
         # Note: ONLY active on single-block indexes (on multi-block, global top-K merge happens across blocks!).
+        _k_l3 = int(k_prune) if (k_prune is not None and k_prune > 0) else 0
         if (
             use_layer3_rev
             and ev_l2_min is not None
             and len(idx.blocks) == 1
-            and max_target_seqs > 0
-            and len(nom_idx) >= max_target_seqs + 16384
+            and _k_l3 > 0
+            and len(nom_idx) >= _k_l3 + 16384
         ):
             from ._host_arrays import partition_bounds
-            parts = partition_bounds(s_pq, ev_l2_min, Nq, max_target_seqs)
+            parts = partition_bounds(s_pq, ev_l2_min, Nq, _k_l3)
         else:
             parts = None
         # Keep the *global* split above. Even a short query may be ordered
@@ -694,7 +699,7 @@ def _blastp_chunk_against_block(
             if tail is not None and len(tail):
                 # No query has more than K rows in the first wave. Its
                 # largest E is the K-th hit exactly when all K passed.
-                full = np.bincount(s_pq[first], minlength=Nq) >= max_target_seqs
+                full = np.bincount(s_pq[first], minlength=Nq) >= _k_l3
                 bound = np.zeros(Nq, np.float64)
                 np.maximum.at(bound, s_pq[first], ev)
                 cap = np.where(full & (bound <= evalue), bound, float(evalue))
@@ -935,11 +940,10 @@ def blastp(
 
             n_iters = int(num_iterations)
             inc_ev_eff = default_inclusion_evalue(idx.total_aa, idx.n_targets)
-            # Strict -e / -k invariance: when n_iters > 1, Pass 1 retains internal candidates at
-            # e_work = max(evalue, inc_ev_eff) and k_work = max(max_target_seqs, 500) so seed selection,
-            # profiles, floors, and every shared hit's E-value are 100% independent of -e and -k!
+            # Strict -e / -k invariance: retain internal candidates independently of user -k
+            # (k_work = max(idx.n_targets, 1)); user -e and -k apply strictly on final emission!
             e_work = max(float(evalue), 1e-3, float(inc_ev_eff)) if (n_iters > 1 and use_joint_channel and q_3di_prof is not None) else float(evalue)
-            k_work = max(int(max_target_seqs), 500) if (n_iters > 1 and use_joint_channel and q_3di_prof is not None) else int(max_target_seqs)
+            k_work = max(int(idx.n_targets), 1)
             multi_block = len(idx.blocks) > 1
             all_nm_full = tuple(b.names for b in idx.blocks)
             dense_cache_p1: dict[int, tuple[np.ndarray, np.ndarray]] = {}
@@ -949,7 +953,7 @@ def blastp(
 
             def _exec_bp_pass(
                 p_names, p_lens, p_off, p_aa, p_3di, p_al_j, p_al_p, p_al_z, p_bias,
-                p_pooled, p_gpu, p_prof, p_sub_info, prev_by_bi=None, dense_by_bi=None, save_dense: bool = False, pass2_joint_only: bool = False, skip_by_bi=None,
+                p_pooled, p_gpu, p_prof, p_sub_info, prev_by_bi=None, dense_by_bi=None, save_dense: bool = False, pass2_joint_only: bool = False, skip_by_bi=None, k_prune: int | None = None,
             ):
                 p_parts = []
                 if not multi_block:
@@ -970,6 +974,7 @@ def blastp(
                         dense_out_cache=d_out,
                         pass2_joint_only=pass2_joint_only,
                         skip_keys=(skip_by_bi.get(0) if skip_by_bi is not None else None), requests=requests,
+                        k_prune=k_prune,
                     )
                     if save_dense and d_out:
                         dense_cache_p1[0] = d_out[0]
@@ -982,8 +987,8 @@ def blastp(
                     win_q_off = np.zeros(W_bp, dtype=np.int32)
                     win_q_len = p_lens[win_q_idx].astype(np.int32)
                     k_sp_init = min(idx.n_targets, SPARSE_TOP_K)
-                    k_sp_g = min(idx.n_targets, max(SPARSE_TOP_K, k_work))
-                    k_dn_g = min(idx.n_targets, max(SPARSE_TOP_K, min(256, k_work // 2)))
+                    k_sp_g = _sparse_ext_cap(idx.n_targets)
+                    k_dn_g = min(idx.n_targets, 2 * SPARSE_TOP_K)
                     vf = np.nonzero(np.linalg.norm(p_pooled, axis=1) > 1e-6)[0] if (dense_by_bi is None and use_dense_prefilter and use_joint_channel and p_pooled is not None and len(p_pooled) > 0) else np.empty(0, dtype=np.int64)
                     has_sw = bool(dense_by_bi is None and use_dense_prefilter and use_joint_channel and getattr(models, "fold_manifold", None) is not None and p_sub_info is not None and len(p_sub_info.get("sub_pooled", ())) > 0)
                     if has_sw:
@@ -1169,6 +1174,7 @@ def blastp(
             pass1_res = _exec_bp_pass(
                 q_names, q_aa_lens, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
                 q_pooled, q_gpu, q_3di_prof, sub_info_bp, save_dense=(n_iters > 1),
+                k_prune=(int(max_target_seqs) if n_iters == 1 else None),
             )
             sorted_names = False
             if pass1_res is not None:
@@ -1281,6 +1287,7 @@ def blastp(
                             save_dense=False,
                             pass2_joint_only=True,
                             skip_by_bi=prof_round.get("skip_keys_by_bi"),
+                            k_prune=None,
                         )
                         del act_gpu, act_dense_by_bi, act_aa, act_3di, act_prof
                         del act_al_j, act_al_p, act_al_z, act_bias, act_pooled

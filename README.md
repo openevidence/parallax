@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.25.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.25.0)
+[![Release](https://img.shields.io/badge/release-v0.25.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.25.1)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,28 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.25.0
+## What's New in v0.25.1
+
+- **Exact `-k` (`--max-target-seqs`) Prefix Invariance for `blastp` and `blastx` (Zero New Constants):** Decouples dense retrieval (2 × SPARSE_TOP_K), saturated sparse adaptive extension (4 × SPARSE_TOP_K), Pass-2 Layer-3 pruning, and non-swapped `blastx` pre-chaining caps from `-k`, applying `-k` strictly on final emission after exact `(evalue, -bitscore, sseqid)` tie sorting. (Swapped `tblastn` / `tblastx` paths are not yet `-k`-prefix-invariant.)
+- **Zero `-k` Top-10 or Prefix Drift on `blastp` and `blastx` (26/26 Pairs):** Across k = 10, 50, 128, 500, 1000, and 2000 (`-n 1` and `-n 2`, 1-block and 3-block, 5k, CATH40, and Swiss-Prot 1k), `-k k1` is the exact k1-target prefix of `-k k2` (0 mismatched queries, 0 top-10 symdiff, 0.0 bitscore drift vs. up to 251 symdiff on `-n 1` and 24 symdiff / 1.1 bits on `-n 2` in v0.25.0).
+- **H100 3× Alternating Parity & Honest Tradeoffs:** At default `-k 500`, every H100 suite equals or improves accuracy and hits (10k × 558k: 37.4353 → **37.3208 s**, +3,419 hits; SCOPe40 SF 0.64123 → **0.64145**, 2.1145 → **2.0930 s**; CATH40 `blastp` SF 0.61145 → **0.61157**). At `-k 1000`, SCOPe40 SF rises 0.64033 → **0.64074**, while dense non-disjoint CATH40 shifts -0.056 pp (`blastp`) / -0.131 pp (5% fs) at identical F1@1e-3 because candidate admission no longer scales with `-k`; *Sulfolobus* / *M. pneumoniae* CDS add ~6% wall time from unpruned window tracebacks before chaining.
+- **Full Verification:** All 5 null classes are 100% identical to v0.25.0; 300 passed, 1 skipped GPU pytest (including CPU wave-split); pure Python (0 bytes C++/CUDA change; ABI 17/6/10).
+
+### v0.25.1 Paired `-k` Invariance & H100 3× Alternating Summary (vs. v0.25.0)
+
+| Benchmark | v0.25.0 | v0.25.1 | Notes |
+|---|---:|---:|---|
+| 5k `blastp -n 1` k10 vs k1000 top-10 symdiff (L40S) | 251 | 0 | 74 → 0 mismatched queries |
+| 5k `blastp -n 2` k10 vs k1000 top-10 symdiff (L40S) | 24 | 0 | 6 → 0 bitscore drifts (max 1.1 → 0.0 bits) |
+| CATH40 `blastp` k10 vs k2000 top-10 symdiff (L40S) | 13 | 0 | 2 → 0 bitscore drifts (max 0.8 → 0.0 bits) |
+| Swiss-Prot 1k k10 vs k2000 top-10 symdiff (L40S) | 17 | 0 | 3 → 0 mismatched queries |
+| 10k × 558k `blastp -n 2` wall (H100 3× alt) | 37.4353 s | 37.3208 s | +3,419 hits, identical VRAM (9.49 / 10.31 GB) |
+| SCOPe40 `blastp` SF AUC1 (-k 500, H100 3× alt) | 0.64123 | 0.64145 | 2.1145 → 2.0930 s, F1@1e-3 0.92480 == 0.92480 |
+| CATH40 `blastp` SF AUC1 (-k 500, H100 3× alt) | 0.61145 | 0.61157 | F1@1e-3 0.92461 == 0.92461 |
+| CATH40 5% fs SF AUC1 (-k 500, H100 3× alt) | 0.51678 | 0.51684 | F1@1e-3 0.87541 == 0.87541 |
+| *Sulfolobus* CDS wall (H100 3× alt) | 42.0090 s | 44.5829 s | +518 pairs@1e-3 (460,268 → 460,786) |
+
+### Highlights from v0.25.0
 
 - **Zero-Spill Globally Canonical Multi-Block `makedb` (`_canonical_index.py`):** Streams FASTAs with a two-pass byte-offset indexer (~32 B/seq; 256-bucket radix for `.gz`/streams) so fresh multi-block `.pxdb` indexes land already sorted in canonical order (0 B `$TMPDIR` scratch spill, eliminating ~18.85 GB temp writes at 10M targets).
 - **Demand-Driven Tight-VRAM Runner Parking (`ParallaxModels.park_runner`):** When a caller-held `ParallaxModels` hits tight GPU memory during a multi-block sweep (or CUDA OOM on block upload), PARALLAX transiently parks encoder weights and reloads lazily on the next encode—0 parks on repeated single-block calls.
@@ -352,7 +373,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.25.0},
+  version = {0.25.1},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

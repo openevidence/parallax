@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.25.1] - 2026-12-25
+
+### Added & Changed
+- **Exact `-k` (`--max-target-seqs`) Prefix Invariance for `blastp` and `blastx` (`src/parallax/modes.py`, `src/parallax/engine.py`, `src/parallax/_compact.py` — Pure Python, Zero New Constants, Zero C++/CUDA/ABI Changes):**
+  - Decouples dense retrieval (2 × SPARSE_TOP_K), saturated sparse adaptive extension (4 × SPARSE_TOP_K), and internal Pass-1 / Pass-2 survivor retention from `-k` (`k_work = max(idx.n_targets, 1)`, removing the ad-hoc 500 floor, `min(256, max_target_seqs // 2)` coupling, Pass-2 raw-E-value `k_prune` before `guarantor_floor` clamping, and non-swapped `blastx` pre-chaining window caps).
+  - Keeps monotone Layer-3 branch-and-bound pruning on single-pass `blastp -n 1` and applies `-k` strictly on final emission inside `_compact.Chains.write_default()` after exact `(evalue, -bitscore, sseqid)` tie sorting. (Swapped `tblastn` / `tblastx` paths are not yet `-k`-prefix-invariant.)
+
+### Benchmark Highlights & Honest Tradeoffs (Paired vs. v0.25.0, `benchmarks/v0251_paired_summary.json`)
+- **Exact `-k` Prefix Invariance for `blastp` and `blastx` (26/26 Pairs):** Across k = 10, 50, 128, 500, 1000, and 2000 on `blastp` and `blastx` (`-n 1` and `-n 2`, 1-block and 3-block, 5k, CATH40, and Swiss-Prot 1k), `-k k1` is the exact k1-target prefix of `-k k2` (0 mismatched queries, 0 top-10 symdiff, 0.0 bitscore drift vs. up to 251 symdiff on `-n 1`, 24 symdiff / 1.1 bits on `-n 2`, 13 on CATH40, and 17 on Swiss-Prot in v0.25.0).
+- **H100 3× Alternating Parity, `-k 1000` Tradeoff & Verification:** At default `-k 500`, all 11 H100 paired suites equal or beat v0.25.0 in accuracy and hits (10k × 558k: 37.4353 → 37.3208 s, +3,419 hits; SCOPe40: SF 0.64123 → 0.64145, 2.1145 → 2.0930 s; CATH40 `blastp`: SF 0.61145 → 0.61157; CATH40 5% fs: SF 0.51678 → 0.51684; *Sulfolobus* / *M. pneumoniae* CDS: +518 / +144 pairs@1e-3, 42.0090 → 44.5829 s / 16.4293 → 17.3833 s from unpruned window tracebacks before chaining). At `-k 1000`, SCOPe40 SF rises 0.64033 → 0.64074 (+0.041 pp) while dense non-disjoint CATH40 shifts -0.056 pp (`blastp`: 0.61233 → 0.61177) and -0.131 pp (5% fs: 0.51933 → 0.51802) at identical F1@1e-3 because saturated queries no longer expand their candidate pool with `-k`. All 5 null classes are 100% identical; 300 passed, 1 skipped GPU pytest (including CPU wave-split); 0 bytes C++/CUDA diff (ABI 17/6/10).
+
 ## [0.25.0] - 2026-12-25
 
 ### Added & Changed

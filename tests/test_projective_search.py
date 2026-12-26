@@ -222,9 +222,9 @@ def test_composition_uses_exact_reachable_band_rows(stride):
 
 def test_legacy_cal_dict_rejected_and_joint_abi(tmp_path):
     """Fix 4 regression: legacy v0.18.0 cal dict without method tag MUST raise ValueError; ABI == 10."""
-    assert fc.SEQCPU_ABI_VERSION == 10
+    assert fc.SEQCPU_ABI_VERSION == 11
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == 10
+    assert int(lib.parallax_seqcpu_abi_version()) == 11
     bundled = fc.load_bundled_fast_cal()
     assert bundled.get("method") == fc.FAST_CAL_METHOD
     legacy_cal = {

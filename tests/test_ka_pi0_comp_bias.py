@@ -35,7 +35,7 @@ def test_ka_stationary_equilibrium_of_mat3di_nats():
     lhs = np.exp(lam0 * m64) @ pi0
     assert np.allclose(lhs, np.ones(20), atol=1e-6)
     # Seven projections on the sequence-only engine.
-    assert fast_cpu.FAST_N_SHAPES == 7 and fast_cpu.SEQCPU_ABI_VERSION == 10
+    assert fast_cpu.FAST_N_SHAPES == 7 and fast_cpu.SEQCPU_ABI_VERSION == 11
 
 
 def test_multiblock_t_bias_exact_equality_on_heterogeneous_blocks():

@@ -3,7 +3,7 @@
 - Imports strictly Python stdlib + numpy + ctypes (zero torch, transformers, or numba).
 - Reuses `t_aa.npy` directly from any full ProstT5 `.pxdb` index with zero rebuild, or builds
   lightweight `aa_only` `.pxdb` indexes (~1.08 B/res, ~220 MB for Swiss-Prot in seconds).
-- Portable native engine (sequence ABI v10; no external model weights).
+- Portable native engine (sequence ABI v11; no external model weights).
   Sequence inputs nominate placements, never labels. A first alignment pass
   infers a search representative; every final trace uses the original letters.
 - Bounded query chunks, overlapping DNA windows, and global target ranking
@@ -18,6 +18,7 @@ import gzip
 import hashlib
 import json
 import math
+import mmap
 import os
 import secrets
 import shutil
@@ -33,7 +34,7 @@ import numpy as np
 
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 10
+SEQCPU_ABI_VERSION = 11
 FAST_CAL_METHOD = "sequence_b62_joint_renewal"
 FAST_GO = 11
 FAST_GE = 1
@@ -131,6 +132,7 @@ FAST_WIN_NT = 12_000
 FAST_STRIDE_NT = 9_000
 FAST_DEFAULT_CHUNK_NT = 5_000_000
 FAST_DEFAULT_CHUNK_AA = 1_666_666
+_TRACE_FIELDS = 10  # int32 columns in the native alignment result
 
 _DEFAULT_OUTFMT = [
     "qseqid", "sseqid", "pident", "length", "mismatch", "gapopen",
@@ -779,20 +781,143 @@ def _window_spans(L: int, win: int, stride: int) -> list[tuple[int, int]]:
     return spans
 
 
+class _Labels(NamedTuple):
+    offsets: np.ndarray
+    raw: np.ndarray
+
+    def at(self, i):
+        return self.raw[self.offsets[i] : self.offsets[i + 1] - 1].tobytes().decode()
+
+
+class _TargetBlocks:
+    """Read-only maps of every block. Pages leave the resident set once a scan or gather is done."""
+
+    def __init__(self):
+        self.parts = []
+        self.names = []
+        self.maps = []
+
+    def add(self, a, b, path):
+        name = path / "names.txt"
+        raw = name.read_bytes()
+        text = raw.decode()
+        if (text and not text.endswith("\n")) or any(
+            c in text for c in "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+        ):
+            cuts, data = _label_buffer(text.splitlines())
+        else:
+            cuts = np.r_[0, np.flatnonzero(np.frombuffer(raw, np.uint8) == 10) + 1].astype(np.int64)
+            data = np.memmap(name, np.uint8, "r") if raw else np.empty(0, np.uint8)
+        if len(cuts) != b - a + 1 or len(data) != cuts[-1]:
+            raise ValueError("Inconsistent sequence index")
+        off, aa = (np.load(path / f, mmap_mode="r") for f in ("t_offsets.npy", "t_aa.npy"))
+        self.maps.append([m for m in (off, aa, data) if isinstance(m, np.memmap)])
+        self.names.append(_Labels(cuts, np.asarray(data)))
+        self.parts.append((a, b, off, aa))
+
+    def drop(self, i):
+        if hasattr(mmap, "MADV_DONTNEED"):
+            for m in self.maps[i]:
+                if len(m):
+                    m._mmap.madvise(mmap.MADV_DONTNEED)
+
+    def take(self, lib, rows):
+        if rows is None:
+            return self.names[0]
+        lengths = np.empty(len(rows), np.int64)
+        for i, (a, b, _, _) in enumerate(self.parts):
+            left, right = np.searchsorted(rows, [a, b])
+            ids = rows[left:right] - a
+            src = self.names[i].offsets
+            lengths[left:right] = src[ids + 1] - src[ids]
+        return _Labels(*self.read(lib, lengths, rows, labels=True))
+
+    def __len__(self):
+        return len(self.parts)
+
+    def __getitem__(self, i):
+        return self.parts[i]
+
+    def read(self, lib, lengths, rows, labels=False):
+        """Gather sorted, distinct row numbers, one resident block at a time."""
+        rows = np.ascontiguousarray(rows, dtype=np.int32)
+        off = np.r_[0, np.cumsum(lengths if labels else lengths[rows], dtype=np.int64)]
+        aa = np.empty(off[-1], np.uint8)
+        if not len(aa):
+            return off, aa
+        for i, (a, b, src, seq) in enumerate(self.parts):
+            left, right = np.searchsorted(rows, [a, b])
+            if right > left:
+                if labels:
+                    src, seq = self.names[i]
+                lib.fast_cpu_gather_targets(
+                    right - left, a, _ptr(rows[left:]), _ptr(src), _ptr(seq), _ptr(off[left:]), _ptr(aa)
+                )
+                self.drop(i)
+        return off, aa
+
+    def gather(self, lib, lengths, targets):
+        if len(self.parts) == 1:
+            _, _, off, aa = self.parts[0]
+            return targets, off, aa, None
+        ids, inverse = np.unique(targets, return_inverse=True)
+        off, aa = self.read(lib, lengths, ids)
+        return inverse.astype(np.int32), off, aa, ids
+
+
+def _resolve_ties(lib, blocks, code, lengths, order):
+    """Compare bytes, never just hashes. Keep a whole collision group together."""
+    same = code[order[1:]] == code[order[:-1]]
+    if not same.any():
+        return None, None
+    copies = np.ones(len(order), np.int32)
+    previous = np.empty(len(order), np.int32)
+    starts = np.array([part[0] for part in blocks.parts], np.int32)
+    for a, b, *_ in blocks.parts:
+        previous[a:b] = np.arange(b - a, dtype=np.int32)
+    # Include only non-singleton hash buckets. Limit the working set by
+    # the number of residues gathered, rather than the global atlas size.
+    ranked = np.flatnonzero(np.r_[False, same] | np.r_[same, False])
+    mass = np.cumsum(lengths[order[ranked]], dtype=np.int64)
+    first = 0
+    while first < len(ranked):
+        high = (mass[first - 1] if first else 0) + FAST_DEFAULT_CHUNK_NT
+        last = max(first + 1, int(np.searchsorted(mass, high, side='right')))
+        while last < len(ranked) and same[ranked[last] - 1]:
+            last += 1
+        ranks = ranked[first:last]
+        # The comparison code expects local rows, and cyclic predecessors
+        # relative to each physical block. Translate both directions exactly.
+        ids = np.sort(order[ranks].astype(np.int32))
+        # IDs are in file order. Stable sorting here (only the non-singleton
+        # codes) restores global stable order even for identical labels.
+        local = np.argsort(code[ids], kind="stable").astype(np.int64, copy=False)
+        offsets, payload = blocks.read(lib, lengths, ids)
+        addresses = payload.ctypes.data + offsets[:-1].astype(np.uintp)
+        owner = np.searchsorted(starts, ids, side="right") - 1
+        base = np.searchsorted(ids, starts)[owner].astype(np.int32)
+        count, prev = np.ones(len(ids), np.int32), np.empty(len(ids), np.int32)
+        args = (code[ids], addresses, lengths[ids], local, count, *blocks.take(lib, ids), base, prev)
+        lib.fast_cpu_copy_groups(len(ids), *map(_ptr, args))
+        copies[ranks] = count
+        previous[ids] = ids[prev + base] - starts[owner]
+        order[ranks] = ids[local]
+        first = last
+    return copies, previous
+
+
 def _catalog(idx, lib):
-    if hasattr(idx, "_catalog"):
+    if hasattr(idx, '_catalog'):
         return idx._catalog
     size = idx.total_targets
     code = np.empty(size, np.uint64)
     lengths = np.empty(size, np.int64)
-    blocks = []
-    names = []
+    blocks = _TargetBlocks()
     first = 0
     for bd in idx.block_dirs:
-        off = np.load(bd / "t_offsets.npy", mmap_mode="r")
-        aa = np.load(bd / "t_aa.npy", mmap_mode="r")
-        labels = (bd / "names.txt").read_text().splitlines()
-        last = first + len(labels)
+        off = np.load(bd / 't_offsets.npy', mmap_mode='r')
+        aa = np.load(bd / 't_aa.npy', mmap_mode='r')
+        last = first + off.size - 1
         if (
             off.dtype != np.int64
             or aa.dtype != np.uint8
@@ -801,49 +926,40 @@ def _catalog(idx, lib):
             or not off.flags.c_contiguous
             or not aa.flags.c_contiguous
             or last > size
-            or len(off) != len(labels) + 1
+            or not len(off)
             or off[0] != 0
             or off[-1] != len(aa)
         ):
-            raise ValueError("Inconsistent sequence index")
+            raise ValueError('Inconsistent sequence index')
         lengths[first:last] = np.diff(off)
         if np.any(lengths[first:last] < 0) or np.any(lengths[first:last] > np.iinfo(np.int32).max):
-            raise ValueError("Invalid target lengths in sequence index")
-        lib.fast_cpu_tie_codes(len(labels), _ptr(off), _ptr(aa), _ptr(code[first:last]))
-        blocks.append((first, last, off, aa))
-        names.extend(labels)
+            raise ValueError('Invalid target lengths in sequence index')
+        lib.fast_cpu_tie_codes(last - first, _ptr(off), _ptr(aa), _ptr(code[first:last]))
+        del aa, off
+        blocks.add(first, last, bd)
+        blocks.drop(len(blocks) - 1)
         first = last
     if first != size:
-        raise ValueError("Sequence index target count does not match manifest")
-    order = np.argsort(code, kind='stable').astype(np.int64, copy=False)
-    same = code[order[1:]] == code[order[:-1]]
-    copies = None
-    previous = None
-    if same.any():
-        addresses = np.empty(size, np.uintp)
-        base = np.empty(size, np.int32)
-        previous = np.empty(size, np.int32)
-        for a, b, offset, aa in blocks:
-            addresses[a:b] = aa.ctypes.data + offset[:-1]
-            base[a:b] = a
-            previous[a:b] = np.arange(b - a, dtype=np.int32)
-        copies = np.ones(size, np.int32)
-        idx._labels = _label_buffer(names)
-        lib.fast_cpu_copy_groups(
-            size, *map(_ptr, (code, addresses, lengths, order, copies, *idx._labels, base, previous))
-        )
-    idx._copies = copies
-    idx._previous = previous
+        raise ValueError('Sequence index target count does not match manifest')
+    order = np.argsort(code).astype(np.int64, copy=False)
+    idx._copies, idx._previous = _resolve_ties(lib, blocks, code, lengths, order)
     tie = np.empty(size, np.uint32)
     tie[order] = np.arange(size, dtype=np.uint32)
-    del order, code, same
+    del order, code
 
     # Make the mean of the peer length evidence exactly one over the same
     # physical targets, independently of query chunking and database blocks.
-    values, counts = np.unique(lengths, return_counts=True)
+    # A dense histogram costs less than another copy of the lengths when
+    # its entire support fits in that same storage. Both are exact counts.
+    if size and lengths.max() < size:
+        hist = np.bincount(lengths)
+        values = np.flatnonzero(hist).astype(np.int64, copy=False)
+        counts = hist[values].astype(np.int64, copy=False)
+    else:
+        values, counts = np.unique(lengths, return_counts=True)
     scale = np.empty(len(values), np.float64)
     lib.fast_cpu_length_normalizer(len(values), _ptr(values), _ptr(counts), len(values), _ptr(values), _ptr(scale))
-    idx._catalog = lengths, blocks, names, tie, values, counts, scale
+    idx._catalog = lengths, blocks, blocks.names, tie, values, counts, scale
     return idx._catalog
 
 
@@ -888,7 +1004,7 @@ def _candidate_rows(
         return None
     pref_k = min(size, int(pref_k))
     capacity = max(ns * pref_k, row_budget or FAST_DEFAULT_CHUNK_NT)
-    lengths, blocks, names, tie, _, _, _ = _catalog(idx, lib)
+    lengths, blocks, _, tie, values, multiplicity, _ = _catalog(idx, lib)
     # A placement with this minimum score is observed at one coordinate
     # on a Poisson number of targets. Count the distinct coordinate once.
     penalty = 0.0
@@ -929,11 +1045,16 @@ def _candidate_rows(
     win_cap_aa = max(8, (FAST_WIN_NT + stride - 1) // stride)
     raw_max_aa = max(8, (int(np.max(np.diff(qo))) + stride - 1) // stride)
     maximum = max(win_cap_aa, raw_max_aa) if subject_lengths is not None else raw_max_aa
-    lens = lengths if subject_lengths is None else np.minimum(subject_lengths, win_cap_aa)
-    sizes = np.bincount(np.minimum(lens, maximum + 1), minlength=maximum + 2)
+    if subject_lengths is None:
+        sizes = np.bincount(np.minimum(values, maximum + 1), weights=multiplicity, minlength=maximum + 2)
+        residues = np.dot(values, multiplicity)
+    else:
+        lens = np.minimum(subject_lengths, win_cap_aa)
+        sizes = np.bincount(np.minimum(lens, maximum + 1), minlength=maximum + 2)
+        residues = np.sum(lens)
     eligible = np.cumsum(sizes[::-1], dtype=np.float64)[::-1].copy()
     rem = np.zeros(maximum + 1, np.float64)
-    rem[1] = np.sum(lens)
+    rem[1] = residues
     rem[2:] = rem[1] - np.cumsum(eligible[1:maximum])
     lam_u = _UNGAPPED_LAMBDA
 
@@ -960,7 +1081,7 @@ def _candidate_rows(
 
     def scan(letters, assoc, first, stop):
         rows = None
-        for a, b, off, aa in blocks:
+        for block, (a, b, off, aa) in enumerate(blocks):
             k = min(pref_k, b - a)
             if not k:
                 continue
@@ -982,26 +1103,11 @@ def _candidate_rows(
                 if row_budget is not None:
                     raise _DenseBatch
                 slots = min(ns * (b - a), max(n, 2 * slots))
+            blocks.drop(block)
             if n:
                 row[0][:n] += a
                 rows = merge(rows, (*(u[:n] for u in row[:-1]), row[-1]))
         return rows
-
-    def gather(t):
-        if len(blocks) == 1:
-            _, _, off, aa = blocks[0]
-            return t, off, aa, None
-        # Keep only hits, in database order. No full multi-block concatenation.
-        ti, inverse = np.unique(t, return_inverse=True)
-        off = np.r_[0, np.cumsum(lengths[ti], dtype=np.int64)]
-        aa = np.empty(off[-1], np.uint8)
-        for a, b, src, seq in blocks:
-            left, right = np.searchsorted(ti, [a, b])
-            if right > left:
-                lib.fast_cpu_gather_targets(
-                    right - left, a, _ptr(ti[left:]), _ptr(src), _ptr(seq), _ptr(off[left:]), _ptr(aa)
-                )
-        return inverse.astype(np.int32), off, aa, ti
 
     # The first line is observed directly. Infer a search representative
     # from its occupied columns; the other lines need not spend work on
@@ -1030,7 +1136,7 @@ def _candidate_rows(
         first = np.r_[True, (np.diff(pt[pos]) != 0) | (np.diff(group[pos]) != 0)]
         sel = np.sort(pos[first])
         starts = np.r_[0, np.cumsum(np.bincount(pq[sel], minlength=ns), dtype=np.int64)]
-        t, off, aa, _ = gather(pt[sel])
+        t, off, aa, _ = blocks.gather(lib, lengths, pt[sel])
         qp, tp = x[sel], y[sel]
         wt = -_expm1(-eta[sel])
         proposed, evidence = qa.copy(), np.zeros(len(qa), np.float64)
@@ -1059,14 +1165,7 @@ def _candidate_rows(
         return proposed, evidence
 
     letters, assoc = reconstruct()
-    combined = merge(observed, scan(letters, assoc, -1 if subject_lengths is not None else 1, int(n_shapes)))
-    if combined is None:
-        return None
-    t, s, qp, tp, counts = combined
-    pt, off, aa, ti = gather(t)
-    if ti is None:
-        return pt, s, qp, tp, counts, off, aa, names, tie
-    return pt, s, qp, tp, counts, off, aa, [names[i] for i in ti], tie[ti]
+    return merge(observed, scan(letters, assoc, -1 if subject_lengths is not None else 1, int(n_shapes)))
 
 
 @lru_cache(maxsize=1)
@@ -1419,7 +1518,7 @@ class _AlignmentRows(NamedTuple):
     aligned: np.ndarray
     t_offsets: np.ndarray
     t_aa: np.ndarray
-    t_names: list[str]
+    t_names: _Labels | list[str]
     target_order: np.ndarray
     donor_ok: np.ndarray | None = None
 
@@ -1559,7 +1658,7 @@ def _nominate(
     )
     if candidates is None:
         return None
-    out_t, out_s, out_qp, out_tp, out_c, t_offsets, t_aa, t_names, target_order = candidates
+    out_t, out_s, out_qp, out_tp, out_c = candidates
     del candidates
     n_cand = len(out_t)
 
@@ -1569,7 +1668,17 @@ def _nominate(
     pq = np.repeat(np.arange(Ns, dtype=np.int32), out_c)
     first = np.repeat(np.cumsum(out_c, dtype=np.int64) - out_c, out_c)
     donor_ok = np.arange(n_cand, dtype=np.int64) - first < panel[pq]
-    return pq, pt, pqp, ptp, t_offsets, t_aa, t_names, target_order, donor_ok
+    return pq, pt, pqp, ptp, donor_ok
+
+
+def _materialize(idx, lib, proposed):
+    pq, pt, qp, tp, donor = proposed
+    lengths, blocks, _, tie, _, _, _ = _catalog(idx, lib)
+    pt, off, aa, ids = blocks.gather(lib, lengths, pt)
+    labels = blocks.take(lib, ids)
+    if ids is not None:
+        tie = tie[ids]
+    return pq, pt, qp, tp, off, aa, labels, tie, donor
 
 
 def _align_nominations(lib, query, nominated, band=FAST_HALF_BAND, memo=None) -> _AlignmentRows:
@@ -1598,7 +1707,7 @@ def _align_nominations(lib, query, nominated, band=FAST_HALF_BAND, memo=None) ->
     tau = np.empty(len(pq), np.float64)
     local_off = np.empty(len(pq), np.int32)
     local_len = np.empty(len(pq), np.int32)
-    aligned = np.empty((len(pq), 10), np.int32)
+    aligned = np.empty((len(pq), _TRACE_FIELDS), np.int32)
     if memo is not None:
         # Variable-length traces share a storage budget of one result tile.
         # The last offset records the independent byte capacity.
@@ -1692,14 +1801,6 @@ def _label_buffer(names):
     return offsets, raw
 
 
-def _packed_labels(idx, names):
-    if names is not idx._catalog[2]:
-        return _label_buffer(names)
-    if not hasattr(idx, "_labels"):
-        idx._labels = _label_buffer(names)
-    return idx._labels
-
-
 class _EncodedRows(NamedTuple):
     data: bytes
     starts: np.ndarray
@@ -1724,8 +1825,47 @@ def _search_chunk(
     encode=False,
     row_budget=None,
     allow_peer_transfer: bool = True,
-) -> tuple[list[list[tuple]] | _EncodedRows, dict]:
+):
     query = _query_columns(recs, mode, genetic_code)
+    tp0 = time.perf_counter()
+    proposed = _nominate(
+        query, idx, lib, n_shapes=n_shapes, min_ungap=min_ungap, xdrop=xdrop,
+        top_k=top_k, max_target_seqs=max_target_seqs, subject_lengths=subject_lengths, row_budget=row_budget,
+    )
+    t_pref = time.perf_counter() - tp0
+
+    first = 0
+    while first < len(recs):
+        t_page = time.perf_counter()
+        stop = len(recs)
+        page = proposed
+        if proposed is not None:
+            # Bound the number of integer traceback fields, not just inputs.
+            # Group complete molecules; both orientations, all their windows
+            # and the entire leave-target-out profile stay in one page.
+            pq, pt, qp, tp, donor = proposed
+            begin = np.searchsorted(pq, np.searchsorted(query.strand_to_q, first))
+            last = begin + FAST_DEFAULT_CHUNK_NT // _TRACE_FIELDS
+            if last < len(pq):
+                stop = max(first + 1, int(query.strand_to_q[pq[last]]))
+            end = np.searchsorted(pq, np.searchsorted(query.strand_to_q, stop))
+            s = slice(begin, end)
+            page = _materialize(idx, lib, (pq[s], pt[s], qp[s], tp[s], donor[s])) if end > begin else None
+        t_pref += time.perf_counter() - t_page
+        hits, st = _score_page(
+            recs, idx, lib, query, page, evalue, max_target_seqs, cols, cal_d,
+            allow_multi_target_per_window, subject_lengths, encode, allow_peer_transfer,
+        )
+        del page
+        st["t_pref"] = t_pref
+        t_pref = 0.0
+        yield first, stop, hits, st
+        del hits
+        first = stop
+
+
+def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, cal_d,
+                allow_multi_target_per_window, subject_lengths, encode, allow_peer_transfer):
     (
         q_names, q_raw_lens, q_lens_aa, strand_to_q, strand_is_rc,
         strand_wstart, strand_wend, q_offsets, q_aa_flat, q_stride,
@@ -1736,13 +1876,6 @@ def _search_chunk(
     lam_rev, K_rev = float(cal_d["lam_rev"]), float(cal_d["K_rev"])
     t_pref = t_dp = t_ev = t_tb = 0.0
     n_dp_total = n_surv_total = 0
-    tp0 = time.perf_counter()
-    proposed = _nominate(
-        query, idx, lib, n_shapes=n_shapes, min_ungap=min_ungap, xdrop=xdrop,
-        top_k=top_k, max_target_seqs=max_target_seqs, subject_lengths=subject_lengths, row_budget=row_budget,
-    )
-    t_pref = time.perf_counter() - tp0
-
     def empty():
         return ([[] for _ in recs], {"t_pref": t_pref, "t_dp": t_dp, "t_ev": t_ev, "t_tb": t_tb,
                                      "n_dp": n_dp_total, "n_surv": n_surv_total})
@@ -1761,7 +1894,7 @@ def _search_chunk(
         target_order, donor_ok,
     ) = _align_nominations(lib, query, proposed, memo=memo)
     del proposed
-    Nt, n_dp_total = len(t_names), len(pq)
+    Nt, n_dp_total = len(t_offsets) - 1, len(pq)
     t_dp += time.perf_counter() - td0
 
     te0 = time.perf_counter()
@@ -1805,7 +1938,7 @@ def _search_chunk(
     f_qi = strand_to_q[pq[f_k]]
     del sc_fwd, p_qoff, p_qlen, p_areas, tl_full
     cap_lim = max_target_seqs if not allow_multi_target_per_window else max(max_target_seqs, Nt)
-    label_offsets, label_bytes = _packed_labels(idx, t_names)
+    label_offsets, label_bytes = t_names
     ranges = np.r_[0, 1 + np.flatnonzero(np.diff(f_qi)), len(f_qi)].astype(np.int64)
     sel = np.empty(len(f_qi), np.int64)
     n_output = lib.fast_cpu_rank_labels(
@@ -1886,13 +2019,13 @@ def _search_chunk(
                 frame_str = str(-(((qlen_nt - qstart) % 3) + 1))
             qcov = 100.0 * (abs(qend - qstart) + 1) / max(1, qlen_nt)
         row_dict = {
-            "qseqid": q_names[qi], "sseqid": t_names[ti],
+            "qseqid": q_names[qi], "sseqid": t_names.at(ti),
             "pident": f"{pident:.2f}", "length": alen, "mismatch": n_mis, "gapopen": n_go,
             "qstart": qstart, "qend": qend, "sstart": ts0 + 1, "send": te0_t + 1,
             "evalue": f"{ev_v:.2e}", "bitscore": f"{bs_v:.1f}",
             "qlen": q_raw_lens[qi], "slen": tlen_aa, "qcovhsp": f"{min(100.0, qcov):.1f}", "frames": frame_str,
         }
-        tn = t_names[ti]
+        tn = row_dict["sseqid"]
         line = _format_hit_row(cols, row_dict)
         per_q_hits[qi].append((ev_v, -bs_v, tn, line))
     return per_q_hits, {"t_pref": t_pref, "t_dp": t_dp, "t_ev": t_ev, "t_tb": t_tb, "n_dp": n_dp_total, "n_surv": n_surv_total}
@@ -1989,21 +2122,40 @@ def fast_search(
                     if pos == len(unique):
                         unique.append(rec)
                     inverse.append(pos)
-                limit = max(1, csize) if len(unique) > 1 and _subject_lengths is None else None
+                limit = (max(csize, FAST_DEFAULT_CHUNK_NT) if chunk_size is None else max(1, int(chunk_size))) if len(unique) > 1 and _subject_lengths is None else None
                 try:
-                    per_q_hits, st = _search_chunk(
+                    pages = _search_chunk(
                         unique, idx, lib, mode, genetic_code, evalue, max_target_seqs, cols,
                         n_shapes, min_ungap, xdrop, top_k, cal_d,
                         allow_multi_target_per_window=_allow_multi_target_per_window,
                         subject_lengths=_subject_lengths, encode=not _exact_prefix,
                         row_budget=limit, allow_peer_transfer=_allow_peer_transfer,
                     )
+                    # A later name can refer to an earlier unique query. Keep
+                    # only records still needed for expansion, in input order.
+                    last = {pos: i for i, pos in enumerate(inverse)}
+                    stored = {}
+                    cursor = 0
+                    for first, stop, hits, st in pages:
+                        if isinstance(hits, _EncodedRows):
+                            for j in range(first, stop):
+                                stored[j] = hits.data[hits.starts[j]:hits.starts[j+1]]
+                        else:
+                            for j in range(first, stop):
+                                stored[j] = hits[j]
+                        del hits
+                        start = cursor
+                        while cursor < len(recs) and inverse[cursor] < stop:
+                            cursor += 1
+                        yield recs[start:cursor], unique, inverse[start:cursor], stored, st
+                        for i in range(start, cursor):
+                            pos = inverse[i]
+                            if last[pos] == i:
+                                del stored[pos]
                 except _DenseBatch:
                     # Restart before emitting any row, preserving query order.
                     half = len(recs) // 2
                     pending.extend((recs[half:], recs[:half]))
-                else:
-                    yield recs, unique, inverse, per_q_hits, st
 
     fout, close = (_open_text_out(out_tsv) if out_tsv is not None else (None, False))
     try:
@@ -2012,17 +2164,15 @@ def fast_search(
             t_pref += st["t_pref"]; t_dp += st["t_dp"]; t_ev += st["t_ev"]; t_tb += st["t_tb"]
             n_dp_total += st["n_dp"]; n_surv_total += st["n_surv"]
             if fout is not None:
-                if isinstance(per_q_hits, _EncodedRows):
-                    data, cuts = per_q_hits
-                    for (name, _), pos in zip(recs, inverse):
-                        block = data[cuts[pos]:cuts[pos + 1]]
+                labels = [j for j, col in enumerate(cols) if col == "qseqid"]
+                for (name, _), pos in zip(recs, inverse):
+                    block = per_q_hits[pos]
+                    if isinstance(block, bytes):
                         if block:
                             prefix = name + "\t"
                             fout.write(prefix + block[:-1].decode().replace("\n", "\n" + prefix) + "\n")
                             n_rows += block.count(b"\n")
-                    continue
-                labels = [j for j, col in enumerate(cols) if col == "qseqid"]
-                for (name, _), pos in zip(recs, inverse):
+                        continue
                     for ev, neg_bits, _, line in per_q_hits[pos]:
                         if labels and name != unique[pos][0]:
                             fields = line[:-1].split("\t")
@@ -2464,7 +2614,7 @@ def _development_alignment(query, idx, lib, use_prefilter):
         rows = _nominate(query, idx, lib)
         if rows is None:
             raise ValueError("No candidate alignment in development sample")
-        return _align_nominations(lib, query, rows)
+        return _align_nominations(lib, query, _materialize(idx, lib, rows))
     # Small exhaustive reference: no seed selection or approximate band.
     # One physical block, created below, contains the complete sample.
     (bd,) = idx.block_dirs

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.27.0] - 2026-12-25
+
+### Added & Changed
+- **Bit-Exact `--fast` Pure-CPU Acceleration & Bounded Residency (`src/parallax/csrc/parallax_seqcpu.cpp`, `src/parallax/fast_cpu.py` — SeqCPU ABI 11):**
+  - **Native Exact Prefilter Mechanisms:** Adds 4-wide AVX2 context matching (runtime-dispatched with zero `ymm` instructions in scalar builds), exact same-diagonal span coverage (deriving `worst_loss` and `longest` directly from `b62_32` and `lines`, active whenever `xdrop >= worst_loss * (longest - 4)`), and an L2-resident lossless `TripleSets` projection oracle whose parallel hole counting and `t_offsets[Nt]`-amortized build skip small blocks cleanly.
+  - **Bounded Multi-Block Residency & Pagination:** Keeps read-only block mmaps open and releases resident pages after each block scan/gather via `madvise(MADV_DONTNEED)` (surviving index `touch`, atomic rebuild, and directory removal, with 0-byte `names.txt` and empty-gather UBSan guards), resolves hash collisions only on non-singleton buckets in bounded batches, and paginates alignment/scoring to molecule-complete pages while setting default nomination budgets via `max(csize, FAST_DEFAULT_CHUNK_NT)` (honoring explicit `chunk_size` and preserving `blastx`'s 5M-row default).
+
+### Benchmark Highlights & Honest Attribution (Paired ABBA vs. v0.26.0, 8 CPU Threads, `benchmarks/v0270_paired_summary.json`)
+- **4/4 `--fast` Suites Faster, Lower RAM & 100% SHA-256 Bit-Identical:**
+  - `10k × 558k Swiss-Prot blastp`: 79.3353 → **37.9688 s** (**2.089×** faster; ~35–40% from eliminating wasted `blastp` `_DenseBatch` abort/rescans via the 5M default nomination budget and ~60–65% [~1.5–1.6× standalone] from AVX2 context matching, diagonal coverage, and `TripleSets`), host `VmHWM` 1,014.5 → **744.4 MB** (-270.1 MB), 2,528,192 hits SHA-256 identical.
+  - `*Sulfolobus* CDS × 558k blastx`: 19.7882 → **15.6301 s** (**1.266×** faster), `VmHWM` 766.8 → **586.2 MB**, 290,909 hits SHA-256 identical.
+  - `CATH40 blastp` & `CATH40 150bp blastx`: 1.4087 → **1.0684 s** (**1.318×**) & 0.6634 → **0.5917 s** (**1.121×**), SHA-256 identical (zero small-DB slowdown).
+- **Full Verification:** All 5/5 `--fast` null classes (including `-k 10 vs -k 1000` prefix invariance) are 100% identical; 87 passed fast CPU pytest (including open-index mutation survival, empty-block safety, and row-level AVX2-vs-scalar reference parity) + CPU `wave_split` PASS; compiles with `-Wall -Wextra -Werror` under GCC (AVX2 & scalar) and Clang.
+
 ## [0.26.0] - 2026-12-25
 
 ### Added & Changed

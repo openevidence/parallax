@@ -1,4 +1,4 @@
-// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v10)
+// PARALLAX Sequence-Only Fast CPU Native Engine (ABI v11)
 // - Portable across Linux x86_64 (runtime CPUID AVX2 dispatch, zero global -mavx2!),
 //   Linux aarch64, and macOS Apple Silicon (exact bit-identical scalar fallback).
 // - Integer NCBI BLOSUM62 half-bit alignment and deterministic tie-breaking.
@@ -210,7 +210,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 10; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 11; }
 extern "C" int32_t parallax_seqcpu_has_avx2() { return cpu_supports_avx2_runtime() ? 1 : 0; }
 
 // =============================================================================
@@ -230,24 +230,28 @@ static inline u64 pack_ords14_tag(u32 tag, u8 a0, u8 a1, u8 a2, u8 a3, u8 a4, u8
 static inline int ungapped_xdrop_s1_end(
     const u8* __restrict__ q, int qlen, int qp,
     const u8* __restrict__ t, int tlen, int tp,
-    int span, int xdrop, const int8_t b62_32[1024], int& out_end_tp
+    int span, int xdrop, const int8_t b62_32[1024], int& out_end_tp, int* covered = nullptr
 ) {
-    if (span <= 0 || qp < 0 || tp < 0 || qp + span > qlen || tp + span > tlen) { out_end_tp = tp; return 0; }
+    if (span <= 0 || qp < 0 || tp < 0 || qp + span > qlen || tp + span > tlen) { if (covered) *covered = tp; out_end_tp = tp; return 0; }
     int cur = 0, best_f = 0;
     const int max_f = std::min(qlen - qp, tlen - tp);
     const u8* __restrict__ qf = q + qp;
     const u8* __restrict__ tf = t + tp;
     int d = 0;
+    int peak = 0, stop = max_f;
     const int lim0 = std::min(span, max_f);
     for (; d < lim0; ++d) {
         cur += (int)b62_32[((int)qf[d] << 5) | (int)tf[d]];
-        if (cur > best_f) best_f = cur;
+        if (cur > best_f) { best_f = cur; peak = d + 1; }
+        if (cur < 0) stop = std::min(stop, d);
     }
     for (; d < max_f; ++d) {
         cur += (int)b62_32[((int)qf[d] << 5) | (int)tf[d]];
-        if (cur > best_f) best_f = cur;
+        if (cur > best_f) { best_f = cur; peak = d + 1; }
         else if (best_f - cur > xdrop) { ++d; break; }
+        if (cur < 0) stop = std::min(stop, d);
     }
+    if (covered) *covered = tp + std::min(peak, stop);
     out_end_tp = tp + d;
     cur = 0;
     int best_b = 0;
@@ -1964,6 +1968,83 @@ static inline u64 ctx_first(const u8* p, int n, u8 pad) {
         x = ctx_roll(x, p, i, n, pad);
     return x;
 }
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+// Nibble-local zero marks represent all twelve exact reduced-letter
+// comparisons. Each mark contributes 8 to the horizontal byte sum.
+__attribute__((target("avx2"))) static inline u32 extend_mask(__m256i target, __m256i omit, const u64* p) {
+    const __m256i a = _mm256_set1_epi64x(0x7777777777777777ull);
+    const __m256i b = _mm256_set1_epi64x(0x0808080808080808ull);
+    const __m256i words = _mm256_loadu_si256((const __m256i*)p);
+    const __m256i x = _mm256_or_si256(_mm256_xor_si256(words, target), omit);
+    const __m256i neq = _mm256_or_si256(x, _mm256_add_epi64(_mm256_and_si256(x, a), a));
+    const __m256i lo = _mm256_andnot_si256(neq,b);
+    const __m256i hi = _mm256_andnot_si256(_mm256_srli_epi16(neq,4),b);
+    const __m256i sum = _mm256_sad_epu8(_mm256_add_epi8(lo,hi),_mm256_setzero_si256());
+    const __m256i need = _mm256_and_si256(_mm256_srli_epi64(words,13),_mm256_set1_epi64x(120));
+    const __m256i fail = _mm256_cmpgt_epi64(need,sum);
+    return 15u ^ _mm256_movemask_pd(_mm256_castsi256_pd(fail));
+}
+
+template <typename Row, typename Accept, typename Other>
+__attribute__((target("avx2"))) static void extend_rows(const Row* rows, size_t n,
+        const std::vector<u64>* contexts, const u64* omit, Accept accept, Other other) {
+    for (size_t v = 0; v < n; ++v) {
+        const auto& row = rows[v];
+        if (mark_unknown(row.ctx)) { other(row); continue; }
+        const __m256i target = _mm256_set1_epi64x(row.ctx), mask = _mm256_set1_epi64x(omit[row.line]);
+        const auto* words = contexts[row.line].data();
+        for (size_t i=row.lo; i<row.hi; i+=4) {
+            u32 hits=extend_mask(target,mask,words+i);
+            while(hits) {
+                const size_t p=i+__builtin_ctz(hits);
+                if(p>=row.hi) break;
+                accept(row,p);
+                hits &= hits-1;
+            }
+        }
+    }
+}
+#endif
+// The six non-leading projections are two families of shifted triples.
+// A=(0,1,3): append j+7 or prepend j-2 or j-3.
+// B=(0,4,5): append j+7 or prepend j-1 or j-2.
+// Store all three 20-bit sets in one word, with a zero sentinel bit for
+// unknowns in each set. A zero answer certifies that no key can occur.
+struct TripleSets {
+    static constexpr int radix=21, dim=radix*radix*radix;
+    std::vector<u64> a,b;
+    static inline int triple(u32 x,u32 y,u32 z) {return (x*radix+y)*radix+z;}
+    void build(const std::vector<std::pair<u32,u32>>& runs) {
+        a.assign(dim,0); b.assign(dim,0);
+        for (u32 k=0;k<keys;++k) {
+            u32 s0=k/8000, s1=k/400%20, s2=k/20%20, s3=k%20;
+            const int head=triple(s0,s1,s2), tail=triple(s1,s2,s3);
+            auto has=[&](int line) {auto r=runs[line*keys+k]; return r.first!=r.second;};
+            if(has(0)) a[head]|=1ull<<s3;
+            if(has(1)) b[tail]|=1ull<<(s0+radix);
+            if(has(2)) a[tail]|=1ull<<(s0+radix);
+            if(has(3)) b[tail]|=1ull<<(s0+2*radix);
+            if(has(4)) a[tail]|=1ull<<(s0+2*radix);
+            if(has(5)) b[head]|=1ull<<s3;
+        }
+    }
+    template<int tile> void probe(const u8* t, int left, int len, u8* flags) const {
+        u8 p[tile+7];
+        int size=std::min(left,len+7);
+        for(int j=0;j<size;++j) p[j]=std::min<u8>(20,t[j]);
+        for(int j=size;j<len+7;++j) p[j]=20;
+        auto set_a=[&](int j) {return a[triple(p[j],p[j+1],p[j+3])];};
+        auto set_b=[&](int j) {return b[triple(p[j],p[j+4],p[j+5])];};
+        u64 a0=set_a(0),a1=set_a(1),a2=set_a(2),b0=set_b(0),b1=set_b(1);
+        for(int j=0;j<len;++j) {
+            u64 a3=set_a(j+3),b2=set_b(j+2);
+            u64 append=(a0|b0)>>p[j+7];
+            u64 prepend=(((a2|b1)>>radix)|((a3|b2)>>(2*radix)))>>p[j];
+            flags[j]=(append|prepend)&1;
+            a0=a1;a1=a2;a2=a3;b0=b1;b1=b2;
+        }
+    }
+};
 } // namespace projective
 
 // Stable sequence fingerprints used only to order ties between equal
@@ -2257,7 +2338,22 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         u32 j, line;
         u32 lo, hi;
     };
+    // On a diagonal, prefix sums from the anchor to the running maximum
+    // are visible to any later anchor before that maximum. As long as
+    // those sums never went below zero, a second anchor can neither
+    // find a larger forward peak nor a smaller backward trough. Equal
+    // scores already belong to the earlier anchor. Four exact matches
+    // leave at most four penalties of magnitude four inside the seed:
+    // for smaller drop budgets a forced extension can cross a drawdown.
+    int min_b62 = 0;
+    for (int i = 0; i < 1024; ++i) min_b62 = std::min(min_b62, (int)b62_32[i]);
+    int longest = 0;
+    for (const auto& ln : lines) longest = std::max(longest, ln[2] + 1);
+    const int worst_loss = -min_b62;
+    const bool cover = xdrop >= worst_loss * (longest - 4);
+    struct SpanHit { i32 target = -1, diagonal = 0, through = -1; };
     struct ThrWork {
+        std::vector<SpanHit> covers;
         std::vector<i32> seen_t, best_qp, best_tp;
         std::vector<i16> best_s;
         std::vector<u32> touched;
@@ -2266,6 +2362,7 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
     };
     std::vector<ThrWork> twork(n_threads);
     for (auto& s : twork) {
+        s.covers.resize(Nf);
         s.seen_t.assign(Nq, -1);
         s.best_s.resize(Nq);
         s.best_qp.resize(Nq);
@@ -2287,6 +2384,9 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
             qwords[d + i] = ctx;
         }
     }
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+    const bool wide_probes = cpu_supports_avx2_runtime();
+#endif
     // Target length opportunities are global; partitioning the same
     // index must not affect any projection, even at an exact threshold.
     const double* rem = target_starts;
@@ -2302,6 +2402,7 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
     std::vector<Info> tables[line_count];
     std::vector<u64> contexts[line_count];
     u64 omit[line_count]{};
+    u32 holes_by_line[line_count]{};
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static, 1)
 #endif
@@ -2343,14 +2444,17 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
             }
         };
         each([&](u32 key, u32, u32, u64, double, int) { ++ranges[key].second; });
-        u32 total = 0;
+        u32 total = 0, hole_cnt = 0;
         for (u32 k = 0; k < keys; ++k) {
             const u32 n = ranges[k].second;
             ranges[k] = {total, total};
             total += n;
+            hole_cnt += (n == 0);
         }
+        holes_by_line[line] = hole_cnt;
         hot.resize(total);
-        contexts[line].resize(total);
+        // The final four-lane load may read three unused words.
+        contexts[line].resize((size_t)total + 3);
         each([&](u32 key, u32 r, u32 i, u64 ctx, double target, int valid) {
             const Law& law = laws[r];
             u32 rk = law.rank(target), h = 0;
@@ -2360,6 +2464,21 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
             contexts[line][position] = (ctx & ~omit[line]) | tag;
             hot[position] = {r, i};
         });
+    }
+    TripleSets triples;
+    if (begin == 1 && finish == line_count) {
+        // Cost model only: estimate empty windows under independent uniform
+        // lookups, and amortize the single-threaded bitset build against block
+        // residue count and thread parallelism so small blocks skip cleanly.
+        double empty = 1.0;
+        for (int s = 0; s < finish - begin; ++s) {
+            empty *= double(holes_by_line[s]) / double(keys);
+        }
+        const double saved_per_res = double(finish - begin) * empty - 2.0;
+        if (saved_per_res > 0.0 && Nt > 0 &&
+            double(t_offsets[Nt]) * saved_per_res > double(finish - begin) * double(keys) * 4.0 * double(n_threads)) {
+            triples.build(runs);
+        }
     }
     {
         constexpr i64 T_CHUNK = 32768;
@@ -2403,8 +2522,11 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                         const int last = base + std::min(tile, n - 4 - base);
                         size_t tail = 0;
                         if (rows.size() < (size_t)tile * line_count) rows.resize((size_t)tile * line_count);
+                        u8 flags[tile];
+                        if(!triples.a.empty()) triples.probe<tile>(t+base,n-base,last-base,flags);
                         for (int j = base; j < last; ++j) {
                             ctx = ctx_roll(ctx, t, (i64)j + 11, n, 15);
+                            if (!triples.a.empty() && !flags[j-base]) continue;
                             const u8* p = t + j;
                             auto push = [&](u32 b, u32 key) {
                                 const u32 k = b * keys + key;
@@ -2438,45 +2560,53 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                             }
                         }
                         base = last;
-                        for (size_t v = 0; v < tail; ++v) {
-                            const auto& row = rows[v];
-                            const u32 j = row.j, line = row.line;
+                        auto accept = [&](const Probe& row, size_t k) {
+                            const u32 j = row.j;
+                            const auto v = tables[row.line][k];
+                            const int c = lines[begin + row.line][2];
+                            u32 fi = v.fi, qi = n_fr == 1 ? fi : fi / 3;
+                            int fp = (int)v.pos;
+                            auto& memo = tw.covers[fi];
+                            const int diag = fp - (int)j;
+                            if (cover && memo.target == ti && memo.diagonal == diag && memo.through >= (int)j)
+                                return;
+                            int fl = (int)(f_off[fi + 1] - f_off[fi]);
+                            const u8* p = f_aa.data() + f_off[fi];
+                            int end_tp;
+                            memo.target = (int)ti;
+                            memo.diagonal = diag;
+                            int sc = ungapped_xdrop_s1_end(
+                                p, fl, fp, t, n, j, c + 1, xdrop, b62_32, end_tp, cover ? &memo.through : nullptr);
+                            if (sc < kth_thr[qi])
+                                return;
+                            i16 s = (i16)std::min(32767, sc);
+                            if (s == kth_thr[qi] && tie[ti] > kth_tie[qi]) return;
+                            int qp = fp * n_fr + (int)(fi % n_fr);
+                            if (tw.seen_t[qi] != ti) {
+                                tw.seen_t[qi] = (i32)ti;
+                                touched.push_back(qi);
+                            } else if (s < tw.best_s[qi] ||
+                                       (s == tw.best_s[qi] &&
+                                        (qp > tw.best_qp[qi] ||
+                                         (qp == tw.best_qp[qi] && (int)j >= tw.best_tp[qi]))))
+                                return;
+                            tw.best_s[qi] = s;
+                            tw.best_qp[qi] = qp;
+                            tw.best_tp[qi] = (i32)j;
+                        };
+                        auto scalar = [&](const Probe& row) {
+                            const u32 line = row.line;
                             const Span range{row.lo, row.hi};
                             const auto& hot = tables[line];
                             const auto& words = contexts[line];
                             const auto* shape = lines[begin + line];
-                            const int c = shape[2];
                             const u64 mask = mark_unknown(row.ctx);
-                            auto extend = [&](Info v) {
-                                u32 fi = v.fi, qi = n_fr == 1 ? fi : fi / 3;
-                                int fp = (int)v.pos;
-                                int fl = (int)(f_off[fi + 1] - f_off[fi]);
-                                const u8* p = f_aa.data() + f_off[fi];
-                                int end_tp;
-                                int sc = ungapped_xdrop_s1_end(p, fl, fp, t, n, j, c + 1, xdrop, b62_32, end_tp);
-                                if (sc < kth_thr[qi])
-                                    return;
-                                i16 s = (i16)std::min(32767, sc);
-                                if (s == kth_thr[qi] && tie[ti] > kth_tie[qi]) return;
-                                int qp = fp * n_fr + (int)(fi % n_fr);
-                                if (tw.seen_t[qi] != ti) {
-                                    tw.seen_t[qi] = (i32)ti;
-                                    touched.push_back(qi);
-                                } else if (s < tw.best_s[qi] ||
-                                           (s == tw.best_s[qi] &&
-                                            (qp > tw.best_qp[qi] ||
-                                             (qp == tw.best_qp[qi] && (int)j >= tw.best_tp[qi]))))
-                                    return;
-                                tw.best_s[qi] = s;
-                                tw.best_qp[qi] = qp;
-                                tw.best_tp[qi] = (i32)j;
-                            };
                             if (mask == 0) {
                                 for (u32 i = range.first; i < range.second; ++i) {
                                     const u64 word = words[i];
                                     const int eq = tally(mark_equal((word ^ row.ctx) | omit[line]));
                                     if (eq >= (int)((word >> 16) & 15))
-                                        extend(hot[i]);
+                                        accept(row, i);
                                 }
                             } else {
                                 const int sb = 4 * (4 + shape[0]), sc2 = 4 * (4 + shape[1]);
@@ -2486,10 +2616,17 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                                     const int missing = tally(mask | (mark_unknown(word) & ~omit[line]));
                                     const u32 need = (u32)(((word >> sb) & 15) | (((word >> sc2) & 15) << 4));
                                     if (laws[hot[i].fi].gate[missing][eq] >= need)
-                                        extend(hot[i]);
+                                        accept(row, i);
                                 }
                             }
+                        };
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+                        if (wide_probes) {
+                            extend_rows(rows.data(), tail, contexts, omit, accept, scalar);
+                            continue;
                         }
+#endif
+                        for (size_t v = 0; v < tail; ++v) scalar(rows[v]);
                     }
                     if (touched.empty()) continue;
                     i64 added = (i64)touched.size();
@@ -3185,12 +3322,14 @@ extern "C" void fast_cpu_merge_anchors(i64 n, int k, const u32* tie, const i32* 
 // Compact the requested records from one physical block for global scoring.
 extern "C" void fast_cpu_gather_targets(i64 n, i64 base, const i32* rows, const i64* src, const u8* aa,
                                         const i64* out, u8* dest) {
+    if (n <= 0 || out[n] <= out[0]) return;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
     for (i64 i = 0; i < n; ++i) {
         const i64 t = rows[i] - base;
-        std::memcpy(dest + out[i], aa + src[t], (size_t)(src[t + 1] - src[t]));
+        const size_t len = (size_t)(src[t + 1] - src[t]);
+        if (len) std::memcpy(dest + out[i], aa + src[t], len);
     }
 }
 

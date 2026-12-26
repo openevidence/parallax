@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.26.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.26.0)
+[![Release](https://img.shields.io/badge/release-v0.27.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.27.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,25 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.26.0
+## What's New in v0.27.0
+
+- **Bit-Exact `--fast` Pure-CPU Acceleration (SeqCPU ABI 11):** Adds 4-wide AVX2 context matching (runtime-dispatched with clean scalar fallback), exact same-diagonal span coverage, and an L2-resident lossless `TripleSets` projection oracle amortized against block residue count so small databases never slow down.
+- **Bounded Residency & Molecule-Complete Pagination:** Evicts scanned block pages with `madvise(MADV_DONTNEED)` while keeping open block mappings resilient to index touches, rebuilds, or unlinks; paginates post-prefilter alignment into molecule-complete pages; and uses `max(csize, FAST_DEFAULT_CHUNK_NT)` by default (honoring explicit `chunk_size`).
+- **4/4 Paired `--fast` Suites Faster, Lower RAM & 100% SHA-256 Bit-Identical:** On 8 CPU threads, 10k × 558k Swiss-Prot `blastp` drops 79.3353 → **37.9688 s** (**2.089×** total; ~1.5–1.6× from native mechanisms + ~1.4× from removing dense-batch rescans) and host RSS drops 1,014.5 → **744.4 MB**. *Sulfolobus* CDS drops 19.7882 → **15.6301 s** (1.266×, -181 MB RAM), and small `CATH40` `blastp` / `blastx` run 1.318× / 1.121× faster with 0 output diffs.
+- **Full Verification:** All 5/5 `--fast` null classes are 100% identical; 87 passed fast CPU pytest + CPU wave-split PASS; GCC (AVX2 & scalar) and Clang `-Wall -Wextra -Werror` clean.
+
+### v0.27.0 Paired `--fast` CPU Summary (8 Threads, ABBA, vs. v0.26.0)
+
+| Benchmark | v0.26.0 | v0.27.0 | Notes |
+|---|---:|---:|---|
+| 10k × 558k Swiss-Prot `blastp` wall (`--fast`) | 79.3353 s | 37.9688 s | 2.089× faster, 2,528,192 hits SHA-256 exact |
+| 10k × 558k Swiss-Prot `blastp` host RSS (`--fast`) | 1014.5 MB | 744.4 MB | -270.1 MB host RAM |
+| *Sulfolobus* CDS × 558k `blastx` wall (`--fast`) | 19.7882 s | 15.6301 s | 1.266× faster, 290,909 hits SHA-256 exact |
+| *Sulfolobus* CDS × 558k `blastx` host RSS (`--fast`) | 766.8 MB | 586.2 MB | -180.6 MB host RAM |
+| CATH40 `blastp` wall (`--fast`) | 1.4087 s | 1.0684 s | 1.318× faster, SHA-256 exact |
+| CATH40 150bp `blastx` wall (`--fast`) | 0.6634 s | 0.5917 s | 1.121× faster, SHA-256 exact |
+
+### Highlights from v0.26.0
 
 - **Bit-Exact GPU Search & Startup Acceleration (Native ABI 18 / Arrays ABI 7):** Register-packed warp strips for profile DP, 256-bin prefilter task locality, exact GPU target-bias reconstruction, fused PQ dense ranking + CUB top-K selection, zero-copy CUDA index transfers, deferred Numba imports, and cached scalar MGF roots.
 - **11/11 H100 3× Alternating Suites Faster & 100% SHA-256 Bit-Identical:** On 10k × 558k `blastp -n 2`, wall drops 39.8613 → **32.8318 s** (**1.214×**; non-encoder search 27.1123 → **20.1558 s**, **1.345×**) and host RAM drops 7,971.0 → **7,589.6 MB** (-381.4 MB) at identical active VRAM (9.495 GB). SCOPe40 (2.2322 → **1.9274 s**), CATH40 (2.7693 → **2.4466 s**), and all 4 translated CDS suites (*Sulfolobus* 47.3592 → **45.1177 s**) are all faster with 0 output changes.
@@ -359,7 +377,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
 ## Method Overview
 
 1. **Structural–Evolutionary Mode (`esm3di.py`, `dp.py`, `prefilter.py`, `evalue.py`):** Frozen ProstT5-24L (group-32 `int8`, bitwise-verified bfloat16 T5 + `rms1024`) emits soft-3Di profiles, 3-bit confidence, and 2 B/res RVQ PSSMs into block-sharded mmap `.pxdb` stores (5 B/res + 64 B/target PQ-64), with Karlin–Altschul stationary `pi_0` local 3Di compositional bias (`libparallax_arrays` ABI v5), IEEE-754 float32 frameshift DP, aligned-footprint 3Di profile refinement (`-n 2`) with per-locus whitened Fold-Manifold seed-barycenter retrieval (`2 × SPARSE_TOP_K = 256` neighbors via asymmetric PQ-LUT), and 3-layer MGF + reverse-target E-values.
-2. **Fast CPU Mode (`fast_cpu.py`, `csrc/parallax_seqcpu.cpp`, ABI v10):** Runs a fused 7-projective-line spaced-seed prefilter (`FAST_N_SHAPES = 7`) with a query-length adaptive weak-anchor reserve (retiring the fixed top-128 cap in direct search), banded ±48-AA frameshift Gotoh DP (`FAST_GO = 11`, `FAST_GE = 1`, `FAST_FS = 11`), runtime CPUID AVX2 striped SW (bit-identical scalar fallback), and leave-target-out posterior evidence with coherent paralog-family null accounting calibrated in `alp_fast_b62.json` (`sequence_b62_joint_renewal`).
+2. **Fast CPU Mode (`fast_cpu.py`, `csrc/parallax_seqcpu.cpp`, ABI v11):** Runs a fused 7-projective-line spaced-seed prefilter (`FAST_N_SHAPES = 7`) with a query-length adaptive weak-anchor reserve (retiring the fixed top-128 cap in direct search), banded ±48-AA frameshift Gotoh DP (`FAST_GO = 11`, `FAST_GE = 1`, `FAST_FS = 11`), runtime CPUID AVX2 striped SW (bit-identical scalar fallback), and leave-target-out posterior evidence with coherent paralog-family null accounting calibrated in `alp_fast_b62.json` (`sequence_b62_joint_renewal`).
 3. **Prebuilt Databases (`_download_db.py`):** Stdlib-only downloader supporting GitHub Releases and future multi-part Hugging Face Hub archives, enforcing streaming SHA-256 verification, HTTP Range resume, strict pre-extraction path-traversal / symlink / hardlink rejection, and atomic directory promotion.
 
 <details>
@@ -381,7 +399,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
 - **Fast CPU Platform & Option Scope:** On Linux, `--fast` uses OpenMP multi-threading; on macOS, `--fast` runs single-threaded. `--max-hsps` and `--resume` apply to default mode only, and `tblastn`/`tblastx --fast` emit one best HSP per pair. Custom `cal` dicts passed to `fast_search` must carry `"method": "sequence_b62_joint_renewal"` (legacy v0.18–v0.21 calibration dicts raise `ValueError`).
 - **Fast CPU Contigs, Memory & Repeats:** Query streaming bounds RAM across records (not within one giant chromosome), `-k` caps hits per query record, DNA queries and `--fast tblastx` subjects > 12 kb window at 12 kb / 9 kb stride (3 kb overlap guaranteeing 100% coverage up to 1,000 aa; genes > 1,000 aa centered on a window seam truncate to one shortened row with worst-case `50% + 500 / L_aa`, whereas v0.21.0 `--fast tblastx` returned subjects whole; revcomp parity holds up to 12 kb; proteins align unclipped), and long shared homopolymers (e.g. 60-aa poly-Q) can shadow a single seed anchor.
 - **Multi-Block Sharding (`--fast`):** Target-shuffle and 1-block vs. 4-block invariance are SHA-256 exact at matching block layouts.
-- **Iterative `-e` / `-k` Invariance Scope (`-n` accepts `1` or `2`):** Pass-1 seed selection, profiles, and shared hit E-values are invariant for all `-k <= 500` (0 E-value changes between `-k 50` and `-k 500` on both `blastp` and `blastx`) and `-e >= 1e-3` (0 gained hits and 0 E-value changes between `-e 1e-3` and `-e 10`, alongside 23 of 42,167 `blastp` and 21 of 40,967 `blastx` boundary losses). Above `-k 500`, the adaptive prefilter widens its Pass-1 candidate ceiling to `k_cap = max(128, k)`.
+- **Iterative `-e` / `-k` Invariance Scope (`-n` accepts `1` or `2`):** Since v0.25.1, `blastp` and `blastx` decouple internal candidate admission, Pass-1/Pass-2 profiles, and shared hit E-values from `-k` across all k (`-k k1` is the exact k1-target prefix of `-k k2`, 0 top-10 symdiff / 0.0 bitscore drift; swapped `tblastn`/`tblastx` paths are not yet `-k`-prefix-invariant), and `-e >= 1e-3` has 0 gained hits and 0 E-value changes between `-e 1e-3` and `-e 10`.
 - **Encoder Training Overlap:** ProstT5-24L was pretrained on UniRef50 and AlphaFoldDB (identical to Foldseek-ProstT5).
 
 ---
@@ -393,7 +411,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.26.0},
+  version = {0.27.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

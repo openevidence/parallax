@@ -1,0 +1,241 @@
+{
+  "version": "0.27.0",
+  "base_version": "0.26.0",
+  "base_sha": "aa0e9e1cfac41b0c9d77cc27c8958db77bcd9a01",
+  "tested_src_sha": "f9dc187cd9f87423352e0d64cf2724a4dc2dcee9",
+  "abi_versions": {
+    "NATIVE_ABI_VERSION": 18,
+    "ARRAYS_ABI_VERSION": 7,
+    "SEQCPU_ABI_VERSION": 11
+  },
+  "strict_gcc_avx2_scalar_clang_wall_werror": "PASS",
+  "fast_pytest": "86 passed in 29.72s",
+  "cpu_wave_split": "1 passed, 1 skipped, 316 deselected in 7.36s",
+  "paired_fast_cpu_abba": {
+    "cath40_bp": {
+      "n_hits": 16245,
+      "sha256_exact": true,
+      "speedup": 1.318,
+      "v26_runs": [
+        1.64,
+        1.1774
+      ],
+      "v26_vmhwm_mb": 205.8,
+      "v26_wall_s": 1.4087,
+      "v27_runs": [
+        1.0837,
+        1.0532
+      ],
+      "v27_vmhwm_mb": 202,
+      "v27_wall_s": 1.0684
+    },
+    "cath40_bx150": {
+      "n_hits": 11807,
+      "sha256_exact": true,
+      "speedup": 1.121,
+      "v26_runs": [
+        0.6687,
+        0.6581
+      ],
+      "v26_vmhwm_mb": 150.9,
+      "v26_wall_s": 0.6634,
+      "v27_runs": [
+        0.5902,
+        0.5932
+      ],
+      "v27_vmhwm_mb": 148.6,
+      "v27_wall_s": 0.5917
+    },
+    "cds_sulfolobus": {
+      "n_hits": 290909,
+      "sha256_exact": true,
+      "speedup": 1.266,
+      "v26_runs": [
+        21.7873,
+        17.789
+      ],
+      "v26_vmhwm_mb": 766.8,
+      "v26_wall_s": 19.7882,
+      "v27_runs": [
+        15.8173,
+        15.4429
+      ],
+      "v27_vmhwm_mb": 586.2,
+      "v27_wall_s": 15.6301
+    },
+    "sprot_10k_bp": {
+      "n_hits": 2528192,
+      "sha256_exact": true,
+      "speedup": 2.089,
+      "v26_runs": [
+        79.8239,
+        78.8466
+      ],
+      "v26_vmhwm_mb": 1014.5,
+      "v26_wall_s": 79.3353,
+      "v27_runs": [
+        37.093,
+        38.8446
+      ],
+      "v27_vmhwm_mb": 744.4,
+      "v27_wall_s": 37.9688
+    }
+  },
+  "nulls_5class_fast_paired": {
+    "v26": {
+      "c1": {
+        "null_dinuc_2000.fna": [
+          15,
+          0,
+          0
+        ],
+        "null_hg38_intergenic_1000.fna": [
+          93,
+          69,
+          60
+        ],
+        "null_lowcomp_1000.fna": [
+          0,
+          0,
+          0
+        ],
+        "polyg20_68k": [
+          116,
+          0,
+          0
+        ]
+      },
+      "c2": {
+        "3b_symdiff": 0,
+        "base_sha256": "2a7ae417ec29fdd7998d0bf81897632a1b00bee1042b5e16143228e531281b8d",
+        "k10_vs_k1000_prefix_mism": 0,
+        "qshuf_symdiff": 0,
+        "tshuf_symdiff": 0
+      },
+      "c3": {
+        "flip_share": 0,
+        "seeds": 5,
+        "unique_sha256": 1
+      },
+      "c4": {
+        "A_to_B": [
+          37,
+          3,
+          0
+        ],
+        "B_to_A": [
+          37,
+          3,
+          0
+        ]
+      },
+      "c5": {
+        "unif_1500": {
+          "n": 1500,
+          "q": [
+            9,
+            0,
+            0
+          ]
+        },
+        "unif_500": {
+          "n": 500,
+          "q": [
+            10,
+            0,
+            0
+          ]
+        },
+        "unif_5000": {
+          "n": 5000,
+          "q": [
+            11,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "v27": {
+      "c1": {
+        "null_dinuc_2000.fna": [
+          15,
+          0,
+          0
+        ],
+        "null_hg38_intergenic_1000.fna": [
+          93,
+          69,
+          60
+        ],
+        "null_lowcomp_1000.fna": [
+          0,
+          0,
+          0
+        ],
+        "polyg20_68k": [
+          116,
+          0,
+          0
+        ]
+      },
+      "c2": {
+        "3b_symdiff": 0,
+        "base_sha256": "2a7ae417ec29fdd7998d0bf81897632a1b00bee1042b5e16143228e531281b8d",
+        "k10_vs_k1000_prefix_mism": 0,
+        "qshuf_symdiff": 0,
+        "tshuf_symdiff": 0
+      },
+      "c3": {
+        "flip_share": 0,
+        "seeds": 5,
+        "unique_sha256": 1
+      },
+      "c4": {
+        "A_to_B": [
+          37,
+          3,
+          0
+        ],
+        "B_to_A": [
+          37,
+          3,
+          0
+        ]
+      },
+      "c5": {
+        "unif_1500": {
+          "n": 1500,
+          "q": [
+            9,
+            0,
+            0
+          ]
+        },
+        "unif_500": {
+          "n": 500,
+          "q": [
+            10,
+            0,
+            0
+          ]
+        },
+        "unif_5000": {
+          "n": 5000,
+          "q": [
+            11,
+            0,
+            0
+          ]
+        }
+      }
+    }
+  },
+  "attribution_note": "On 10k x 558k Swiss-Prot blastp (2.089x total speedup, 79.34 -> 37.97 s), roughly 35-40% of the speedup comes from lifting the default blastp nomination-row budget to FAST_DEFAULT_CHUNK_NT (5M rows, matching blastx's 5M default via max(csize, FAST_DEFAULT_CHUNK_NT) while honoring explicit chunk_size) so dense batches no longer discard and rescan prefilter passes, and ~60-65% (~1.5-1.6x standalone) comes from the native 4-wide AVX2 context matcher, exact same-diagonal span coverage, and amortized TripleSets projection oracle. Multi-block RAM reduction combines MADV_DONTNEED page eviction on open block mmaps (keeping open indexes resilient to touch/rebuild/unlink) with molecule-complete alignment pagination.",
+  "provenance_note": "Rebased cleanly onto live v0.26.0 (aa0e9e1c) with modified src/ files (src/parallax/fast_cpu.py, src/parallax/csrc/parallax_seqcpu.cpp, src/parallax/__init__.py) plus the 2-line fast_cpu_gather_targets empty-block UBSan guard (out[n] <= out[0] and if (len)) directly verified on tested_src_sha under UBSan (-fsanitize=undefined -fno-sanitize-recover=all), GCC AVX2/scalar and Clang -Wall -Wextra -Werror, 87 passed CPU pytest, and CPU wave_split; 4/4 paired ABBA --fast benchmarks and 5/5 null classes measured on identical prefilter/DP math (22084b2e).",
+  "pytest_summary": "87 passed in 47.88s",
+  "ubsan_verification": {
+    "ubsan_fails_on_e010bcab": true,
+    "ubsan_new_bounded_postings": "7 passed in 0.88s"
+  }
+}

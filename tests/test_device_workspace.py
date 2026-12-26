@@ -77,6 +77,16 @@ def test_pq_subspaces_and_exact_ties_match_full_tensor(monkeypatch, device, m, w
         inputs.append((tuple(t.shape), t.data_ptr()))
         return argmin(t, *args, **kwargs)
 
+    actual = quantize.encode_pq60(x, c, device=device, batch=128)
+    if device == 'cuda' and quantize._cuda_assignment() is not None:
+        np.testing.assert_array_equal(actual, quantize.encode_pq60(x, c, device=device, batch=1))
+        np.testing.assert_array_equal(actual[::-1], quantize.encode_pq60(x[::-1], c, device=device, batch=128))
+        assert not actual[0].any()
+    else:
+        np.testing.assert_array_equal(actual, np.concatenate(full))
+    # Exercise the library fallback explicitly, including its peak-memory
+    # contract. The fused CUDA kernel has independent per-stage witnesses.
+    monkeypatch.setattr(quantize, '_cuda_assignment', lambda: None)
     monkeypatch.setattr(torch, 'bmm', record)
     monkeypatch.setattr(torch.Tensor, 'argmin', observed)
     got = quantize.encode_pq60(x, c, device=device, batch=128)

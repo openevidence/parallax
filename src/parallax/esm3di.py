@@ -149,15 +149,17 @@ class ParallaxProstT5(nn.Module):
 
 def _load_encoder(raw, head, device, dtype):
     if str(device).startswith("cuda"):
-        from ._relative import RelativeEncoder, inference_config, supported, verify_relative_encoder_bitwise
+        from ._relative import RelativeEncoder, inference_config, supported, verified_attention
         if supported(device, dtype):
             parsed = inference_config(dict(raw), device)
-            if parsed is not None and verify_relative_encoder_bitwise(
+            mode = None if parsed is None else verified_attention(
                 str(device),
                 parsed.relative_attention_num_buckets,
                 parsed.relative_attention_max_distance,
                 parsed.layer_norm_epsilon,
-            ):
+            )
+            if mode is not None:
+                parsed._attn_implementation = mode
                 with torch.device("meta"):
                     model = ParallaxProstT5.__new__(ParallaxProstT5)
                     nn.Module.__init__(model)

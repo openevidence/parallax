@@ -19,13 +19,25 @@ _pending = ContextVar("parallax_pending_checkpoint", default=None)
 _startup_io = ContextVar("parallax_startup_io", default=None)
 
 
+def compiler_key():
+    """The installed Triton compiler's own cache identity, wherever exported."""
+    key = None
+    try:
+        from triton.runtime import cache
+        key = getattr(cache, "triton_key", None)
+    except ImportError:
+        pass
+    if key is None:
+        from triton.compiler.compiler import triton_key as key
+    return key()
+
+
 def _warm_compiler():
     # Triton computes this process-local, memoized installation fingerprint
     # before it can use even a perfectly warm compiler cache. Compute the
     # very same key, not a substitute based on version numbers or file dates.
     try:
-        from triton.runtime.cache import triton_key
-        triton_key()
+        compiler_key()
     except Exception:
         pass  # Optional optimization. The regular compiler path still runs.
 

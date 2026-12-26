@@ -1067,59 +1067,6 @@ class ParallaxIndex:
             )
 
 
-class _PooledTiles:
-    """Assign compacted rows only when rounding cannot change the outcome.
-
-    Store at most one physical tile of pending rows. Reuse cannot alter the
-    reduction shape, even in the worst case where every assignment is tied.
-    Each pending row returns to its original slot and matrix height before
-    committing the final product. Rows absent here were verified on disk.
-    """
-
-    def __init__(self, n, d, consume, preview=None):
-        self.n = n
-        self.origin = 0
-        self.consume = consume
-        self.preview = preview
-        capacity = min(n, PQ_TILE)
-        self.pos = np.empty(capacity, dtype=np.int64)
-        self.x = np.empty((capacity, d), dtype=np.float32)
-        self.used = 0
-
-    def push(self, ids, pooled):
-        for start in range(0, len(ids), PQ_TILE):
-            sl = slice(start, start + PQ_TILE)
-            idx, values = ids[sl] + self.origin, pooled[sl]
-            if self.preview is not None:
-                pending = self.preview(idx, values)
-                idx, values = idx[pending], values[pending]
-            if self.used + len(idx) > len(self.x):
-                self.flush()
-            target = slice(self.used, self.used + len(idx))
-            self.pos[target] = idx
-            self.x[target] = values
-            self.used += len(idx)
-
-    def flush(self):
-        if not self.used:
-            return
-        idx = self.pos[:self.used]
-        buf = np.empty_like(self.x)
-        start = 0
-        while start < self.used:
-            first = int(idx[start]) // PQ_TILE * PQ_TILE
-            stop = min(first + PQ_TILE, self.n)
-            end = int(np.searchsorted(idx, stop))
-            ids = idx[start:end]
-            tile = buf[:stop-first]
-            tile.fill(0.)
-            slots = ids - first
-            tile[slots] = self.x[start:end]
-            self.consume(ids, tile, slots)
-            start = end
-        self.used = 0
-
-
 def _center_rows(x, mean):
     for i in range(0, len(x), PQ_TILE):
         tile = x[i:i + PQ_TILE]
@@ -1140,7 +1087,7 @@ def _residue_columns(directory, size, first, values):
 
 def _encode_target_block(
     recs: list[tuple[str, str]], models: ParallaxModels, encode_chunk: int = 8192, _already_sorted: bool = False,
-    _reuse=None, _stable=None, _tiles=None,
+    _reuse=None, _consume=None,
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Encode a block of protein records into compact hot DP store (5 B/res) + raw float32 embeddings when not streamed."""
     names = [nm for nm, _ in recs]
@@ -1159,7 +1106,7 @@ def _encode_target_block(
     t_rvq = np.empty(tot, dtype=np.uint16)
     acquire = getattr(models, 'acquire_runner', lambda: models.runner)
     t_emb_raw = (np.zeros((n_t, acquire().hidden_size), dtype=np.float32)
-                 if _tiles is None else None)
+                 if _consume is None else None)
 
     dev = torch.device(models.device if (str(models.device).startswith("cuda") and torch.cuda.is_available()) else "cpu")
     aa_bg_log_t = torch.from_numpy(np.log(models.aa_bg)).to(dev)
@@ -1170,7 +1117,7 @@ def _encode_target_block(
     if _reuse is not None:
         if not _already_sorted:
             raise ValueError("Partial transfer requires canonical record order")
-        _reuse.transfer(encode_chunk, aa_list, t_offsets, t_aa, t_3di, t_rvq)
+        _reuse.transfer(aa_list, t_offsets, t_3di, t_rvq)
     if _already_sorted:
         canon_ord = np.arange(n_t, dtype=np.int64)
     else:
@@ -1199,23 +1146,11 @@ def _encode_target_block(
                 t_3di[ps_i:pe_i] = (s3_t1[ii] & np.uint8(0x1F)) | (t3_code << np.uint8(5))
                 c_aa.append(aa_arr); c_ps.append(pssm_l[ii]); spans.append((ps_i, pe_i))
             if c_aa:
-                # Stream the residue-wise posterior in the same physical
-                # row tiles already used by the residual quantizer. The
-                # codebook sequence and reduction order stay unchanged.
-                if _reuse is None:
-                    aa_host = np.concatenate(c_aa)
-                    ps_host = np.concatenate(c_ps, axis=0)
-                else:
-                    # Compact the encoder inputs, not a quantizer product.
-                    origin = int(t_offsets[s])
-                    aa_host = t_aa[origin:t_offsets[e]]
-                    ps_host = np.zeros((len(aa_host), c_ps[0].shape[1]), c_ps[0].dtype)
-                    for (ps_i, pe_i), scores in zip(spans, c_ps):
-                        ps_host[ps_i - origin:pe_i - origin] = scores
+                # Quantize only new residues, scattering them back to the
+                # canonical slots. The product no longer depends on height.
+                aa_host = np.concatenate(c_aa)
+                ps_host = np.concatenate(c_ps, axis=0)
                 rvq_sub = np.empty(len(aa_host), np.uint16)
-                if _stable is not None:
-                    from ._certificate import residues
-                    separated = np.empty(len(aa_host), dtype=bool)
                 for start in range(0, len(aa_host), RVQ_TILE):
                     region = slice(start, start + RVQ_TILE)
                     aa_c = torch.from_numpy(aa_host[region].astype(np.int64)).to(dev).clamp(max=19)
@@ -1225,29 +1160,20 @@ def _encode_target_block(
                     delta_m_g = (torch.log(p_post.clamp_min(1e-5)) - aa_bg_log_t) - b62_nats_t[aa_c]
                     del aa_c, ps_c, p_evo, p_post
                     packed = encode_rvq_4x16_tensor(delta_m_g, rvq_cb_t)
-                    if _stable is not None:
-                        separated[region] = residues(delta_m_g, rvq_cb_t, packed).cpu().numpy()
                     rvq_sub[region] = packed.cpu().numpy()
                     del delta_m_g, packed
                 del aa_host, ps_host
-                if _stable is not None:
-                    offsets = t_offsets[s:e+1] - t_offsets[s]
-                    errors = np.r_[0, np.cumsum(~separated, dtype=np.int64)]
-                    _stable[s:e] = np.diff(errors[offsets]) == 0
-                    del separated, errors
                 cur = 0
                 for ps_i, pe_i in spans:
-                    if _reuse is not None:
-                        cur = ps_i - origin
                     L = pe_i - ps_i
                     t_rvq[ps_i:pe_i] = rvq_sub[cur : cur + L]
                     cur += L
                 del rvq_sub
             del pssm_l, s3_t1, conf_l, c_ps, c_aa
-            if _tiles is None:
+            if _consume is None:
                 t_emb_raw[idxs] = pooled
             else:
-                _tiles.push(idxs, pooled)
+                _consume(idxs, pooled)
             del pooled
             gc.collect()
 
@@ -1302,9 +1228,10 @@ def index(
     """Stream-build a block-sharded mmap PARALLAX v2 index (5 B/res + 60 B/target PQ-60, zero persistent CSR).
 
     When `resume=True`, completed blocks whose content fingerprint, `block_aa_limit`, and model
-    SHA-256 match the current inputs can be skipped. A changed block from a compatible packed
-    encoder can also lend identical records with the same matrix geometry or a
-    verified unique choice of every code under float32 rounding.
+    SHA-256 match the current inputs can be skipped. With fixed calibration a compatible
+    packed encoder can also reuse identical rows across files, including after changing
+    the block size. The encoder and both codebooks evaluate each sequence
+    with an operation order independent of the surrounding records.
     Other records are recomputed in full, in the new canonical order. An older
     index without per-block checksums is read normally but rebuilt on its first
     resume. For caller-owned encoders, model_sha256 must identify the weights.
@@ -1348,7 +1275,7 @@ def index(
         previous = None
         if can_resume:
             meta, previous = _index_reuse.resume_block(
-                bdir, key, _sha256_file, recs_ord, fp, lend=lend,
+                bdir, history, recs_ord, fp, lend=lend,
             )
             if meta is not None:
                 total_targets += int(meta["n_targets"])
@@ -1364,7 +1291,7 @@ def index(
         done_p.unlink(missing_ok=True)
         if gpu:
             initial_peak = torch.cuda.max_memory_allocated(models.device)
-        stable = np.ones(len(recs_ord), dtype=bool) if lend else None
+
         def after_encode():
             nonlocal encode_peak
             if gpu:
@@ -1376,27 +1303,12 @@ def index(
                 if hasattr(net, 'release_turbo_scratch'):
                     net.release_turbo_scratch()
 
-        def consume(ids, tile, slots):
+        def consume(ids, rows):
             after_encode()
+            tile = np.array(rows, dtype=np.float32, order="C", copy=True)
             _center_rows(tile, t_emb_mean)
-            codes = _product_stage(models, owns_model, encode_peak, tile, pq_m,
-                                   encode_pq60, pq_centroids)
-            t_pq[ids] = codes[slots]
-            if stable is not None:
-                from ._certificate import certify_pooled
-                proved = np.ones(len(ids), dtype=bool)
-                certify_pooled(proved, tile[slots], pq_centroids, t_pq[ids], models.device)
-                stable[ids] &= proved
-
-        def preview(ids, rows):
-            # Prove the one possible winner, retaining ambiguous rows for
-            # the ordinary product at their original height and position.
-            from ._certificate import pooled_candidates
-            x = np.array(rows, dtype=np.float32, order="C", copy=True)
-            _center_rows(x, t_emb_mean)
-            codes, valid = pooled_candidates(x, pq_centroids, models.device)
-            t_pq[ids[valid]] = codes[valid]
-            return ~valid
+            t_pq[start + ids] = _product_stage(models, owns_model, encode_peak, tile, pq_m,
+                                                encode_pq60, pq_centroids)
 
         if t_emb_mean is None and fixed_center is not None:
             t_emb_mean = np.array(fixed_center, dtype=np.float32, copy=True)
@@ -1407,24 +1319,22 @@ def index(
         # Only the block used for calibration needs to retain the training
         # embeddings. Subsequent blocks use this same product tile by tile.
         t_pq = np.empty((len(recs_ord), pq_m), dtype=np.uint8)
-        tiles = (_PooledTiles(len(recs_ord), d, consume, preview if stable is not None else None)
-                 if t_emb_mean is not None and pq_centroids is not None else None)
+        from .quantize import _cuda_assignment
+        stream = t_emb_mean is not None and pq_centroids is not None and gpu and _cuda_assignment() is not None
         # A refresh reads the prior generation before opening any replacement
         # file. A learned calibration needs all its original training data.
         # Otherwise the final output columns stream in encoder order.
         n = len(recs_ord)
-        step = n if previous is not None or tiles is None else encode_chunk
+        step = n if previous is not None or not stream else encode_chunk
         t_offsets = np.zeros(n + 1, dtype=np.int64)
         names = []
         counts = np.zeros(20, dtype=np.int64)
         total = sum(len(seq) for _, seq in recs_ord)
         for start in range(0, max(1, n), max(1, step)):
             region = slice(start, start + step)
-            if tiles is not None:
-                tiles.origin = start
             group, offsets, aa, labels, codes, bias, t_emb_raw = _encode_target_block(
                 recs_ord[region], models, encode_chunk, _already_sorted=True, _reuse=previous,
-                _stable=None if stable is None else stable[region], _tiles=tiles,
+                _consume=consume if stream else None,
             )
             names.extend(group)
             t_offsets[start + 1:start + len(offsets)] = t_offsets[start] + offsets[1:]
@@ -1433,10 +1343,7 @@ def index(
             del aa, labels, codes, bias
         if t_offsets[-1] != total or len(names) != n:
             raise ValueError("Encoded record boundaries do not match the canonical input")
-        if tiles is not None:
-            tiles.flush()
-            del tiles
-        else:
+        if not stream:
             after_encode()
             if t_emb_mean is None:
                 acc64 = np.zeros(d, dtype=np.float64)
@@ -1454,10 +1361,7 @@ def index(
                                   encode_pq60, pq_centroids)
         if previous is not None:
             t_pq[previous.hit] = previous.pooled[previous.hit]
-            if stable is not None:
-                stable[previous.hit] = previous.proven[previous.hit]
             del previous
-        evidence = np.packbits(stable).tobytes().hex() if stable is not None else ""
         np.save(bdir / "t_offsets.npy", t_offsets)
         np.save(bdir / "t_pq.npy", t_pq)
         (bdir / "names.txt").write_text("\n".join(names) + ("\n" if names else ""))
@@ -1468,7 +1372,7 @@ def index(
             "block_aa_limit": int(block_aa_limit), "model_sha256": models.model_sha256,
             "fingerprint": fp, "t_bias_model": T_BIAS_MODEL_ID, "bg3_counts": bg3_counts,
         }, indent=2))
-        done_p.write_text(_index_reuse.marker(bdir, key, _sha256_file, evidence))
+        done_p.write_text(_index_reuse.marker(bdir, key, _sha256_file))
         total_targets += len(names)
         total_aa += b_aa
         if not quiet:
@@ -1476,16 +1380,20 @@ def index(
         del t_offsets, t_emb_raw, t_pq, names
         gc.collect()
 
-    for bid, recs_ord in _canonical_index.iter_canonical_target_blocks(
-        target_fasta, block_aa_limit, iter_sequences,
-    ):
-        _flush_block(bid, recs_ord)
-        block_id = bid + 1
+    with _index_reuse.History(blocks_root, key if can_resume else None, _sha256_file) as history:
+        for bid, recs_ord in _canonical_index.iter_canonical_target_blocks(
+            target_fasta, block_aa_limit, iter_sequences,
+        ):
+            _flush_block(bid, recs_ord)
+            block_id = bid + 1
 
     # Remove stale higher-numbered blocks if overwriting a larger index in place
     for old_b in sorted(blocks_root.glob("b*")):
         if old_b.is_dir() and int(old_b.name[1:]) >= block_id:
             shutil.rmtree(old_b)
+    for stale_prev in sorted(blocks_root.glob(".previous-*")):
+        if stale_prev.is_dir():
+            shutil.rmtree(stale_prev)
 
     manifest = {
         "format_version": 2,

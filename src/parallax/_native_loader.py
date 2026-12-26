@@ -179,7 +179,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
             continue
         try:
             cand = ctypes.CDLL(str(p))
-            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual"):
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending"):
                 _CACHED_CUDA_LIB = cand
                 _CACHED_CUDA_PATH = p
                 return cand
@@ -190,7 +190,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
     if jit_p is not None and jit_p.is_file():
         try:
             cand = ctypes.CDLL(str(jit_p))
-            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual"):
+            if check_native_abi(cand) and hasattr(cand, "parallax_cuda_fsw3_dual") and hasattr(cand, "parallax_cuda_rms1024_ascending"):
                 _CACHED_CUDA_LIB = cand
                 _CACHED_CUDA_PATH = jit_p
                 return cand

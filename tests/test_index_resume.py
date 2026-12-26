@@ -119,42 +119,10 @@ def test_only_proven_records_are_reused(tmp_path, change, monkeypatch):
     if change == "one-record":
         assert models.runner.seen == [protein_to_aa_idx("AAHI").tobytes()]
     elif change == "partial-product":
-        # Only the empty row does not intersect an altered residue product.
-        assert Counter(models.runner.seen) == Counter(protein_to_aa_idx(s).tobytes() for _, s in new if s)
+        # A changed matrix height does not invalidate unchanged sequences.
+        assert models.runner.seen == [protein_to_aa_idx("AAHII").tobytes()]
     else:
         assert len(models.runner.seen) == len(new)
-
-
-@pytest.mark.parametrize("lengths,chunk", [
-    ([0, 4, 0, 10, 1, 1, 1], 3),
-    ([7, 2, 15, 32, 9, 0, 1, 8], 4),
-    ([12, 0, 1, 3, 2, 24, 3, 4, 0, 6], 10),
-])
-def test_quantizer_geometry_per_record(lengths, chunk, monkeypatch):
-    from parallax import _index_reuse as reuse
-    monkeypatch.setattr(reuse, "PQ_TILE", 4)
-    monkeypatch.setattr(reuse, "RVQ_TILE", 8)
-    offsets = np.r_[0, np.cumsum(lengths)]
-    # Construct the actual input to each quantizer, and label every row by
-    # the number of rows participating in its product.
-    expected_rows = []
-    for start in range(0, len(lengths), reuse.PQ_TILE):
-        n = len(lengths[start:start + reuse.PQ_TILE])
-        expected_rows.extend([n] * n)
-    expected_residues = []
-    for start in range(0, len(lengths), chunk):
-        n = sum(lengths[start:start + chunk])
-        for a in range(0, n, reuse.RVQ_TILE):
-            actual = min(n - a, reuse.RVQ_TILE)
-            expected_residues.extend([actual] * actual)
-    got_rows, got_residues = [], []
-    for i, lo, hi, (width, tail, covered) in reuse._geometry(offsets, chunk):
-        assert (lo, hi) == (offsets[i], offsets[i+1])
-        got_rows.append(width)
-        got_residues.extend([reuse.RVQ_TILE] * (hi - lo - covered))
-        got_residues.extend([tail] * covered)
-    assert got_rows == expected_rows
-    assert got_residues == expected_residues
 
 
 @pytest.mark.parametrize("change", ["first-block", "center", "codebook", "missing-payload"])
@@ -215,7 +183,7 @@ def test_resume_repairs_incompatible_block_generation(tmp_path, monkeypatch, cha
 
 
 @pytest.mark.parametrize("damage", [False, True])
-def test_evidence_follows_exact_sequences_only(tmp_path, monkeypatch, damage):
+def test_only_unchanged_sequences_migrate(tmp_path, monkeypatch, damage):
     from parallax import _index_reuse as reuse
     models = _model()
     root = tmp_path / "existing"
@@ -223,53 +191,20 @@ def test_evidence_follows_exact_sequences_only(tmp_path, monkeypatch, damage):
     after = [("a", "GAPTA"), ("moved", "ED"), ("c", "IPWL"), ("new", "FSWGE")]
     _build(root, before, models)
     b = root / "blocks/b0000"
-    # A deterministic CPU encoder lets us isolate the proof-to-record join
-    # from the device test below. Mark ED (and the soon-to-change IPWK) safe.
-    names = (b / "names.txt").read_text().splitlines()
-    bits = np.packbits([name in ("b", "c") for name in names]).tobytes().hex()
-    key, _ = reuse.recipe(models, 8192, engine._sha256_file, (True, True), False)
-    mark = reuse.marker(b, key, engine._sha256_file, bits)
     if damage:
-        mark = mark.replace(":" + bits, ":ff")
-    (b / ".done").write_text(mark)
+        path = b / ".done"
+        path.write_text(path.read_text().rstrip() + ":ff\n")
     read = reuse.resume_block
     monkeypatch.setattr(reuse, "resume_block",
                         lambda *a, **kw: read(*a, lend=True))
     want = _build(tmp_path / "fresh", after, models)
     models.runner.seen.clear()
     assert _build(root, after, models, resume=True) == want
-    expect = [protein_to_aa_idx(s).tobytes() for _, s in after if damage or s != "ED"]
+    expect = [protein_to_aa_idx(s).tobytes() for _, s in after if damage or s not in ("ED", "GAPTA")]
     assert Counter(models.runner.seen) == Counter(expect)
 
 
-@pytest.mark.parametrize("k,d", [(16, 20), (256, 16)])
-def test_interval_requires_unique_finite_result(k, d):
-    import torch
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA arithmetic required")
-    pytest.importorskip("triton")
-    from parallax._certificate import separated
-    device = torch.device("cuda")
-    centers = torch.zeros((2, k, d), device=device, dtype=torch.float32)
-    centers[:, 1] = 1
-    centers[:, 2:] = 2
-    # Exactly at, or one float from, the first two midpoints. Neither
-    # winner is safe even when a library happens to resolve the tie stably.
-    rows = np.array([0., 1., .5, np.nextafter(np.float32(.5), np.float32(1)),
-                     np.nan, np.inf, -np.inf, 1e38, 1e-40, 0.], np.float32)
-    x = torch.from_numpy(rows).to(device)[:, None, None].expand(-1, 2, d)
-    n2 = (centers * centers).sum(dim=-1)
-    choices = torch.zeros((len(rows), 2), device=device, dtype=torch.int32)
-    choices[1] = 1
-    choices[3] = 1
-    choices[-1] = 1  # Incorrect proposed winner.
-    proof = separated(x, centers, n2, choices)
-    assert torch.all(proof[:2]).item() and not torch.any(proof[2:]).item()
-    perm = torch.randperm(len(rows), generator=torch.Generator().manual_seed(55))
-    assert torch.equal(proof[perm], separated(x[perm], centers, n2, choices[perm]))
-
-
-def test_certificate_and_fresh_match_through_changing_products(tmp_path, monkeypatch):
+def test_compact_transfer_matches_fresh_products(tmp_path, monkeypatch):
     import torch
     if not torch.cuda.is_available() or torch.backends.cuda.matmul.allow_tf32:
         pytest.skip("Requires full-precision GPU reductions")
@@ -287,8 +222,7 @@ def test_certificate_and_fresh_match_through_changing_products(tmp_path, monkeyp
     want = _build(tmp_path / "fresh", b, model, encode_chunk=7)
     model.runner.seen.clear()
     assert _build(root, b, model, encode_chunk=7, resume=True) == want
-    assert 0 < len(model.runner.seen) < len(b)
-    assert protein_to_aa_idx("TPS").tobytes() in model.runner.seen
+    assert model.runner.seen == [protein_to_aa_idx("TPS").tobytes()]
 
 
 
@@ -385,44 +319,27 @@ def test_recipe_cuda_unavailable_and_parked_runner(monkeypatch, tmp_path):
         assert ir.recipe(_ParkedModels("cuda:0"), 64, lambda _p: "deadbeef", (True, True), True) == (None, False)
 
 
-@pytest.mark.parametrize("width", [1, 3, 5, 11, 80])
-@pytest.mark.parametrize("modulus", [None, 1, 7, 103])
-def test_missing_group_slots_retain_physical_position(monkeypatch, width, modulus):
-    # Make a full and a partial product, with unchanged rows and complete
-    # runs of previously encoded rows that never reach the encoder.
-    tile = 11
-    monkeypatch.setattr(engine, "PQ_TILE", tile)
-    n, d = 79, 13
-    x = np.random.default_rng(123).standard_normal((n, d), dtype=np.float32)
-    chosen = np.array([i for i in range(n) if not 22 <= i < 47 and i % 5])
-    expected = chosen if modulus is None else chosen[chosen % modulus == 0]
-    seen, compacted = [], []
-    def preview(ids, rows):
-        compacted.extend(ids)
-        assert np.array_equal(rows, x[ids])
-        return ids % modulus == 0
-    def replay(ids, rows, slots):
-        start = int(ids[0]) // tile * tile
-        assert rows.shape == (min(n - start, tile), d)
-        assert np.array_equal(slots, ids - start)
-        assert np.array_equal(rows[slots], x[ids])
-        seen.extend(ids)
-    buf = engine._PooledTiles(n, d, replay, None if modulus is None else preview)
-    for start in range(0, n, width):
-        ids = chosen[(chosen >= start) & (chosen < start + width)]
-        buf.origin = start
-        buf.push(ids - start, x[ids])
-        assert buf.used <= tile
-    buf.flush()
-    assert np.array_equal(seen, expected)
-    if modulus is not None:
-        assert np.array_equal(compacted, chosen)
+def test_orphaned_previous_dirs_cleaned_after_index(tmp_path):
+    """P1-2: SIGKILL-orphaned blocks/.previous-* directories are cleaned after index()."""
+    models = _model()
+    rows = [("a", "ACDEFGHIK"), ("b", "LMNPQRSTV")]
+    root = tmp_path / "idx"
+    _build(root, rows, models)
+    orphan1 = root / "blocks" / ".previous-orphan1"
+    orphan1.mkdir(parents=True)
+    (orphan1 / "t_aa.npy").write_bytes(b"stale")
+    _build(root, rows, models, resume=True)
+    assert not orphan1.exists()
+    orphan2 = root / "blocks" / ".previous-orphan2"
+    orphan2.mkdir(parents=True)
+    _build(root, rows, models, resume=False)
+    assert not orphan2.exists()
 
 
 @pytest.mark.parametrize("width", [1, 3, 17, 61])
 def test_stream_matches_whole_block_and_recovery(tmp_path, width):
     model = _model()
-    # Every centroid ties. A compact height does not prove a single group.
+    # Every centroid ties. Leftmost assignment must not depend on the chunk.
     model.fold_manifold.pq_centroids_univ[:] = 0
     seqs = [(str(i), ("aT*?Wp" * i)[:i]) for i in range(58)]
     whole = _build(tmp_path / "whole", seqs, model, encode_chunk=len(seqs))
@@ -449,7 +366,7 @@ def test_residue_columns_keep_numpy_bytes(tmp_path, dtype):
 
 
 @pytest.mark.parametrize("tie", [True, False])
-def test_only_unproved_pooled_codes_reach_full_product(tmp_path, monkeypatch, tie):
+def test_compact_products_need_no_missing_slots(tmp_path, monkeypatch, tie):
     import torch
     if not torch.cuda.is_available() or torch.backends.cuda.matmul.allow_tf32:
         pytest.skip("Requires full-precision GPU reductions")
@@ -463,7 +380,7 @@ def test_only_unproved_pooled_codes_reach_full_product(tmp_path, monkeypatch, ti
     if tie:
         book[:, 7, :] = 0.
     # Compare both paths to the exact established product and all files a
-    # search loads. The checksum marker also binds the producer and evidence.
+    # search loads. The checksum marker also binds the producer.
     rows = [(str(i), aa + "IPP") for i, aa in enumerate("ACDEFGHIKLMNPQRSTVWY")]
     ref = _build(tmp_path / "whole", rows, model, encode_chunk=3)
     monkeypatch.setattr(reuse, "recipe", lambda *a, **kw: (b"known-row-encoder", True))
@@ -479,5 +396,246 @@ def test_only_unproved_pooled_codes_reach_full_product(tmp_path, monkeypatch, ti
     got = _build(out, rows, model, encode_chunk=3)
     assert {k: v for k, v in ref.items() if k.name != ".done"} == {
         k: v for k, v in got.items() if k.name != ".done"}
-    assert calls == ([(len(rows), model.hidden_size)] if tie else [])
+    assert calls == [(len(rows[start:start+3]), model.hidden_size) for start in range(0, len(rows), 3)]
     assert np.all(np.load(out / "blocks/b0000/t_pq.npy") == 2)
+
+
+@pytest.mark.parametrize("action", ["grow", "shrink", "damaged", "interrupted"])
+def test_canonical_rows_can_cross_blocks(tmp_path, monkeypatch, action):
+    import torch
+    if not torch.cuda.is_available():
+        pytest.skip("Packed product test requires CUDA")
+    from parallax import _index_reuse as reuse
+    # Choose the same-shape case deliberately: equal length records, three
+    # per block. Every retained record shifts by one physical file.
+    model = _model()
+    model.device = "cuda"
+    monkeypatch.setattr(reuse, "recipe", lambda *a, **kw: (b"known-row-encoder", True))
+    rows = [(f"row{i}", "QWT" + aa) for i, aa in enumerate("ACDEFGHIKLMNPQR")]
+    rows.sort(key=lambda row: hashlib.blake2b(protein_to_aa_idx(row[1]).tobytes(), digest_size=8).digest())
+    start, current, expected = rows[3:], rows, rows[:3]
+    if action == "shrink":
+        start, current, expected = rows, rows[3:], []
+    root = tmp_path / "store"
+    options = dict(block_aa_limit=12, encode_chunk=3)
+    _build(root, start[::-1], model, **options)
+    want = _build(tmp_path / "flat", current, model, **options)
+    if action == "damaged":
+        (root / "blocks/b0001/t_3di.npy").write_bytes(b"incomplete")
+        expected = expected + start[3:6]
+    if action == "interrupted":
+        original = engine._encode_target_block
+        count = 0
+        def interrupt(*args, **kwargs):
+            nonlocal count
+            count += 1
+            if count == 3:
+                raise InterruptedError
+            return original(*args, **kwargs)
+        with monkeypatch.context() as m:
+            m.setattr(engine, "_encode_target_block", interrupt)
+            with pytest.raises(InterruptedError):
+                _build(root, current, model, resume=True, **options)
+    model.runner.seen.clear()
+    assert _build(root, current[::-1], model, resume=True, **options) == want
+    if action != "interrupted":
+        assert Counter(model.runner.seen) == Counter(protein_to_aa_idx(s).tobytes() for _, s in expected)
+
+
+@pytest.mark.parametrize("before, after", [(12, 60), (60, 12), (8, 20)])
+@pytest.mark.parametrize("action", ["rename", "change", "damage", "interrupt"])
+def test_repartition_does_not_reencode_verified_content(tmp_path, monkeypatch, before, after, action):
+    import torch
+    if not torch.cuda.is_available():
+        pytest.skip("Packed product test requires CUDA")
+    from parallax import _index_reuse as reuse
+    model = _model()
+    model.device = "cuda"
+    # Distinct codewords far from any ambiguity even as the product height changes.
+    for cb in (model.rvq_cb, model.fold_manifold.pq_centroids_univ):
+        cb[:, 0, :] = 0
+        cb[:, 1:, :] = 1024
+    monkeypatch.setattr(reuse, "recipe", lambda *a, **kw: (b"fixed-encoder", True))
+    rows = [(f"row{i}", "HQK" + aa) for i, aa in enumerate("ACDEFGHIKLMNPQR")]
+    root = tmp_path / "old"
+    _build(root, rows, model, block_aa_limit=before, encode_chunk=3)
+    new = [(name + "_renamed", s) for name, s in rows]
+    expected = []
+    if action == "change":
+        new[2] = ("insertion", "RLPV")
+        expected = ["RLPV"]
+    if action == "damage":
+        old = root / "blocks/b0000"
+        expected = [dict(rows)[k] for k in (old / "names.txt").read_text().splitlines()]
+        (old / "t_rvq.npy").write_bytes(b"torn")
+    options = dict(block_aa_limit=after, encode_chunk=3)
+    want = _build(tmp_path / "fresh", new, model, **options)
+    if action == "interrupt":
+        original = engine._residue_columns
+        def interrupt(*args, **kwargs):
+            original(*args, **kwargs)
+            raise InterruptedError
+        with monkeypatch.context() as m:
+            m.setattr(engine, "_residue_columns", interrupt)
+            with pytest.raises(InterruptedError):
+                _build(root, new, model, resume=True, **options)
+    model.runner.seen.clear()
+    assert _build(root, new[::-1], model, resume=True, **options) == want
+    if action != "interrupt":
+        assert Counter(model.runner.seen) == Counter(protein_to_aa_idx(s).tobytes() for s in expected)
+
+
+@pytest.mark.parametrize("before, after", [(12, 60), (60, 12)])
+def test_repartition_invalidates_fitted_calibration(tmp_path, before, after):
+    model = _model()
+    model.fold_manifold = None
+    rows = [(f"row{i}", "HQK" + aa) for i, aa in enumerate("ACDEFGHIKLMNPQR")]
+    root = tmp_path / "old"
+    _build(root, rows, model, block_aa_limit=before)
+    want = _build(tmp_path / "fresh", rows, model, block_aa_limit=after)
+    model.runner.seen.clear()
+    assert _build(root, rows, model, resume=True, block_aa_limit=after) == want
+    assert Counter(model.runner.seen) == Counter(protein_to_aa_idx(s).tobytes() for _, s in rows)
+
+
+def _midpoint_cases(m, k, d):
+    # Power-of-two grids make both products and single-step sums exact
+    # in binary64 before rounding once to binary32 at each coordinate.
+    rng = np.random.default_rng(109)
+    c = rng.integers(-65536, 65536, size=(m, k, d)).astype(np.float32) / 65536.
+    c[:, 2:] *= 16.
+    x = np.vstack([((c[:, 0] + c[:, 1]) / 2.).reshape(1, -1),
+                   rng.integers(-65536, 65536, size=(1, m * d)).astype(np.float32) / 65536.])
+    return x, c
+
+
+def _row_nearest(values, centers):
+    import torch
+    n, m, d = values.shape
+    n2 = (centers * centers).sum(dim=-1).cpu().numpy()
+    x = values.double().cpu().numpy()
+    c = centers.double().cpu().numpy()
+    acc = np.zeros((n, m, centers.shape[1]), dtype=np.float32)
+    for j in range(d):
+        acc = (acc + x[:, :, j, None] * c[None, :, :, j]).astype(np.float32)
+    return (n2 - 2. * acc).argmin(axis=2).astype(np.uint8)
+
+
+@pytest.mark.parametrize("m,d", [(64, 16), (60, 8), (5, 19)])
+def test_row_order_nearest_site(m, d):
+    import torch
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    pytest.importorskip("triton")
+    x, c = _midpoint_cases(m, 256, d)
+    c[:, -1] = c[:, 0]
+    x = np.concatenate([x, c[:, 0].reshape(1, -1)])
+    expected = _row_nearest(torch.as_tensor(x.reshape(-1, m, d)), torch.as_tensor(c, device="cuda"))
+    assert not expected[-1].any()
+    for cut in (1, 2, 3):
+        got = quantize.encode_pq60(x, c, device="cuda", batch=cut)
+        np.testing.assert_array_equal(got, expected)
+        rev = quantize.encode_pq60(x[::-1], c, device="cuda", batch=cut)
+        np.testing.assert_array_equal(rev[::-1], expected)
+
+
+def test_row_order_residual_stages():
+    import torch
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    pytest.importorskip("triton")
+    x, c = _midpoint_cases(1, 16, 20)
+    # Rows sit near the first two sites at different stages of the residual.
+    d = c.shape[-1]
+    near = (c[:, 0] + c[:, 1]).reshape(1, -1) / 2.
+    samples = [near]
+    for j in range(d):
+        for direction in (0., 1.):
+            point = near.copy()
+            point[0, j] = np.nextafter(point[0, j], np.float32(direction))
+            samples.append(point)
+    rem = values = torch.as_tensor(np.vstack([x, *samples]), device="cuda")
+    cb = torch.as_tensor(np.concatenate([c * 2. ** -i for i in range(4)]), device="cuda")
+    target = np.zeros(len(values), dtype=np.int32)
+    for stage in range(4):
+        site = _row_nearest(rem[:, None], cb[stage:stage+1]).ravel()
+        target |= site.astype(np.int32) << (4 * stage)
+        rem = rem - cb[stage][torch.as_tensor(site, device="cuda").long()]
+    for cut in (1, 3, 16, len(values)):
+        got = quantize.encode_rvq_4x16_tensor(values, cb, batch=cut)
+        np.testing.assert_array_equal(got.cpu().numpy(), target)
+        rev = quantize.encode_rvq_4x16_tensor(values.flip(0), cb, batch=cut)
+        np.testing.assert_array_equal(rev.flip(0).cpu().numpy(), target)
+
+
+@pytest.mark.parametrize("caps", [(12, 60), (60, 12)])
+def test_tied_rows_do_not_require_reencoding(tmp_path, monkeypatch, caps):
+    import torch
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    pytest.importorskip("triton")
+    from parallax import _index_reuse as reuse
+    model = _model()
+    model.device = "cuda"
+    for book in (model.rvq_cb, model.fold_manifold.pq_centroids_univ):
+        book.fill(0.)
+    # The stub has fixed, explicitly row-local outputs. Only the product
+    # arithmetic and the authenticated transfer protocol are under test.
+    monkeypatch.setattr(reuse, "recipe", lambda *a, **kw: (b"fixed-encoder", True))
+    rows = [(str(i), "HQK" + aa) for i, aa in enumerate("ACDEFGHIKLMNPQR")]
+    out = tmp_path / "old"
+    _build(out, rows, model, block_aa_limit=caps[0], encode_chunk=5)
+    new = [("renamed-" + i, s) for i, s in rows[1:]] + [("dup", rows[3][1]), ("new", "WQKQ")]
+    want = _build(tmp_path / "fresh", new, model, block_aa_limit=caps[1], encode_chunk=5)
+    model.runner.seen.clear()
+    assert _build(out, new[::-1], model, block_aa_limit=caps[1], encode_chunk=5, resume=True) == want
+    assert model.runner.seen == [protein_to_aa_idx("WQKQ").tobytes()]
+
+
+def test_duplicate_sources_and_colliding_hashes_do_not_lose_records(tmp_path, monkeypatch):
+    from parallax import _index_reuse as reuse
+    # Force identical content keys in every file. Only normalized byte
+    # comparisons can distinguish the missing record and exact duplicates.
+    monkeypatch.setattr(reuse, "_key", lambda _: b"same")
+    monkeypatch.setattr(reuse, "_aa_digest_bytes", lambda _: b"same")
+    monkeypatch.setattr(reuse, "recipe", lambda *a, **kw: (b"fixed-encoder", True))
+    model = _model()
+    rows = [(str(i), seq) for i, seq in enumerate(["ACD"] * 9 + ["AAA", "AYF", "AGR", "ACC"])]
+    root = tmp_path / "multi"
+    _build(root, rows, model, block_aa_limit=3)
+    updated = rows + [("extra", "DDD"), ("new", "ACD"), ("dup", "ACC")]
+    expected = _build(tmp_path / "fresh", updated, model, block_aa_limit=300)
+    model.runner.seen.clear()
+    assert _build(root, updated[::-1], model, block_aa_limit=300, resume=True) == expected
+    assert model.runner.seen == [protein_to_aa_idx("DDD").tobytes()]
+
+
+def test_model_ownership_changes_generation():
+    from parallax import _index_reuse as reuse
+    model = _model()
+    def key(owned):
+        return reuse.recipe(model, 10, engine._sha256_file, (True, True), owned)[0]
+    assert key(False) and key(True) and key(False) != key(True)
+
+
+@pytest.mark.parametrize("k,d", [(16, 20), (256, 16)])
+def test_assignment_nonfinite_empty_and_equal_distances(k, d):
+    import torch
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    pytest.importorskip("triton")
+    from parallax._assignment import nearest
+    x = torch.zeros((6, d), device="cuda")
+    c = torch.ones((1, k, d), device="cuda")
+    c[:, :2] = 2.
+    x[1] = 2.
+    x[2, -1] = float("nan")
+    x[3] = -float("inf")
+    x[4] = float("inf")
+    x[5] = torch.finfo(torch.float32).tiny / 2.
+    norms = (c * c).sum(dim=-1)
+    assert nearest(x[:0], c, norms).shape == (0, 1)
+    assert nearest(x, c, norms).ravel().tolist() == [2, 0, 0, 0, 0, 2]
+    c[:, -2:] = float("nan")
+    norms = (c * c).sum(dim=-1)
+    assert nearest(x[:1], c, norms).item() == k - 2

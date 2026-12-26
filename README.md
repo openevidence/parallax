@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.29.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.29.0)
+[![Release](https://img.shields.io/badge/release-v0.29.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.29.1)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,23 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.29.0
+## What's New in v0.29.1
+
+- **Portable Packed ProstT5 Across PyTorch 2.5–2.16:** Verifies the packed Triton encoder directly against the installed Transformers backbone and uses unsplit cuBLASLt reductions plus selectable `rms1024` accumulation order, eliminating silent fallback on PyTorch 2.5.1 / Triton 3.1 / Transformers 4.48.3 with zero cross-`--block-aa` drift across layouts.
+- **Record-Wise Fixed-Order Quantization & 5×–11× Faster Repartition `--resume` (Net -144 Production LOC):** Replaces height-dependent matrix-product PQ/RVQ assignment and interval certificates with a single fixed binary32 FMA order (`_assignment.py`) and cross-block/repartition transfer. Splitting 1 → 4 blocks (+1,000 seqs) drops from 59.363 s to **11.157 s** (**5.32×** faster) and merging 4 → 1 blocks drops from 57.454 s to **5.323 s** (**10.79×** faster, 4,326 → **2,970 MiB** VRAM, -949.0 MB host RAM), both 100% byte-exact to fresh rebuilds.
+- **Honest Tradeoff & Full Verification:** Unsplit portable reductions and row-local quantization add +4.97 s on a fresh 20k L40S build (53.398 → 58.368 s) while lowering host RAM (5,861.2 → **5,715.5 MB**) and GPU VRAM (4,326 → **4,324 MiB**). All 5/5 null classes have 0 false calls (identical to v0.29.0); 415 passed, 1 skipped GPU pytest + CPU wave-split PASS (ABI 18/7/11).
+
+### v0.29.1 Paired CLI Repartition & `makedb` Summary (L40S, vs. v0.29.0)
+
+| Benchmark | v0.29.0 | v0.29.1 | Notes |
+|---|---:|---:|---|
+| CATH40 4-block → 1-block merge (`--resume`) wall (L40S) | 57.454 s | 5.323 s | 10.79× faster, 2970 MiB VRAM, byte-exact DB |
+| CATH40 4-block → 1-block merge (`--resume`) host RSS (L40S) | 5859.2 MB | 4910.2 MB | -949.0 MB host RAM, -1356 MiB VRAM |
+| CATH40 1-block → 4-block split (`--resume`) wall (L40S) | 59.363 s | 11.157 s | 5.32× faster, 4198 MiB VRAM, byte-exact DB |
+| CATH40 1-block → 4-block split (`--resume`) host RSS (L40S) | 5722.0 MB | 5286.4 MB | -435.6 MB host RAM |
+| CATH40 fresh 20k `makedb` host RSS (L40S) | 5861.2 MB | 5715.5 MB | -145.8 MB host RAM, 4324 MiB VRAM (58.368 s wall) |
+
+### Highlights from v0.29.0
 
 - **Exact Incremental `makedb --resume` & Streamed Product Quantization (Pure Python, Zero C++/CUDA/ABI Changes):** Row-local IEEE-754 interval certificates (`_certificate.py`) and cryptographic build recipes (`_index_reuse.py`) let `parallax makedb --resume` reuse verified completed blocks and unchanged certified records across updated FASTAs with 100% byte-exact parity to fresh builds.
 - **12.89× Faster Incremental Updates & Bounded Streamed Host RAM:** Updating a 68,706-target CATH40 database (+1,500 new sequences) on L40S drops from 183.371 s to **14.231 s** (**12.89×** faster) at 4,320 MiB VRAM and 5,715.7 MB host RAM, while streamed fresh builds also run faster (183.371 → **180.375 s**) with -445.2 MB lower host RAM (6,434.0 → **5,988.8 MB**) and byte-exact index & search outputs.
@@ -446,7 +462,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.29.0},
+  version = {0.29.1},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.29.1] - 2026-12-26
+
+### Added & Changed
+- **Portable Packed ProstT5 Across PyTorch 2.5–2.16 (`src/parallax/_relative.py`, `src/parallax/_lt.py`, `src/parallax/esm3di.py`, `src/parallax/csrc/fsw3_dual_cuda.cu`, `src/parallax/_native_loader.py`):**
+  - Verifies the packed Triton ProstT5 encoder directly against the installed Transformers backbone and dispatches unsplit cuBLASLt reductions plus ascending/descending `rms1024` accumulation, eliminating silent fallback on PyTorch 2.5.1 / Triton 3.1 / Transformers 4.48.3 and delivering zero cross-`--block-aa` drift across all layouts on both PyTorch 2.5.1 and 2.16.
+- **Record-Wise Fixed-Order Quantization & Repartition Transfer (`src/parallax/_assignment.py`, `src/parallax/_index_reuse.py`, `src/parallax/quantize.py`, `src/parallax/engine.py`, `src/parallax/_checkpoint.py` — Removes `_certificate.py`, Net -144 Production LOC):**
+  - Replaces height-dependent matrix-product PQ/RVQ assignment and interval certificates with one fixed binary32 FMA order (`_assignment.py`, row-local and layout-invariant) and cross-block/repartition `--resume` transfer so splitting or merging `--block-aa` partitions reuses unchanged records without re-encoding them.
+  - Preserves all FP32/TF32 strictness guards, `bool(owned)` + Triton compiler-key + CUDA-assignment recipe binding, `blocks/.previous-*` orphan cleanup, and CPU `encode_chunk` invariance (row-local streaming gated on `_cuda_assignment()`).
+
+### Benchmark Highlights & Verification (Paired vs. v0.29.0, L40S, `benchmarks/v0291_paired_summary.json`)
+- **10.79× Faster Repartition Merge & 5.32× Faster Repartition Split (100% Byte-Exact vs. Fresh Rebuild):**
+  - CATH40 21k → 20k 4-block to 1-block merge (`--resume`): 57.454 → **5.323 s** (**10.79×** faster), peak GPU VRAM 4,326 → **2,970 MiB** (-31.3%), host `VmHWM` 5,859.2 → **4,910.2 MB** (-949.0 MB), byte-exact vs. fresh build.
+  - CATH40 20k → 21k 1-block to 4-block split (+1,000 seqs, `--block-aa 900000 --resume`): 59.363 → **11.157 s** (**5.32×** faster), peak GPU VRAM 4,308 → **4,198 MiB**, host `VmHWM` 5,722.0 → **5,286.4 MB** (-435.6 MB), byte-exact vs. fresh build.
+  - Fresh 20k `makedb` uses lower host `VmHWM` (5,861.2 → **5,715.5 MB**) and lower GPU VRAM (4,326 → **4,324 MiB**) with +4.97 s wall (53.398 → 58.368 s) from unsplit portable reductions and row-local fixed-order quantization.
+- **Full Verification:** All 5/5 null classes have 0 false calls (100% identical to v0.29.0); 415 passed, 1 skipped GPU pytest + CPU wave-split PASS; strict C++ `-Wall -Wextra -Werror` & CUDA `nvcc` compile clean (ABI 18/7/11).
+
 ## [0.29.0] - 2026-12-25
 
 ### Added & Changed

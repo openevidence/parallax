@@ -63,6 +63,24 @@ _FIT_ROWS = 120_000
 _FIT_GROUP = 12
 
 
+def _float_tensor(values):
+    # A one-row slice of a reversed matrix can be C-contiguous yet have
+    # a negative leading stride. Flatten in logical order before the view.
+    a = np.asarray(values, dtype=np.float32)
+    return torch.from_numpy(a.ravel()).view(a.shape)
+
+
+def _cuda_assignment():
+    """Fused row kernel on installations with the optional CUDA compiler."""
+    try:
+        from ._assignment import nearest
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton":
+            raise
+        return None
+    return nearest
+
+
 def pq_workspace(shape: tuple[int, int], m: int, *, fit: bool) -> int:
     """Peak temporary tensor bytes for fitting or assigning one PQ tile."""
     n, d = map(int, shape)
@@ -74,6 +92,10 @@ def pq_workspace(shape: tuple[int, int], m: int, *, fit: bool) -> int:
         rows, sub = min(n, _FIT_ROWS), min(m, _FIT_GROUP)
         # Input, one product, one extra plane of norms, reductions and int64 assignments.
         words = codebook + rows * (d + (sub + 1) * PQ_K + 3 * sub)
+    elif _cuda_assignment() is not None:
+        # One temporary for the squared norms, or the input and compact
+        # output of one tile. No row-by-centroid score matrix is written.
+        words = codebook + max(codebook, min(n, PQ_TILE) * (d + m))
     else:
         # The input and its transpose overlap; only the latter coexists with the product.
         rows = min(n, PQ_TILE)
@@ -173,12 +195,17 @@ def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", 
         return np.empty((0, M), dtype=np.uint8)
     use_gpu = str(device).startswith("cuda") and torch.cuda.is_available()
     dev = torch.device(device if use_gpu else "cpu")
-    c_t = torch.from_numpy(np.ascontiguousarray(centroids, dtype=np.float32)).to(dev)
-    c2 = (c_t * c_t).sum(dim=-1).unsqueeze(1)
+    c_t = _float_tensor(centroids).to(dev)
+    c2 = (c_t * c_t).sum(dim=-1)
+    assign = _cuda_assignment() if use_gpu else None
     out = np.empty((N, M), dtype=np.uint8)
     for s in range(0, N, batch):
         e = min(N, s + batch)
-        xb = torch.from_numpy(np.ascontiguousarray(emb_c[s:e], dtype=np.float32)).to(dev).reshape(e - s, M, ds)
+        xb = _float_tensor(emb_c[s:e]).to(dev).reshape(e - s, M, ds)
+        if assign is not None:
+            out[s:e] = assign(xb, c_t, c2).cpu().numpy()
+            del xb
+            continue
         xm = xb.permute(1, 0, 2).contiguous()
         # Retain the complete batched product shape: changing even the
         # number of subspaces can change GPU dot rounding at a midpoint.
@@ -187,7 +214,7 @@ def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", 
         del xb
         dist = torch.bmm(xm, c_t.transpose(1, 2))
         del xm
-        dist.mul_(-2.0).add_(c2)
+        dist.mul_(-2.0).add_(c2.unsqueeze(1))
         out[s:e] = dist.argmin(dim=-1).transpose(0, 1).to(torch.uint8).cpu().numpy()
         del dist
     return out
@@ -410,19 +437,23 @@ def pq60_topk_windows_cosine(
 
 @torch.no_grad()
 def encode_rvq_4x16_tensor(residuals_gpu: torch.Tensor, cb_gpu: torch.Tensor, batch: int = RVQ_TILE) -> torch.Tensor:
-    """Zero-copy on-GPU RVQ 4x16 encoder returning int32 codes directly on GPU via addmm."""
+    """Zero-copy on-GPU RVQ 4x16 encoder returning int32 codes directly on GPU."""
     N = int(residuals_gpu.shape[0])
     dev = residuals_gpu.device
     out_i32 = torch.empty(N, dtype=torch.int32, device=dev)
     c_norm2 = (cb_gpu * cb_gpu).sum(dim=2)
-    cb_t = cb_gpu.transpose(1, 2).contiguous()
+    assign = _cuda_assignment() if dev.type == "cuda" else None
+    cb_t = cb_gpu.transpose(1, 2).contiguous() if assign is None else None
     for s in range(0, N, batch):
         e = min(N, s + batch)
         rem = residuals_gpu[s:e].to(torch.float32)
         packed = torch.zeros(e - s, dtype=torch.int32, device=dev)
         for st in range(4):
-            scores = torch.addmm(c_norm2[st], rem, cb_t[st], beta=1.0, alpha=-2.0)
-            a = scores.argmin(dim=1)
+            if assign is not None:
+                a = assign(rem, cb_gpu[st:st+1], c_norm2[st:st+1]).flatten().long()
+            else:
+                scores = torch.addmm(c_norm2[st], rem, cb_t[st], beta=1.0, alpha=-2.0)
+                a = scores.argmin(dim=1)
             packed |= (a.to(torch.int32) << (4 * st))
             if st < 3:
                 rem = rem - cb_gpu[st][a]

@@ -1,0 +1,125 @@
+{
+  "version": "0.29.1",
+  "base_version": "0.29.0",
+  "base_sha": "c9964025f09df771ffee16b9e2c0c1a17c1f0bc8",
+  "tested_src_sha": "e082d2843ef439b2db7c965b91b74f287b09d166",
+  "hardware": "Modal L40S 48 GB (8 CPU, 32 GiB RAM, one-shot CLI subprocesses, warm Triton cache)",
+  "gpu_pytest": "415 passed, 1 skipped, 2 warnings",
+  "cpu_wave_split": "2 passed, 1 skipped, 412 deselected",
+  "paired_cli_l40s": {
+    "v0.29.0": {
+      "fresh_20k": {
+        "wall_s": 53.398,
+        "vram_mib": 4326,
+        "vmhwm_mb": 5861.25
+      },
+      "split_1to4_21k": {
+        "wall_s": 59.363,
+        "vram_mib": 4308,
+        "vmhwm_mb": 5722.01,
+        "db_exact_vs_fresh": true
+      },
+      "merge_4to1_20k": {
+        "wall_s": 57.454,
+        "vram_mib": 4326,
+        "vmhwm_mb": 5859.22,
+        "db_exact_vs_fresh": true
+      }
+    },
+    "v0.29.1": {
+      "fresh_20k": {
+        "wall_s": 58.368,
+        "vram_mib": 4324,
+        "vmhwm_mb": 5715.48
+      },
+      "split_1to4_21k": {
+        "wall_s": 11.157,
+        "vram_mib": 4198,
+        "vmhwm_mb": 5286.43,
+        "db_exact_vs_fresh": true,
+        "speedup_x": 5.321
+      },
+      "merge_4to1_20k": {
+        "wall_s": 5.323,
+        "vram_mib": 2970,
+        "vmhwm_mb": 4910.21,
+        "db_exact_vs_fresh": true,
+        "speedup_x": 10.794
+      }
+    }
+  },
+  "null_classes_5_of_5_exact_parity": {
+    "c1_rev_1e3": [
+      0,
+      0
+    ],
+    "c1_rev_1e5": [
+      0,
+      0
+    ],
+    "c1_polyg_1e3": [
+      0,
+      0
+    ],
+    "c1_polyg_1e5": [
+      0,
+      0
+    ],
+    "c2_tshuf_exact": [
+      0,
+      0
+    ],
+    "c2_3b_exact": [
+      0,
+      0
+    ],
+    "c2_k10_vs_k1000": [
+      0,
+      0
+    ],
+    "c3_seed_flip_share": [
+      0.0,
+      0.0
+    ],
+    "c4_ab_1e3": [
+      0,
+      0
+    ],
+    "c4_ab_1e5": [
+      0,
+      0
+    ],
+    "c4_ba_1e3": [
+      0,
+      0
+    ],
+    "c4_ba_1e5": [
+      0,
+      0
+    ],
+    "c5_unif_500_1e3": [
+      0,
+      0
+    ],
+    "c5_unif_500_1e5": [
+      0,
+      0
+    ],
+    "c5_unif_1500_1e3": [
+      0,
+      0
+    ],
+    "c5_unif_1500_1e5": [
+      0,
+      0
+    ],
+    "c5_unif_5000_1e3": [
+      0,
+      0
+    ],
+    "c5_unif_5000_1e5": [
+      0,
+      0
+    ]
+  }
+}

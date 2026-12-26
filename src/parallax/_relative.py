@@ -137,7 +137,24 @@ def _torch_rms_ref(x, gamma, eps):
     return gamma * y.to(gamma.dtype)
 
 
-def _try_normalize(x, gamma, eps):
+def _packed_rms_ref(x, gamma, eps):
+    """Match the 1024-wide warp kernel regardless of Torch's reduction tree."""
+    squared = x.float().square().reshape(-1, 8, 32, 4)
+    parts = squared[:, 0]
+    for j in range(1, 8):
+        parts = parts + squared[:, j]
+    rows = parts[..., 0]
+    for j in range(1, 4):
+        rows = rows + parts[..., j]
+    while rows.shape[-1] > 1:
+        left, right = rows.chunk(2, dim=-1)
+        rows = left + right
+    mean = rows.view(*x.shape[:-1], 1) / 1024
+    y = x * torch.rsqrt(mean + eps)
+    return gamma * y.to(gamma.dtype)
+
+
+def _try_normalize(x, gamma, eps, *, packed=False):
     if (
         torch.is_grad_enabled()
         or not x.is_cuda
@@ -157,7 +174,7 @@ def _try_normalize(x, gamma, eps):
         or torch.cuda.is_current_stream_capturing()
     ):
         return None
-    fn = _rms_kernel(x.device.index)
+    fn = _rms_kernel(x.device.index, packed=packed)
     if fn is None:
         return None
     y = torch.empty_like(x)
@@ -170,8 +187,8 @@ def _try_normalize(x, gamma, eps):
     return y
 
 
-@functools.lru_cache(maxsize=8)
-def _rms_kernel(dev_idx: int = 0):
+@functools.lru_cache(maxsize=16)
+def _rms_kernel(dev_idx: int = 0, *, packed=False):
     if os.environ.get("PARALLAX_DISABLE_RMS1024", "").strip().lower() in ("1", "true", "yes"):
         return None
     if not torch.cuda.is_available():
@@ -181,16 +198,31 @@ def _rms_kernel(dev_idx: int = 0):
         return None
     from ._native_loader import load_native_cuda_lib
     lib = load_native_cuda_lib()
-    fn = getattr(lib, "parallax_cuda_rms1024", None) if lib is not None else None
-    if fn is None:
+    if lib is None:
         return None
-    fn.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_float, ct.c_void_p]
-    fn.restype = ct.c_int
     try:
         dev = torch.device(f"cuda:{dev_idx}")
         gen = torch.Generator(device="cpu").manual_seed(2026)
         eps = 1e-6
         with torch.cuda.device(dev), torch.no_grad():
+            # Identify Torch's warp reduction by round-to-even at 2**24. For
+            # ascending offsets the unit addends round away individually;
+            # descending offsets combine the two units before lane zero.
+            probe = torch.zeros((_RMS_MIN_ROWS, 1024), device=dev, dtype=torch.float32)
+            probe[0, 0] = 2**24
+            probe[0, 4] = probe[0, 12] = 1
+            total = float(probe.mean(-1)[0].item()) * 1024
+            if total not in (2**24, 2**24 + 2):
+                return None
+            # The packed schedule, unlike the framework twin, always uses
+            # descending shuffle distances. Verify it against its own tree.
+            suffix = "_ascending" if not packed and total == 2**24 else ""
+            reference = _packed_rms_ref if packed else _torch_rms_ref
+            fn = getattr(lib, "parallax_cuda_rms1024" + suffix, None)
+            if fn is None:
+                return None
+            fn.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_void_p, ct.c_float, ct.c_void_p]
+            fn.restype = ct.c_int
             g = torch.randn(1024, generator=gen, dtype=torch.float32).to(device=dev, dtype=torch.bfloat16).contiguous()
             for rows in (16, 17, 19, 33, 4096):
                 x = torch.randn((rows, 1024), generator=gen, dtype=torch.float32).to(device=dev, dtype=torch.bfloat16).contiguous()
@@ -202,7 +234,7 @@ def _rms_kernel(dev_idx: int = 0):
                     x[4, 0] = float("inf")
                     x[5, 0] = float("-inf")
                     x[6, 0] = float("nan")
-                y_ref = _torch_rms_ref(x, g, eps)
+                y_ref = reference(x, g, eps)
                 y_cu = torch.empty_like(x)
                 err = fn(rows, x.data_ptr(), g.data_ptr(), y_cu.data_ptr(), float(eps), torch.cuda.current_stream().cuda_stream)
                 if err != 0:
@@ -223,11 +255,13 @@ class _Norm(nn.Module):
         self.weight = nn.Parameter(torch.empty(cfg.d_model))
         self.epsilon = cfg.layer_norm_epsilon
 
-    def forward(self, x):
-        values = _try_normalize(x, self.weight, self.epsilon)
+    def forward(self, x, *, packed=False):
+        packed = packed and x.shape[-1] == 1024
+        values = _try_normalize(x, self.weight, self.epsilon, packed=packed)
         if values is not None:
             return values
-        return _torch_rms_ref(x, self.weight, self.epsilon)
+        reference = _packed_rms_ref if packed else _torch_rms_ref
+        return reference(x, self.weight, self.epsilon)
 
 
 class _Projection(_layers.Linear):
@@ -289,9 +323,19 @@ class _Block(nn.Module):
             q = p.q(v, storage[:count]).view(shape).transpose(1, 2)
             k = p.k(v, storage[count:2 * count]).view(shape).transpose(1, 2)
             value = p.v(v, storage[2 * count:3 * count]).view(shape).transpose(1, 2)
-        h = F.scaled_dot_product_attention(
-            q, k, value, attn_mask=bias, dropout_p=0.0, scale=1.0, is_causal=False,
-        )
+        if getattr(self.config, "_attn_implementation", "sdpa") == "eager":
+            # T5's eager path rounds logits and probabilities back to the
+            # projection dtype. Its BF16 output is not bitwise SDPA.
+            scores = torch.matmul(q, k.transpose(-1, -2))
+            scores += bias
+            weights = F.softmax(scores.float(), dim=-1).to(scores.dtype)
+            del scores
+            h = torch.matmul(weights, value)
+            del weights
+        else:
+            h = F.scaled_dot_product_attention(
+                q, k, value, attn_mask=bias, dropout_p=0.0, scale=1.0, is_causal=False,
+            )
         del q, k, value
         h = h.transpose(1, 2).contiguous().reshape(*v.shape[:-1], -1)
         del v
@@ -309,7 +353,9 @@ _TRITON_IMPORT_TRIED = False
 
 
 def _get_triton_varlen_kernel():
-    global _TRITON_VARLEN_KERNEL, _TRITON_IMPORT_TRIED
+    # Some JITs resolve annotations only in the defining module, not
+    # through a closure. Keep this import lazy on machines without Triton.
+    global _TRITON_VARLEN_KERNEL, _TRITON_IMPORT_TRIED, tl
     if _TRITON_IMPORT_TRIED:
         return _TRITON_VARLEN_KERNEL
     _TRITON_IMPORT_TRIED = True
@@ -332,7 +378,6 @@ def _get_triton_varlen_kernel():
             D_KV: tl.constexpr,
             BLOCK_M: tl.constexpr,
             BLOCK_N: tl.constexpr,
-            GROUPED_KEYS: tl.constexpr,
         ):
             pid_m = tl.program_id(0)
             pid_bh = tl.program_id(1)
@@ -375,13 +420,15 @@ def _get_triton_varlen_kernel():
                 m_ij = tl.maximum(m_i, tl.max(qk, 1))
                 p = tl.exp(qk - m_ij[:, None])
                 alpha = tl.exp(m_i - m_ij)
-                if GROUPED_KEYS:
-                    # Preserve the reduction of 8 contiguous groups of 8 lanes.
-                    tl.static_assert(BLOCK_N == 64)
-                    ps = tl.reshape(p, (BLOCK_M, 8, 8))
-                    l_i = l_i * alpha + tl.sum(tl.sum(ps, 2), 1)
-                else:
-                    l_i = l_i * alpha + tl.sum(p, 1)
+                # Explicit FP32 tree in the order of a 64-key tensor-core fragment:
+                # adjacent pairs, then strides 8, 16, 32, 4, 2.
+                tl.static_assert(BLOCK_N == 64)
+                pairs = tl.sum(tl.reshape(p, (BLOCK_M, 32, 2)), 2)
+                four = tl.sum(tl.reshape(pairs, (BLOCK_M, 4, 2, 4)), 2)
+                eight = tl.sum(tl.reshape(four, (BLOCK_M, 2, 2, 4)), 2)
+                sixteen = tl.sum(eight, 1)
+                lanes = tl.sum(tl.reshape(sixteen, (BLOCK_M, 2, 2)), 1)
+                l_i = l_i * alpha + tl.sum(lanes, 1)
                 acc = acc * alpha[:, None] + tl.dot(p.to(q.dtype), v)
                 m_i = m_ij
 
@@ -749,34 +796,34 @@ class RelativeEncoder(nn.Module):
         qkv = self._pk_big_buf[: N_tok * 3 * Z].view(N_tok, 3 * Z)
         h_ff = self._pk_big_buf[: N_tok * int(c.d_ff)].view(N_tok, int(c.d_ff))
         blk_m = blk_n = 64
-        # SM8x (Ampere/Ada) MMA2 reduces a 128-wide head across eight 8-lane
-        # groups; preserve that grouping explicitly on the narrower 4-warp CTA.
-        # SM90+ uses native row reduction (exact on H100; minor BF16 rounding
-        # shifts on Blackwell with unchanged search accuracy).
-        grouped_keys = D_KV == 128 and torch.cuda.get_device_capability(x.device)[0] == 8
         grid = ((int(max_seqlen) + blk_m - 1) // blk_m, B * H)
         from ._lt import packed_projections
         with packed_projections(x, c, plan_capacity) as (qkvp, op, wip, wop):
             for blk in self.encoder.block:
                 att, ff = blk.layer
-                v = att.layer_norm(x)
+                v = att.layer_norm(x, packed=True)
                 qkvp(v, blk._w_qkv_t, qkv)
                 kern[grid](
                     qkv, bias_1d, cu_seqlens_i32, seqlens_i32, attn_out,
                     qkv.stride(0), attn_out.stride(0), bias_1d.stride(0), int(max_seqlen),
                     N_HEADS=H, D_KV=D_KV, BLOCK_M=blk_m, BLOCK_N=blk_n,
-                    GROUPED_KEYS=grouped_keys, num_warps=4, num_stages=1,
+                    num_warps=4, num_stages=1,
                 )
                 # The previous feed-forward write also covered the padding.
                 if real_tokens < N_tok:
                     attn_out[real_tokens:].zero_()
-                op(attn_out, blk._o_wt, x)
+                # T5 rounds each projection to BF16 before adding the residual.
+                # A nonzero beta in cuBLASLt may instead add it in FP32. Use
+                # the dead normalized inputs as the two product destinations.
+                op(attn_out, blk._o_wt, v)
+                x.add_(v)
                 del v
-                v2 = ff.layer_norm(x)
+                v2 = ff.layer_norm(x, packed=True)
                 wip(v2, blk._wi_wt, h_ff)
+                wop(h_ff, blk._wo_wt, v2)
+                x.add_(v2)
                 del v2
-                wop(h_ff, blk._wo_wt, x)
-        return self.encoder.final_layer_norm(x)[:real_tokens]
+        return self.encoder.final_layer_norm(x, packed=True)[:real_tokens]
 
 
 def _relative_cache_path(dev, n_buckets: int, max_dist: int, eps: float):
@@ -800,7 +847,6 @@ def _relative_cache_path(dev, n_buckets: int, max_dist: int, eps: float):
     return cdir / f"rel_enc_twin_{h}.ok", key
 
 
-@functools.lru_cache(maxsize=8)
 def verify_relative_encoder_bitwise(
     device_str: str,
     n_buckets: int,
@@ -809,17 +855,24 @@ def verify_relative_encoder_bitwise(
     force_recheck: bool = False,
 ) -> bool:
     """Load-time bitwise twin self-test against stock HF T5EncoderModel (fails closed)."""
+    return verified_attention(device_str, n_buckets, max_dist, eps, force_recheck) is not None
+
+
+def verified_attention(device_str, n_buckets, max_dist, eps, force_recheck=False):
+    """Return the reference implementation actually checked on this installation."""
     if os.environ.get("PARALLAX_DISABLE_RELATIVE_ENCODER", "").strip().lower() in ("1", "true", "yes"):
-        return False
+        return None
     try:
         dev = torch.device(device_str)
         if not supported(dev, torch.bfloat16):
-            return False
+            return None
         cache_p, cache_key = _relative_cache_path(dev, n_buckets, max_dist, eps)
         if (not force_recheck) and cache_p.is_file():
             try:
-                if cache_p.read_text().strip() == f"PASS:{cache_key}":
-                    return True
+                proof = cache_p.read_text().strip()
+                for mode in ("eager", "sdpa"):
+                    if proof == f"PASS:{mode}:{cache_key}":
+                        return mode
             except OSError:
                 pass
         from transformers import T5Config, T5EncoderModel
@@ -844,10 +897,14 @@ def verify_relative_encoder_bitwise(
         }
         cfg = make_config(tiny_raw)
         if cfg is None:
-            return False
+            return None
         with torch.cuda.device(dev), torch.no_grad(), torch.random.fork_rng(devices=[dev]):
             torch.manual_seed(2026)
             ref = T5EncoderModel(T5Config(**tiny_raw)).to(device=dev, dtype=torch.bfloat16).eval()
+            mode = ref.config._attn_implementation
+            if mode not in ("eager", "sdpa"):
+                return None
+            cfg._attn_implementation = mode
             rel = RelativeEncoder(cfg).to(device=dev, dtype=torch.bfloat16).eval()
             rel.load_state_dict(ref.state_dict(), strict=True)
             ids_u = torch.randint(1, 30, (2, 34), device=dev, dtype=torch.long)
@@ -858,7 +915,7 @@ def verify_relative_encoder_bitwise(
             am_p[1, 29:] = 0
             work = rel._work([(2, 34, True), (2, 34, False)])
             if work is None:
-                return False
+                return None
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=True):
                 y_ref_u = ref(input_ids=ids_u, attention_mask=am_u).last_hidden_state
                 y_rel_u = rel(ids_u, am_u, _workspace=(work, True)).last_hidden_state
@@ -870,10 +927,10 @@ def verify_relative_encoder_bitwise(
                 try:
                     cache_p.parent.mkdir(parents=True, exist_ok=True)
                     tmp_p = cache_p.with_name(f".{cache_p.name}.{os.getpid()}.tmp")
-                    tmp_p.write_text(f"PASS:{cache_key}\n")
+                    tmp_p.write_text(f"PASS:{mode}:{cache_key}\n")
                     os.replace(tmp_p, cache_p)
                 except OSError:
                     pass
-            return ok
+            return mode if ok else None
     except Exception:
-        return False
+        return None

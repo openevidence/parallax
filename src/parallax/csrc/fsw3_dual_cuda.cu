@@ -3364,7 +3364,7 @@ namespace {
 using bf = __nv_bfloat16;
 struct alignas(8) RmsPacket { bf a[4]; };
 
-template<int Width = 1024>
+template<bool Ascending, int Width = 1024>
 __global__ void rms1024(int rows, const RmsPacket* __restrict__ x,
                         const RmsPacket* __restrict__ gamma, RmsPacket* __restrict__ y,
                         float eps) {
@@ -3390,7 +3390,10 @@ __global__ void rms1024(int rows, const RmsPacket* __restrict__ x,
     #pragma unroll
     for (int i = 1; i < 4; ++i) s = __fadd_rn(s, sums[i]);
     #pragma unroll
-    for (int d = 16; d > 0; d >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, d));
+    for (int step = 1; step < 32; step <<= 1) {
+        const int d = Ascending ? step : 16 / step;
+        s = __fadd_rn(s, __shfl_down_sync(0xffffffffu, s, d));
+    }
     s = __shfl_sync(0xffffffffu, s, 0);
     const float ms = __fmul_rn(s, 1.0f / Width);
     const float inv = rsqrtf(__fadd_rn(ms, eps));
@@ -3410,8 +3413,9 @@ __global__ void rms1024(int rows, const RmsPacket* __restrict__ x,
 } // namespace
 #endif
 
-extern "C" int parallax_cuda_rms1024(int rows, const void* px, const void* pg,
-                                     void* py, float eps, cudaStream_t stream) {
+template<bool Ascending>
+static int launch_rms(int rows, const void* px, const void* pg,
+                      void* py, float eps, cudaStream_t stream) {
 #if defined(PARALLAX_HAS_CUDA_BF16)
     if (rows < 16 || rows > (1 << 19) || !px || !pg || !py || px == py || pg == py ||
         !std::isfinite(eps) || eps <= 0.0f ||
@@ -3419,7 +3423,7 @@ extern "C" int parallax_cuda_rms1024(int rows, const void* px, const void* pg,
         return int(cudaErrorInvalidValue);
     }
     constexpr int warps = 4;
-    rms1024<<<(rows + warps - 1) / warps, warps * 32, 0, stream>>>(
+    rms1024<Ascending><<<(rows + warps - 1) / warps, warps * 32, 0, stream>>>(
         rows, static_cast<const RmsPacket*>(px), static_cast<const RmsPacket*>(pg),
         static_cast<RmsPacket*>(py), eps);
     return int(cudaGetLastError());
@@ -3427,6 +3431,16 @@ extern "C" int parallax_cuda_rms1024(int rows, const void* px, const void* pg,
     (void)rows; (void)px; (void)pg; (void)py; (void)eps; (void)stream;
     return int(cudaErrorNotSupported);
 #endif
+}
+
+extern "C" int parallax_cuda_rms1024(int rows, const void* px, const void* pg,
+                                     void* py, float eps, cudaStream_t stream) {
+    return launch_rms<false>(rows, px, pg, py, eps, stream);
+}
+
+extern "C" int parallax_cuda_rms1024_ascending(int rows, const void* px, const void* pg,
+                                               void* py, float eps, cudaStream_t stream) {
+    return launch_rms<true>(rows, px, pg, py, eps, stream);
 }
 
 

@@ -24,6 +24,8 @@ _F32, _BF16, _COMPUTE_F32 = 0, 14, 68
 _TRANSA, _TRANSPOSE = 3, 1
 _EPILOGUE, _RELU = 7, 2
 _MAX_WORKSPACE_BYTES = 1
+_REDUCTION_SCHEME_MASK = 3
+_NO_REDUCTION = 0
 _ALIGNMENT = 256  # cuBLASLt default minimum buffer alignment, bytes
 _DEFAULT_WORKSPACE_BYTES = 32 << 20  # PyTorch standard 32 MiB cuBLASLt workspace fallback
 _P, _I, _S, _U, _L = ct.c_void_p, ct.c_int, ct.c_size_t, ct.c_uint64, ct.c_int64
@@ -120,10 +122,10 @@ atexit.register(_cleanup_handles)
 
 
 class _Projection:
-    def __init__(self, owner, stack, rows, k, n, full, *, residual=False, relu=False):
+    def __init__(self, owner, stack, rows, k, n, full, *, relu=False):
         self.owner = owner
         self.shapes = ((rows, k), (n, k), (rows, n))
-        self.alpha, self.beta = ct.c_float(1), ct.c_float(int(residual))
+        self.alpha, self.beta = ct.c_float(1), ct.c_float(0)
         api = owner.api
         self.desc = _make(stack, api, "MatmulDesc", _COMPUTE_F32, _F32)
         _set(api.MatmulDescSetAttribute, self.desc, _TRANSA, _I(_TRANSPOSE))
@@ -171,6 +173,9 @@ class _PlanSet:
         self.pref = _make(stack, api, "MatmulPreference")
         self.stream = torch.cuda.current_stream(self.device).cuda_stream
         self.required = 0
+        # The same algorithm descriptor can still choose a different
+        # split-K tree at each row count. Keep each dot product local.
+        _set(api.MatmulPreferenceSetAttribute, self.pref, _REDUCTION_SCHEME_MASK, _I(_NO_REDUCTION))
         ws_lim = _workspace_limit_bytes()
         _set(api.MatmulPreferenceSetAttribute, self.pref, _MAX_WORKSPACE_BYTES, _S(ws_lim))
 
@@ -186,9 +191,9 @@ def _plans(x, config, rows, capacity):
         f = int(config.d_ff)
         plans = (
             _Projection(group, stack, rows, d, 3 * z, capacity),
-            _Projection(group, stack, rows, z, d, capacity, residual=True),
+            _Projection(group, stack, rows, z, d, capacity),
             _Projection(group, stack, rows, d, f, capacity, relu=True),
-            _Projection(group, stack, rows, f, d, capacity, residual=True),
+            _Projection(group, stack, rows, f, d, capacity),
         )
         yield group, plans
 

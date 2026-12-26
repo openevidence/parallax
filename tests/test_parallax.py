@@ -439,7 +439,7 @@ def test_issue2_symmetric_stop_penalty_across_all_kernels():
     for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
         if lib is not None:
             fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
-            assert int(fn()) == 17
+            assert int(fn()) == 18
     # Also verify CUDA DP stop-codon symmetry when GPU is available
     import torch
     if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
@@ -471,7 +471,7 @@ def test_native_loader_search_order_and_abi_guard():
     assert len(paths) >= 2
     assert paths[0].parent.name == "parallax"
     assert paths[-1].parent.name == "_native"
-    assert NATIVE_ABI_VERSION == 17
+    assert NATIVE_ABI_VERSION == 18
     lib = load_native_cpu_lib()
     if lib is not None:
         assert loaded_cpu_lib_path() in paths
@@ -1197,7 +1197,8 @@ def test_v102_avx2_int16_flag_and_rescore_parity(tmp_path):
     cxx = _os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++")
     if cxx is None:
         pytest.skip("No C++ compiler available")
-    cpp_src = Path(__file__).resolve().parents[1] / "src" / "parallax" / "csrc" / "parallax_fast.cpp"
+    import parallax
+    cpp_src = Path(parallax.__file__).resolve().parent / "csrc" / "parallax_fast.cpp"
     so_out = tmp_path / "libparallax_avx2_test.so"
     subprocess.run([cxx, "-O3", "-fPIC", "-shared", "-std=c++17", "-fopenmp", "-mavx2", str(cpp_src), "-o", str(so_out)], check=True)
     lib = ctypes.CDLL(str(so_out))

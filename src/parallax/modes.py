@@ -282,9 +282,21 @@ def _blastp_chunk_against_block(
                     csr["w_m11"], csr["n_m11_keys"], csr["w_3di"], csr["n_3di_keys"], 1,
                 )
 
+            def statistics():
+                tau = compute_tau_batch_cpu(s_offsets, q_aa_flat, True)
+                # Single-block profile search will need these read-only target
+                # identities. Compute them on the existing statistics worker
+                # while the device is walking the independent posting lists.
+                if csr_gpu is not None and requests is not None and not pass2_joint_only:
+                    from ._iterative import get_block_digests
+                    from ._host_arrays import _encode_names_cached
+                    get_block_digests(blk)
+                    _encode_names_cached(blk.names, cache_it=True)
+                return tau
+
             cand_t, stored_ids, q_tau = _stream.prefilter_with_statistics(
                 _run_pref, (win_q_idx, win_q_off, win_q_len), k_init, k_cap, csr_gpu is not None,
-                compute_tau_batch_cpu, s_offsets, q_aa_flat, True,
+                statistics,
             )
             valid_m = cand_t >= 0
             w_ids, _ = np.nonzero(valid_m)
@@ -375,11 +387,7 @@ def _blastp_chunk_against_block(
 
             if len(pair_q) > 0:
                 if use_gpu_blk and len(pair_q) >= 65536:
-                    keys_g = (torch.from_numpy(pair_q.astype(np.int64)).to(dev, non_blocking=True) << 32) | torch.from_numpy(pair_t.astype(np.int64)).to(dev, non_blocking=True)
-                    u_g = torch.unique(keys_g, sorted=True)
-                    u_np = u_g.cpu().numpy()
-                    pair_q = (u_np >> 32).astype(np.int32)
-                    pair_t = (u_np & 0xFFFFFFFF).astype(np.int32)
+                    return _stream.unique_pairs(pair_q, pair_t, skip_keys, dev)
                 else:
                     ord_d = np.lexsort((pair_t, pair_q))
                     pair_q = pair_q[ord_d]; pair_t = pair_t[ord_d]
@@ -453,8 +461,8 @@ def _blastp_chunk_against_block(
         need_j = np.zeros(rx, dtype=bool)
         need_fold = np.zeros(rx, dtype=bool)
         b_fold = np.zeros(rx, dtype=np.float64)
-        for start in range(0, rx, tile):
-            i = slice(start, start + tile)
+
+        def initial(i):
             if not (pass2_joint_only and use_joint_channel):
                 need_e[i] = clamped_exp_evalue(
                     bonf * cal_e.K0 * p_areas_e[i], (_LAM_E_UB * cal_e.lam0 * inv_sq_tau[i]) * sc_evo[i],
@@ -468,6 +476,8 @@ def _blastp_chunk_against_block(
                 need_fold[i] = clamped_exp_evalue(
                     bonf * K_c_p * p_areas_c[i], harmonic_upper_bound(x, fm.b_max),
                 ) <= evalue
+
+        _stream.independent_slices(rx, tile, initial)
         if fm is not None:
             ids = np.flatnonzero(need_fold)
             if len(ids):
@@ -476,12 +486,14 @@ def _blastp_chunk_against_block(
                     q_fold_conf=q_fconf, c_cal=models.c_cal, sub_info=sub_info, device=dev,
                 )
             del ids
-            for start in range(0, rx, tile):
-                i = slice(start, start + tile)
+
+            def update(i):
                 x = (_LAM_J_UB * lam_c_p * inv_sq_tau[i]) * sc_jnt[i]
                 need_j[i] |= clamped_exp_evalue(
                     bonf * K_c_p * p_areas_c[i], harmonic_upper_bound(x, b_fold[i]),
                 ) <= evalue
+
+            _stream.independent_slices(rx, tile, update)
         if use_layer2_comp:
             e_only_i = np.flatnonzero(need_e & ~need_j)
             if len(e_only_i) > 0:
@@ -590,8 +602,8 @@ def _blastp_chunk_against_block(
         lo = np.empty(n, np.float64)
         keep = np.empty(n, dtype=bool)
         tile = max(1, _stream.hardware_bytes(t_gpu) // (12 * np.dtype('f8').itemsize)) if use_gpu_blk else n
-        for start in range(0, n, tile):
-            i = slice(start, start+tile)
+
+        def lower_bound(i):
             r = nom_idx[i]
             inv = inv_sq_tau[r]
             e = clamped_exp_evalue(
@@ -612,6 +624,8 @@ def _blastp_chunk_against_block(
                 e = np.minimum(e, j)
                 keep[i] &= e <= evalue
             lo[i] = e
+
+        _stream.independent_slices(n, tile, lower_bound)
         if not np.any(keep):
             t_accum['t_evalue_s'] += time.perf_counter() - t3
             return None
@@ -823,7 +837,7 @@ def blastp(
     own_model = models is None
     if own_model:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
-    idx = target_index if isinstance(target_index, ParallaxIndex) else ParallaxIndex(target_index)
+    idx = target_index if isinstance(target_index, ParallaxIndex) else ParallaxIndex(target_index, _device=models.device)
     idx.check_model_compatibility(models)
     from ._execution import prepare_inputs
     n_files = len(idx.blocks)
@@ -957,12 +971,7 @@ def blastp(
             ):
                 p_parts = []
                 if not multi_block:
-                    p_prev = None
-                    if prev_by_bi is not None and prev_by_bi.get(0):
-                        p_prev = (
-                            np.array([x[0] for x in prev_by_bi[0]], dtype=np.int32),
-                            np.array([x[1] for x in prev_by_bi[0]], dtype=np.int32),
-                        )
+                    p_prev = prev_by_bi.get(0) if prev_by_bi is not None else None
                     d_out = [] if save_dense else None
                     bh = _blastp_chunk_against_block(
                         p_names, p_lens, p_off, p_aa, p_3di, p_al_j, p_al_p, p_al_z, p_bias,
@@ -1131,9 +1140,9 @@ def blastp(
                                         dn_q_b.append(sq_v); dn_t_b.append(st_v)
                             if save_dense and dn_q_b:
                                 dense_cache_p1[bi] = (np.concatenate(dn_q_b), np.concatenate(dn_t_b))
-                        if prev_by_bi is not None and prev_by_bi.get(bi):
-                            pq_l.append(np.array([x[0] for x in prev_by_bi[bi]], dtype=np.int32))
-                            pt_l.append(np.array([x[1] for x in prev_by_bi[bi]], dtype=np.int32))
+                        if prev_by_bi is not None and bi in prev_by_bi:
+                            pq_l.append(prev_by_bi[bi][0])
+                            pt_l.append(prev_by_bi[bi][1])
                         if not pq_l:
                             continue
                         pq_b = np.concatenate(pq_l); pt_b = np.concatenate(pt_l)
@@ -1188,12 +1197,12 @@ def blastp(
                     cur_fpq, cur_bid, cur_fpt, cur_ev, cur_bs, cur_tb, cur_sl = (
                         fpq, b_ids_arr, fpt, f_ev, f_bits, tb_all, f_sl
                     )
-                    seed_guar_by_q: list[dict[tuple[int, int], float]] = [{} for _ in range(Nq)]
+                    seed_guar_by_q = [{} for _ in range(Nq)] if n_iters > 2 else None
                     # A working copy is needed only between refinement rounds.
                     q_3di_cur = q_3di_flat.copy() if n_iters > 2 else q_3di_flat
                     q_prof_cur = q_3di_prof.copy() if n_iters > 2 else q_3di_prof
                     q_bias_cur = q_bias.copy() if n_iters > 2 else q_bias
-                    prev_seed_sigs = [b"" for _ in range(Nq)]
+                    prev_seed_sigs = [b"" for _ in range(Nq)] if n_iters > 2 else None
                     active_cand = list(range(Nq))
                     _rvq_lut_it = rvq_conf_scale_lut(getattr(models, "c_cal", None), getattr(idx, "t_conf_packed", False))
 
@@ -1260,7 +1269,7 @@ def blastp(
 
                         if _it == n_iters:
                             dense_cache_p1.clear()
-                            seed_guar_by_q.clear()
+                            seed_guar_by_q = None
                         act_gpu = None
                         if use_gpu and len(act_aa) > 0:
                             act_gpu = {
@@ -1295,7 +1304,7 @@ def blastp(
                         # Fast vectorized columnar Pass-1 + Pass-2 merge (0 Python per-row dicts, <0.3s on 3.2M rows!)
                         if requests is not None:
                             # Non-active queries and active queries with one locus never need an overlap test.
-                            need = np.array([len(loc) != 1 for loc in prof_round['loci_by_ai']], dtype=bool)
+                            need = prof_round['loci_by_ai'].counts != 1
                             if np.any(need):
                                 by_query = np.zeros(Nq, dtype=bool)
                                 by_query[ref_q] = need
@@ -1323,7 +1332,7 @@ def blastp(
                                 requests.fill(pr_res[5])
                             requests.sources.pop(1, None)
 
-                        loci_by_ai = prof_round["loci_by_ai"]
+                        loci_by_ai = [prof_round["loci_by_ai"].rows(i) for i in range(len(ref_q))]
                         self_dig_by_ai = prof_round["self_dig_by_ai"]
                         n_rd_f = float(n_iters)
                         ref_q_arr = np.array(ref_q, dtype=np.int32)

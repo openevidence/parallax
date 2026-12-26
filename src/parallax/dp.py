@@ -16,7 +16,7 @@ import numpy as np
 
 _TCONF_SQRT_LUT = np.array([1.0, 0.0, 0.40824829, 0.57735027, 0.70710678, 0.81649658, 0.91287093, 1.0], dtype=np.float32)
 import torch
-from numba import njit, prange
+from ._fallback import njit, prange
 
 
 _KA_3DI_EQ_CACHE: dict[bytes, tuple[np.ndarray, float, int]] = {}
@@ -638,6 +638,13 @@ _cand_cu = _load_cuda_lib()
 if _cand_cu is not None:
     try:
         _CUDA_LIB = _cand_cu
+        _CUDA_LIB.parallax_cuda_target_bias.argtypes = (
+            [ctypes.c_int] + [ctypes.c_void_p] * 4 + [ctypes.c_double] * 2
+            + [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p])
+        _CUDA_LIB.parallax_cuda_target_bias.restype = ctypes.c_int
+        _CUDA_LIB.parallax_cuda_readonly_to_device.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        _CUDA_LIB.parallax_cuda_readonly_to_device.restype = ctypes.c_int
         _CUDA_LIB.parallax_cuda_upload_tables.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         _CUDA_LIB.parallax_cuda_upload_tables.restype = ctypes.c_int
         if hasattr(_CUDA_LIB, "parallax_cuda_set_rvq_conf_lut"):

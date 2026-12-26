@@ -17,6 +17,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+from . import _layers
+
 
 # Bound shared projection scratch for packed inference; this is also the
 # geometry at which the device chooses its canonical reduction schedule.
@@ -228,7 +230,7 @@ class _Norm(nn.Module):
         return _torch_rms_ref(x, self.weight, self.epsilon)
 
 
-class _Projection(nn.Linear):
+class _Projection(_layers.Linear):
     def forward(self, x, storage=None):
         if storage is None:
             return super().forward(x)
@@ -266,13 +268,13 @@ class _Block(nn.Module):
         p.q = _Projection(d, z, bias=False)
         p.k = _Projection(d, z, bias=False)
         p.v = _Projection(d, z, bias=False)
-        p.o = nn.Linear(z, d, bias=False)
+        p.o = _layers.Linear(z, d, bias=False)
         if first:
-            p.relative_attention_bias = nn.Embedding(c.relative_attention_num_buckets, c.num_heads)
+            p.relative_attention_bias = _layers.Embedding(c.relative_attention_num_buckets, c.num_heads)
         att.layer_norm = _Norm(c)
         q = ff.DenseReluDense = nn.Module()
         q.wi = _Projection(d, c.d_ff, bias=False)
-        q.wo = nn.Linear(c.d_ff, d, bias=False)
+        q.wo = _layers.Linear(c.d_ff, d, bias=False)
         ff.layer_norm = _Norm(c)
 
     def forward(self, x, bias, storage=None):
@@ -399,9 +401,9 @@ class RelativeEncoder(nn.Module):
         c = self.config = cfg
         if c.is_decoder or c.model_type != "t5":
             raise ValueError("Expected an encoder-only T5 checkpoint")
-        self.shared = nn.Embedding(c.vocab_size, c.d_model)
+        self.shared = _layers.Embedding(c.vocab_size, c.d_model)
         s = self.encoder = nn.Module()
-        s.embed_tokens = nn.Embedding(c.vocab_size, c.d_model)
+        s.embed_tokens = _layers.Embedding(c.vocab_size, c.d_model)
         s.block = nn.ModuleList(_Block(c, i == 0) for i in range(c.num_layers))
         s.final_layer_norm = _Norm(c)
 
@@ -482,7 +484,7 @@ class RelativeEncoder(nn.Module):
             x = block(x, bias, scratch)
         return SimpleNamespace(last_hidden_state=self.encoder.final_layer_norm(x))
 
-    def prepare_turbo(self) -> bool:
+    def prepare_turbo(self, *, _compiler=None) -> bool:
         """Prepare zero-dependency pure-BF16 fused-QKV + cuDNN SM90 SDPA + addmm epilogue runner (no Triton/Python.h needed!)."""
         import os as _os
         self._turbo_err = ""
@@ -534,6 +536,8 @@ class RelativeEncoder(nn.Module):
         with torch.no_grad():
             ref_h = self.forward(ids_pad, mask_pad).last_hidden_state
 
+        if _compiler is not None:
+            _compiler.result()
         kern = _get_triton_varlen_kernel()
         if kern is not None and int(self.config.d_kv) in (16, 32, 64, 128):
             try:

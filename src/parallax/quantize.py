@@ -158,15 +158,66 @@ def encode_pq60(emb_c: np.ndarray, centroids: np.ndarray, device: str = "cuda", 
 
 
 import ctypes as _ctypes
-_PQ_CUDA_FN = None
+_PQ_CUDA_FN = _PQ_RANK = _PQ_CHOOSE = None
 try:
     from .dp import _CUDA_LIB as _PQ_CUDA_LIB
     if _PQ_CUDA_LIB is not None and hasattr(_PQ_CUDA_LIB, "parallax_cuda_pq_lut"):
         _PQ_CUDA_LIB.parallax_cuda_pq_lut.argtypes = [_ctypes.c_int] * 4 + [_ctypes.c_void_p] * 4
         _PQ_CUDA_LIB.parallax_cuda_pq_lut.restype = _ctypes.c_int
         _PQ_CUDA_FN = _PQ_CUDA_LIB.parallax_cuda_pq_lut
+        _PQ_RANK = _PQ_CUDA_LIB.parallax_cuda_pq_rank
+        _PQ_RANK.argtypes = [_ctypes.c_int] * 4 + [_ctypes.c_void_p] * 8
+        _PQ_RANK.restype = _ctypes.c_int
+        _PQ_CHOOSE = _PQ_CUDA_LIB.parallax_cuda_pq_choose
+        _PQ_CHOOSE.argtypes = [_ctypes.c_int] * 3 + [_ctypes.c_void_p] * 6
+        _PQ_CHOOSE.restype = _ctypes.c_int
 except Exception:
-    _PQ_CUDA_FN = None
+    _PQ_CUDA_FN = _PQ_RANK = _PQ_CHOOSE = None
+
+
+def _pq_rank_tile(lut, codes, group, bias, norm, rank):
+    """Return the FP32 scores and exact lexicographic int64 keys together."""
+    nt, m = codes.shape
+    nq = lut.shape[0]
+    dev = lut.device
+    if (lut.is_cuda and _PQ_RANK is not None and PQ_K == 256 and group in (15, 16)
+            and 0 < nq <= 65535 and 0 < nt < 2**31 - 256 and 0 < m < 2**31 // 256
+            and all(x.device == dev and x.is_contiguous() for x in (lut, bias, norm, rank))
+            and lut.shape == (nq, m * 256) and bias.numel() == nq and norm.numel() == nt
+            and rank.numel() == nt and codes.device == dev and codes.dtype == torch.uint8
+            and lut.dtype == bias.dtype == norm.dtype == torch.float32 and rank.dtype == torch.int32):
+        with torch.cuda.device(dev):
+            transposed = codes.T.contiguous()
+            scores = torch.empty((nq, nt), dtype=torch.float32, device=dev)
+            keys = torch.empty((nq, nt), dtype=torch.int64, device=dev)
+            args = transposed, lut, bias, norm, rank, scores, keys
+            rc = _PQ_RANK(nq, nt, m, group, *(x.data_ptr() for x in args),
+                          torch.cuda.current_stream(dev).cuda_stream)
+            if rc:
+                raise RuntimeError(f"CUDA product-code ranking failed with error {rc}")
+            return scores, keys
+    scores = (_pq_accumulate(lut, codes, group) - bias) * norm.unsqueeze(0)
+    rounded = torch.round(scores.to(torch.float64) * 1e6).to(torch.int64)
+    return scores, (rounded << 31) + rank.to(torch.int64).unsqueeze(0)
+
+
+def _pq_choose(key, scores, keep):
+    """Select rows of *unique* score/rank pairs; no approximate ties."""
+    n, width = key.shape
+    if (_PQ_CHOOSE is not None and key.is_cuda and scores.device == key.device
+            and scores.shape == key.shape and key.is_contiguous() and scores.is_contiguous()
+            and key.dtype == torch.int64 and scores.dtype == torch.float32
+            and 0 < n < 2**31 and 0 < keep <= min(256, width) and width < 2**31 - 256):
+        with torch.cuda.device(key.device):
+            out = tuple(torch.empty((n, keep), dtype=d, device=key.device)
+                        for d in (torch.int64, torch.float32, torch.int64))
+            rc = _PQ_CHOOSE(n, width, keep, key.data_ptr(), scores.data_ptr(),
+                            *(x.data_ptr() for x in out), torch.cuda.current_stream(key.device).cuda_stream)
+            if rc:
+                raise RuntimeError(f"CUDA product-code selection failed with error {rc}")
+            return out
+    keys, pos = torch.topk(key, keep, dim=1, largest=True, sorted=False)
+    return keys, torch.gather(scores, 1, pos), pos
 
 
 def _pq_accumulate(lut: torch.Tensor, codes_u8_bt_m: torch.Tensor, group: int) -> torch.Tensor:

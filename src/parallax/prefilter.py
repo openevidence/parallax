@@ -13,7 +13,7 @@ from __future__ import annotations
 import ctypes
 import math
 import numpy as np
-from numba import njit, prange
+from ._fallback import njit, prange
 
 from .dp import _CUDA_LIB, _default_stream_only, _ensure_cuda_tables, _get_cuda_l2_sm
 from ._native_loader import load_native_cpu_lib as _load_cpu_lib
@@ -609,16 +609,25 @@ def prefilter_unified_cuda(
 
     free_b, _ = torch.cuda.mem_get_info(dev_idx)
     per_win_b = max(1, int(n_targets) * 12)
-    # Fit s_b1+s_b2 inside 45% of GPU L2 cache (prevents L2 atomic thrashing at 558k-10M+ targets!)
-    s_win_l2 = max(1, int(l2_bytes * 0.45) // per_win_b)
+    # Group consecutive windows to share reads of the same posting ranks.
+    # The working set of a resident wave is the corresponding fraction
+    # of the packed target stream, not one whole stream per window.
+    cache = max(1, int(l2_bytes * 0.45))
+    ranks = 1 << 8  # one unsigned byte in SeedTask
+    resident = sm_count * 4
+    packet_bytes = words * target.element_size()
+    wave = (packet_bytes * resident + cache * ranks - 1) // (cache * ranks)
+    s_win_l2 = max(1, cache // per_win_b)
     max_fin = 65536
     max_q_len = int(wl_np.max()) if W > 0 else 1
     # Size task buffer generously (max_q_len * 96) so multi-domain proteins never trigger full-batch rc<0 replay!
     max_tpw = max(131072, max_q_len * 96)
     task_b_per_win = max_tpw * 16 + max_fin * 8 + 4 * 1024 * 1024
-    s_win_mem = max(1, int((free_b // 4) // (per_win_b + task_b_per_win)))
-    s_win = max(1, min(W, 64, s_win_l2, s_win_mem))
-    g_ctas = max(1, (sm_count * 4) // s_win)
+    # Allow another target-sized array for score replay, in the same
+    # quarter-of-free-memory budget as the other transient arrays.
+    s_win_mem = max(1, (free_b // 4) // (2 * per_win_b + task_b_per_win))
+    s_win = max(1, min(W, 64, max(s_win_l2, wave), s_win_mem))
+    g_ctas = ranks
     g_tk = max(1, min(sm_count * 2, (int(n_targets) + 4095) // 4096))
     b1_scr = torch.zeros((s_win, n_targets), dtype=torch.int64, device=dev)
     b2_scr = torch.zeros((s_win, n_targets), dtype=torch.int32, device=dev)
@@ -639,7 +648,8 @@ def prefilter_unified_cuda(
         replay = None
         cached = getattr(_CUDA_LIB, "parallax_cuda_prefilter_cache", None)
         if is_paged and cached is not None:
-            tiles = min(max_tpw, int(l2_bytes) // (4 * 128 * s_win))
+            allowance = max(per_win_b, int(l2_bytes) // s_win)
+            tiles = min(max_tpw, allowance // (4 * 128))
             if tiles > 0:
                 try:
                     replay = torch.empty((s_win, tiles, 128), device=dev, dtype=torch.float32)

@@ -39,8 +39,11 @@ def _apply_threads(threads: int | None, skip_heavy_imports: bool = False):
     except Exception:
         pass
     try:
-        import numba
-        numba.set_num_threads(min(int(threads), numba.config.NUMBA_NUM_THREADS))
+        # A new interpreter reads NUMBA_NUM_THREADS at its first fallback.
+        # Embedded callers may already have an initialized thread pool.
+        numba = sys.modules.get("numba")
+        if numba is not None:
+            numba.set_num_threads(min(int(threads), numba.config.NUMBA_NUM_THREADS))
     except Exception:
         pass
 
@@ -254,7 +257,7 @@ def main(argv: list[str] | None = None):
     if (not is_light and args.cmd != "build-native" and args.threads != 1
             and (args.device == "auto" or args.device.startswith("cuda"))):
         from ._checkpoint import overlap_digest
-        with overlap_digest(args.model_dir):
+        with overlap_digest(args.model_dir, parallel_compiler=args.threads is None or args.threads > 2):
             return _run(args, is_light)
     return _run(args, is_light)
 

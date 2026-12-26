@@ -17,10 +17,10 @@ from __future__ import annotations
 import math
 from pathlib import Path
 import numpy as np
-from numba import njit, prange
+from ._fallback import njit, prange
 import torch
 
-from .quantize import PQ_K, _pq_accumulate, encode_pq60, fit_pq60
+from .quantize import PQ_K, _pq_accumulate, _pq_rank_tile, _pq_choose, encode_pq60, fit_pq60
 
 UNIV_FOLD_FILENAME = "univ_pq_fr_v12.npz"
 SUBWIN_AA = 350
@@ -96,6 +96,66 @@ def _student_t_neg_log_surv2_batch(z_arr: np.ndarray, nu_f: float, s_scale: floa
     return out
 
 
+def _cf_betacf_py(a_v: float, b_v: float, x_v: float) -> float:
+    qab = a_v + b_v
+    qap = a_v + 1.0
+    qam = a_v - 1.0
+    c = 1.0
+    d = 1.0 - qab * x_v / qap
+    if abs(d) < 1e-30:
+        d = 1e-30
+    d = 1.0 / d
+    h = d
+    for m in range(1, 201):
+        m2 = 2 * m
+        aa = m * (b_v - m) * x_v / ((qam + m2) * (a_v + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a_v + m) * (qab + m) * x_v / ((a_v + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-13:
+            break
+    return h
+
+
+def _student_t_neg_log_surv2_py(z_val: float, nu_f: float, s_scale: float, log_beta: float) -> float:
+    if z_val <= 0.0:
+        return 0.0
+    u = z_val / s_scale
+    u2 = u * u
+    x = nu_f / (nu_f + u2)
+    a = 0.5 * nu_f
+    b = 0.5
+    thresh = (a + 1.0) / (a + b + 2.0)
+    log_x = -math.log1p(u2 / nu_f)
+    omx = max(1e-300, u2 / (nu_f + u2))
+    if x < thresh:
+        cf1 = _cf_betacf_py(a, b, x)
+        log_ix = a * log_x + b * math.log(omx) - log_beta + math.log(max(1e-300, cf1 / a))
+        return max(0.0, -log_ix)
+    cf2 = _cf_betacf_py(b, a, omx)
+    ix_comp = math.exp(b * math.log(omx) + a * log_x - log_beta) * (cf2 / b)
+    if ix_comp >= 1.0 - 1e-16:
+        ix_comp = 1.0 - 1e-16
+    if ix_comp <= 0.0:
+        return 0.0
+    return max(0.0, -math.log1p(-ix_comp))
+
+
 def student_t_neg_log_surv2(z: np.ndarray, nu: float) -> np.ndarray:
     """Zero-allocation Numba @njit -ln(2 * P(T_nu >= u)) for standardized z >= 0 (<1e-11 err vs scipy)."""
     za = np.ascontiguousarray(z, dtype=np.float64)
@@ -105,6 +165,8 @@ def student_t_neg_log_surv2(z: np.ndarray, nu: float) -> np.ndarray:
     s = math.sqrt((nu_f - 2.0) / nu_f)
     a = 0.5 * nu_f
     log_beta = math.lgamma(a) + math.lgamma(0.5) - math.lgamma(a + 0.5)
+    if za.size == 1:
+        return np.array([_student_t_neg_log_surv2_py(float(za.item()), nu_f, s, log_beta)])
     return _student_t_neg_log_surv2_batch(za, nu_f, s, log_beta)
 
 
@@ -471,7 +533,7 @@ class UniversalFoldManifold:
         xb = torch.from_numpy(np.ascontiguousarray(xb_np, dtype=np.float32)).to(dev)
         wb = self._apply_w_torch(xb, dt)
         wt = wb / torch.clamp(torch.linalg.norm(wb, dim=1, keepdim=True), min=1e-6)
-        return wt.cpu().numpy().astype(np.float32)
+        return wt.cpu().numpy().astype(np.float32, copy=False)
 
     @torch.no_grad()
     def dense_topk_whitened(
@@ -585,15 +647,10 @@ class UniversalFoldManifold:
                 for s in range(0, N, t_chunk):
                     e = min(N, s + t_chunk)
                     bt = e - s
-                    s_raw = _pq_accumulate(lut_flat, tpq_u8[s:e], grp)
-                    sc = (s_raw - bq_sub) * inv_r_T[s:e].unsqueeze(0)
-                    # Pack (round_half_even(sc * 1e6) << 31) + inv_rank[t] into signed int64:
-                    # because 0 <= inv_rank < 2^31, strict order matches (-round(sc, 6), h0, h1) for all signs of sc!
-                    sc_q = torch.round(sc.to(torch.float64) * 1e6).to(torch.int64)
-                    key = (sc_q << 31) + inv_rank_d[s:e].to(torch.int64).unsqueeze(0)
+                    sc, key = _pq_rank_tile(lut_flat, tpq_u8[s:e], grp, bq_sub,
+                                            inv_r_T[s:e], inv_rank_d[s:e])
                     kc = min(k_eff, bt)
-                    ck, pos = torch.topk(key, kc, dim=1, largest=True, sorted=False)
-                    cs = torch.gather(sc, 1, pos)
+                    ck, cs, pos = _pq_choose(key, sc, kc)
                     ci_g = pos + s
                     if s == 0 and kc == k_eff:
                         best_k, best_s, best_i = ck, cs, ci_g
@@ -895,7 +952,7 @@ def merge_corroborated_channel(
     bonf_3ch: float,
     is_protein: bool,
     edge_corrected_area_fn,
-    *, scratch_bytes=0,
+    *, scratch_bytes=0, _independent=False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate 3rd channel E_{J,corrob} on nom_idx and take exact envelope min(min(E_evo, E_{J,local}), E_{J,corrob})."""
     if len(nom_idx) == 0 or not np.any(b_nats_sub > 0.0):
@@ -906,25 +963,34 @@ def merge_corroborated_channel(
     budget = scratch_bytes // (20 * np.dtype('f8').itemsize)
     if 0 < budget < len(nom_idx):
         out = tuple(np.empty_like(x) for x in (ev_arr, bits_arr, chj_arr))
-        for start in range(0, len(nom_idx), budget):
-            i = slice(start, start+budget)
+        from ._host_arrays import lib
+        from ._stream import independent_slices
+
+        def one(i):
             part = merge_corroborated_channel(
                 ev_arr[i], bits_arr[i], chj_arr[i], nom_idx[i], pair_win_len, t_offsets, pair_t, sc_jnt,
                 rev_jnt_s[i], tau_per_pair, lam_3d_ratio[i], b_nats_sub[i], p_areas_c_sub[i],
                 lam_c, K_c, h_j, lam_rj, K_rj, bonf_3ch, is_protein, edge_corrected_area_fn,
+                _independent=lib is not None,
             )
             for col, values in zip(out, part):
                 col[i] = values
+
+        if lib is not None:
+            independent_slices(len(nom_idx), budget, one)
+        else:
+            for start in range(0, len(nom_idx), budget):
+                one(slice(start, start + budget))
         return out
     s_pt = pair_t[nom_idx]
     s_tl = (t_offsets[s_pt + 1] - t_offsets[s_pt]).astype(np.float64)
     pwl = pair_win_len[nom_idx].astype(np.float64)
     log_ln2 = math.log(math.log(2.0))
-    from .evalue import edge_corrected_area_batch_single
+    from ._host_arrays import edge_corrected_area_batch_single
     aj_v = edge_corrected_area_batch_single(
         np.ascontiguousarray(pwl, dtype=np.float64),
         np.ascontiguousarray(s_tl, dtype=np.float64),
-        float(K_rj), float(h_j), bool(is_protein),
+        float(K_rj), float(h_j), bool(is_protein), parallel=not _independent,
     )
     mu_rj_arr = np.maximum(0.0, (np.log(np.maximum(1e-12, float(K_rj) * aj_v)) - log_ln2) / float(lam_rj))
 

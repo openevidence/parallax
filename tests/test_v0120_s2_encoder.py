@@ -25,7 +25,7 @@ def test_s2_rvq_conf_scale_lut_legacy_and_monotonic():
 
 
 def test_abi_version_13_and_cpu_mgf_s2_parity():
-    assert NATIVE_ABI_VERSION == 17
+    assert NATIVE_ABI_VERSION == 18
     rng = np.random.default_rng(123)
     rvq_cb = rng.normal(0.0, 0.35, size=(4, 16, 20)).astype(np.float32)
     lut = rvq_conf_scale_lut(0.6901, t_conf_packed=True)

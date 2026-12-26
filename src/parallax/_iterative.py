@@ -25,9 +25,9 @@ import hashlib
 import math
 import numpy as np
 
-from ._host_arrays import henikoff_3di_profiles_batch_fast, target_seq_digests_u64
+from ._host_arrays import compute_3di_comp_bias_cpu, henikoff_3di_profiles_batch_fast, target_seq_digests_u64
 from ._topk import BlockTopK
-from .dp import _ProfileColumns, _TCONF_SQRT_LUT, compute_3di_comp_bias_cpu, fsw3_trace_box_columns_batch_cuda, fsw3_trace_box_columns_batch_fast, set_rvq_conf_lut
+from .dp import _ProfileColumns, _TCONF_SQRT_LUT, fsw3_trace_box_columns_batch_cuda, fsw3_trace_box_columns_batch_fast, set_rvq_conf_lut
 from .tables import (
     BLOSUM62_NATS,
     CALIBRATED_W_3DI_MAX,
@@ -59,6 +59,19 @@ def _merge_digest_tiebreak_topk(
     breaking 6-decimal quantized score ties strictly by full 128-bit target sequence digest (h0, h1)
     for exact 1b == Nb and target-row permutation invariance.
     """
+    if len(per_blk_ids) == 1:
+        t = per_blk_ids[0]
+        s = per_blk_scores[0]
+        if (t.dtype == np.int32 and s.dtype == np.float32 and t.shape == s.shape
+                and t.shape[1] and np.all(t >= 0) and np.all(np.isfinite(s))):
+            score = np.round(s.astype(np.float64), 6)
+            if np.all(score[:, :-1] >= score[:, 1:]):
+                i, j = np.nonzero(score[:, :-1] == score[:, 1:])
+                a, b = t[i, j], t[i, j + 1]
+                h0, h1 = blk_digs[0]
+                if np.all((h0[a] < h0[b]) | ((h0[a] == h0[b]) & (h1[a] <= h1[b]))):
+                    ids = t[:, :top_k].copy()
+                    return np.zeros_like(ids), ids
     acc = BlockTopK(top_k, digests=blk_digs)
     for bi, (ti, scores) in enumerate(zip(per_blk_ids, per_blk_scores)):
         acc.add(bi, ti, scores)
@@ -78,39 +91,64 @@ def _retrieve_locus_fm_barycenters(
     """
     if not use_dense_prefilter or not bary_seed_lists:
         return None
+    sizes = np.fromiter(map(len, bary_seed_lists), dtype=np.int64, count=len(bary_seed_lists))
+    starts = np.r_[np.int64(0), np.cumsum(sizes)]
+    flat = np.fromiter((s for locus in bary_seed_lists for s in locus),
+                       dtype=[("b", "i4"), ("t", "i8"), ("w", "f8")], count=int(starts[-1]))
+    return _retrieve_seed_columns(starts, flat["b"], flat["t"], flat["w"], idx, models, blk_digs)
+
+
+def _retrieve_seed_columns(starts, blocks, targets, weights, idx, models, blk_digs):
+    """Whiten each (block, target) once and reduce in the original seed order."""
     fm = getattr(models, "fold_manifold", None)
-    if fm is None or not all(fm.supports_block(b) for b in idx.blocks):
+    if len(starts) < 2 or fm is None or not all(fm.supports_block(b) for b in idx.blocks):
         return None
+    M = len(starts) - 1
     dev = models.device if str(getattr(models, "device", "cpu")).startswith("cuda") else "cpu"
-    req_by_bi: dict[int, list[int]] = {}
-    for sl in bary_seed_lists:
-        for bi_r, lti_r, _ in sl:
-            req_by_bi.setdefault(bi_r, []).append(lti_r)
-    wt_lookup: dict[tuple[int, int], np.ndarray] = {}
-    for bi_r, ltis in req_by_bi.items():
-        u_lti = sorted(set(ltis))
-        wt_mat = fm.whiten_targets_by_idx(idx.blocks[bi_r], u_lti, device=dev)
-        for u_i, v_i in zip(u_lti, wt_mat):
-            wt_lookup[(bi_r, u_i)] = v_i
-    M = len(bary_seed_lists)
+    weights = np.ascontiguousarray(weights, dtype=np.float64)
+    if len(idx.blocks) == 1 and np.all(blocks == 0) and targets.dtype == np.int32:
+        from ._host_arrays import fast_unique_int32_inverse
+        ids, inverse = fast_unique_int32_inverse(targets)
+        mats = [fm.whiten_targets_by_idx(idx.blocks[0], ids, device=dev)]
+    else:
+        rank = np.lexsort((targets, blocks))
+        b, t = blocks[rank], targets[rank]
+        new = np.r_[True, (b[1:] != b[:-1]) | (t[1:] != t[:-1])][:len(rank)]
+        inverse = np.empty(len(rank), dtype=np.int64)
+        inverse[rank] = np.cumsum(new, dtype=np.int64) - 1
+        mats = [fm.whiten_targets_by_idx(idx.blocks[bi], t[new & (b == bi)], device=dev)
+                for bi in np.unique(b)]
     bary_wq = np.zeros((M, fm.dim), dtype=np.float32)
-    for m_i, sl in enumerate(bary_seed_lists):
-        acc = np.zeros(fm.dim, dtype=np.float64)
-        w_sum = 0.0
-        for bi_r, lti_r, w_s in sl:
-            v = wt_lookup.get((bi_r, lti_r))
-            if v is not None and w_s > 1e-8:
-                acc += float(w_s) * v.astype(np.float64)
-                w_sum += float(w_s)
-        if w_sum > 1e-8:
+    if mats:
+        from ._host_arrays import locus_sums
+        mat = mats[0] if len(mats) == 1 else np.concatenate(mats)
+        del mats
+        inverse = np.ascontiguousarray(inverse, dtype=np.int64).reshape(-1)
+        sums = locus_sums(starts, inverse, weights, mat)
+        if sums is None:
+            sums = np.zeros((M, fm.dim), dtype=np.float64)
+            for i in range(M):
+                for j in range(starts[i], starts[i + 1]):
+                    if weights[j] > 1e-8:
+                        sums[i] += float(weights[j]) * mat[inverse[j]].astype(np.float64)
+        del mat
+        for i, acc in enumerate(sums):
             nrm = float(np.linalg.norm(acc))
             if nrm > 1e-8:
-                bary_wq[m_i] = (acc / nrm).astype(np.float32)
+                bary_wq[i] = (acc / nrm).astype(np.float32)
+        del sums
     from .engine import SPARSE_TOP_K
     k_bary = min(int(idx.n_targets), 2 * int(SPARSE_TOP_K))
     if k_bary <= 0:
         return None
-    multi_blk = len(idx.blocks) > 1
+    if len(idx.blocks) == 1:
+        blk = idx.blocks[0]
+        if blk.n_targets <= 0:
+            return np.full((M, 0), -1, dtype=np.int32), np.full((M, 0), -1, dtype=np.int32)
+        di_b, ds_b = fm.dense_topk_whitened(
+            bary_wq, blk, min(blk.n_targets, k_bary), device=dev, return_scores=True, blk_digs=blk_digs[0],
+        )
+        return _merge_digest_tiebreak_topk([di_b], [ds_b], k_bary, blk_digs)
     best = BlockTopK(k_bary, digests=blk_digs)
     for bi, blk in enumerate(idx.blocks):
         if blk.n_targets <= 0:
@@ -120,8 +158,7 @@ def _retrieve_locus_fm_barycenters(
         )
         best.add(bi, di_b, ds_b)
         del di_b, ds_b
-        if multi_blk:
-            blk.release_transient()
+        blk.release_transient()
     return best.result()
 
 
@@ -376,6 +413,10 @@ def _smooth_floor(evs: list[float], inclusion_evalue: float, n_rounds_total: int
     if not evs:
         return 0.0
     ws = [_smooth_seed_weight(e, inclusion_evalue) for e in evs]
+    return _weighted_floor(evs, ws, n_rounds_total)
+
+
+def _weighted_floor(evs, ws, n_rounds_total):
     wsum = sum(ws)
     if wsum <= 1e-12:
         return float(n_rounds_total) * min(evs)
@@ -621,6 +662,39 @@ def _write_footprints(jobs, traced, pools, original, output):
                     updated[ix] = 1
 
 
+
+class _ProteinLoci:
+    """Columnar profile metadata. Expand only loci needed by portable paths."""
+    def __init__(self, ptr, starts, bounds, floors, indices, digests):
+        self.offsets = np.searchsorted(starts, ptr).astype(np.int64)
+        self.counts = np.diff(self.offsets)
+        self.bounds = bounds
+        self.floors = floors
+        self.starts = starts
+        self.indices = indices
+        self.digests = digests
+        self.ptr = ptr
+
+    def native(self, own):
+        seed_off = self.ptr + np.arange(len(self.ptr), dtype=np.int64)
+        hashes = np.empty((int(seed_off[-1]), 2), dtype=np.uint64)
+        mask = np.ones(len(hashes), dtype=bool)
+        mask[seed_off[:-1]] = False
+        hashes[~mask] = own
+        hashes[mask] = self.digests
+        return seed_off, hashes, self.offsets, self.bounds, self.floors
+
+    def rows(self, i):
+        out = []
+        for j in range(self.offsets[i], self.offsets[i + 1]):
+            a, b = self.starts[j:j + 2]
+            out.append({"q_lo": int(self.bounds[j, 0]), "q_hi": int(self.bounds[j, 1]),
+                        "seed_indices": self.indices[a:b].tolist(),
+                        "seed_digests": set(map(tuple, self.digests[a:b].tolist())),
+                        "guarantor_floor": float(self.floors[j])})
+        return out
+
+
 def _plan_protein_columns(selected, q_offsets, t_offsets, query_digests, target_digests,
                           blocks, targets, ev, trace, signatures, guarantee, inclusion, rounds, requests=None):
     """Flat (query, locus, seed) order used by both traceback and weighting.
@@ -644,20 +718,21 @@ def _plan_protein_columns(selected, q_offsets, t_offsets, query_digests, target_
         t = targets[rows[s]]
         digest[s, 0], digest[s, 1] = h0[t], h1[t]
         lengths[s] = t_offsets[b][t+1] - t_offsets[b][t]
-    packed = np.ascontiguousarray(digest).tobytes()
-    keep = np.ones(len(active), dtype=bool)
-    for i, q in enumerate(active.tolist()):
-        sig = hashlib.blake2b(packed[16*ptr[i]:16*ptr[i+1]], digest_size=16).digest()
-        keep[i] = sig != signatures[q]
-        signatures[q] = sig
-    if not np.any(keep):
-        return None
     counts = np.diff(ptr)
-    if not np.all(keep):
-        mask = np.repeat(keep, counts)
-        active, counts = active[keep], counts[keep]
-        digest, lengths, rows = digest[mask], lengths[mask], rows[mask]
-    ptr = np.r_[0, np.cumsum(counts)]
+    if signatures is not None:
+        packed = np.ascontiguousarray(digest).tobytes()
+        keep = np.ones(len(active), dtype=bool)
+        for i, q in enumerate(active.tolist()):
+            sig = hashlib.blake2b(packed[16 * ptr[i]:16 * ptr[i + 1]], digest_size=16).digest()
+            keep[i] = sig != signatures[q]
+            signatures[q] = sig
+        if not np.any(keep):
+            return None
+        if not np.all(keep):
+            mask = np.repeat(keep, counts)
+            active, counts = active[keep], counts[keep]
+            digest, lengths, rows = digest[mask], lengths[mask], rows[mask]
+        ptr = np.r_[0, np.cumsum(counts)]
     qi = np.repeat(active, counts)
     seq = np.arange(len(qi)) - np.repeat(ptr[:-1], counts)
     boxes = requests.expand(trace[rows]) if requests is not None else trace[rows]
@@ -670,19 +745,26 @@ def _plan_protein_columns(selected, q_offsets, t_offsets, query_digests, target_
     cut = (loc_q[1:] != loc_q[:-1]) | (origin[1:] + lo[rank[1:]] > end[:-1])
     starts = np.r_[0, np.flatnonzero(cut)+1, len(rows)]
     active_num = np.repeat(np.arange(len(active), dtype=np.int32), counts)
-    loci = [[] for _ in active]
-    hashes = list(zip(*[d.tolist() for d in digest.T]))
-    first_ev = np.maximum(ev[rows], 0.).tolist()
-    for i, q in enumerate(active.tolist()):
-        gmap = guarantee[q]
-        for j in range(ptr[i], ptr[i+1]):
-            first_ev[j] = gmap.setdefault(hashes[j], first_ev[j])
-    for a, b in zip(starts[:-1], starts[1:]):
-        r = rank[a:b]
-        i = active_num[a]
-        loci[i].append({'q_lo': int(lo[r[0]]), 'q_hi': int(end[b-1]-origin[a]),
-                        'seed_indices': seq[r].tolist(), 'seed_digests': {hashes[j] for j in r},
-                        'guarantor_floor': _smooth_floor([first_ev[j] for j in r], inclusion, rounds)})
+    first_ev = np.maximum(ev[rows], 0.)
+    if guarantee is not None:
+        first_ev = first_ev.tolist()
+        hashes = list(zip(*[d.tolist() for d in digest.T]))
+        for i, q in enumerate(active.tolist()):
+            gmap = guarantee[q]
+            for j in range(ptr[i], ptr[i + 1]):
+                first_ev[j] = gmap.setdefault(hashes[j], first_ev[j])
+
+    def seed_weights(values):
+        ratio = np.maximum(0., values) / max(1e-300, inclusion)
+        return np.maximum(0., (1. - ratio) / (1. + ratio))
+
+    first = np.asarray(first_ev)[rank]
+    first_weights = seed_weights(np.minimum(np.fmax(0., first), max(1e-300, inclusion))).tolist()
+    first = first.tolist()
+    floors = np.array([_weighted_floor(first[a:b], first_weights[a:b], rounds)
+                       for a, b in zip(starts[:-1], starts[1:])], dtype=np.float64)
+    bounds = np.column_stack((lo[rank[starts[:-1]]], (end - origin)[starts[1:] - 1])).astype(np.int32)
+    loci = _ProteinLoci(ptr, starts, bounds, floors, seq[rank], digest[rank])
     # Each block uses contiguous columns in the same order as the seed jobs.
     target_lo = np.maximum(0, boxes[:, 2] - 8)
     target_hi = np.minimum(np.maximum(1, lengths), boxes[:, 3].astype(np.int64) + 9)
@@ -695,9 +777,7 @@ def _plan_protein_columns(selected, q_offsets, t_offsets, query_digests, target_
                 target_lo[r], np.maximum(0, target_hi[r]-target_lo[r]),
             )), dtype=np.int32)
     own = list(zip(*[h[active].tolist() for h in query_digests]))
-    ratio = np.maximum(0., ev[rows]) / max(1e-300, inclusion)
-    weights = np.maximum(0., (1.-ratio)/(1.+ratio))
-    return active, own, loci, boxes, ptr, weights, rank, rows
+    return active, own, loci, boxes, ptr, seed_weights(ev[rows]), rank, rows, starts
 
 
 def build_blastp_round_profiles_columnar(
@@ -711,7 +791,7 @@ def build_blastp_round_profiles_columnar(
     tb_all: np.ndarray,
     all_names: tuple,
     max_target_seqs_user: int,
-    prev_seed_sigs: list[bytes],
+    prev_seed_sigs: list[bytes] | None,
     s_offsets_orig: np.ndarray,
     q_aa_orig: np.ndarray,
     q_3di_orig: np.ndarray,
@@ -726,7 +806,7 @@ def build_blastp_round_profiles_columnar(
     inclusion_evalue: float,
     n_rounds_total: int,
     rvq_lut: np.ndarray,
-    seed_guar_by_q: list[dict[tuple[int, int], float]],
+    seed_guar_by_q: list[dict[tuple[int, int], float]] | None,
     q_digests_u64: tuple[np.ndarray, np.ndarray],
     q_gpu: dict | None = None,
     use_gpu: bool = False,
@@ -814,7 +894,7 @@ def build_blastp_round_profiles_columnar(
                 break
         return seeds
 
-    prev_surv_by_bi: dict[int, list[tuple[int, int]]] = {bi_0: [] for bi_0 in range(len(idx.blocks))}
+    prev_surv_by_bi: dict[int, tuple[np.ndarray, np.ndarray]] = {}
 
     selected = []
     for qi in active_q_indices:
@@ -832,7 +912,7 @@ def build_blastp_round_profiles_columnar(
     )
     if info is None:
         return None
-    active, own, loci, boxes_by_bi, ptr, weights, order, plan_rows = info
+    active, own, loci, boxes_by_bi, ptr, weights, order, plan_rows, locus_offsets = info
     Na = len(active)
     act_lens = np.diff(s_offsets_orig)[active].astype(np.int32)
     act_off = np.r_[np.int64(0), np.cumsum(act_lens, dtype=np.int64)]
@@ -852,7 +932,7 @@ def build_blastp_round_profiles_columnar(
         for src, dest in zip(original[1:], output):
             dest[target] = src[start:stop]
 
-    one_locus = np.array([len(ll) == 1 for ll in loci])
+    one_locus = loci.counts == 1
     def project(group, boxes, result):
         a, z = group.start, group.stop
         if isinstance(result, _ProfileColumns):
@@ -882,7 +962,7 @@ def build_blastp_round_profiles_columnar(
         jobs = []
         for ai in group:
             jobs.append((int(s_offsets_orig[active[ai]]), int(act_lens[ai]), int(act_off[ai]), [
-                [((ai, h), float(weights[ptr[ai] + h])) for h in loc['seed_indices']] for loc in loci[ai]
+                [((ai, h), float(weights[ptr[ai] + h])) for h in loc['seed_indices']] for loc in loci.rows(ai)
             ]))
         _write_footprints(jobs, traced, pools, original, output)
         del jobs, traced, pools, result
@@ -917,7 +997,8 @@ def build_blastp_round_profiles_columnar(
     mapped = np.full(Nq, -1, dtype=np.int32)
     mapped[active] = np.arange(Na, dtype=np.int32)
     row_ai = mapped[fpq]
-    floors = np.array([info[0]['guarantor_floor'] if len(info) == 1 else -1. for info in loci] + [-1.])
+    floors = np.full(Na + 1, -1., dtype=np.float64)
+    floors[:-1][one_locus] = loci.floors[loci.offsets[:-1][one_locus]]
     unbeatable = np.flatnonzero((f_ev * float(n_rounds_total)) <= floors[row_ai])
     skip = {}
     for b in range(len(idx.blocks)):
@@ -931,31 +1012,23 @@ def build_blastp_round_profiles_columnar(
 
     # Per-locus whitened Fisher-Rao seed-barycenter candidate retrieval (0 ProstT5 calls, 0 Channel-3 B_fold change)
     if use_dense_prefilter:
-        bp_bary_seeds: list[list[tuple[int, int, float]]] = []
-        bp_bary_ai: list[int] = []
-        for ai_b, linfo_b in enumerate(loci):
-            p0_b = int(ptr[ai_b])
-            for loc_b in linfo_b:
-                sl_b = []
-                for hi_b in loc_b["seed_indices"]:
-                    idx_b = p0_b + int(hi_b)
-                    w_b = float(weights[idx_b])
-                    if w_b > 1e-6:
-                        ri_b = int(plan_rows[idx_b])
-                        sl_b.append((int(b_ids_arr[ri_b]), int(fpt[ri_b]), w_b))
-                if sl_b:
-                    bp_bary_seeds.append(sl_b)
-                    bp_bary_ai.append(int(ai_b))
-        bp_bary_merged = _retrieve_locus_fm_barycenters(
-            bp_bary_seeds, idx, models, blk_digs, use_dense_prefilter=use_dense_prefilter,
+        keep = weights[order] > 1e-6
+        prefix = np.r_[np.int64(0), np.cumsum(keep, dtype=np.int64)]
+        bounds = prefix[locus_offsets]
+        nonempty = bounds[:-1] != bounds[1:]
+        kept = order[keep]
+        rows = plan_rows[kept]
+        bp_bary_merged = _retrieve_seed_columns(
+            np.r_[bounds[:-1][nonempty], bounds[-1]], b_ids_arr[rows], fpt[rows], weights[kept],
+            idx, models, blk_digs,
         )
         if bp_bary_merged is not None:
             gb_b, gt_b = bp_bary_merged
-            for m_i, ai_b in enumerate(bp_bary_ai):
-                for c_j in range(gt_b.shape[1]):
-                    bi_c = int(gb_b[m_i, c_j]); ti_c = int(gt_b[m_i, c_j])
-                    if bi_c >= 0 and ti_c >= 0:
-                        prev_surv_by_bi[bi_c].append((ai_b, ti_c))
+            aq = np.repeat(np.arange(Na, dtype=np.int32), loci.counts)[nonempty]
+            for bi in range(len(idx.blocks)):
+                rows_b, cols_b = np.nonzero((gb_b == bi) & (gt_b >= 0))
+                if len(rows_b):
+                    prev_surv_by_bi[bi] = aq[rows_b], gt_b[rows_b, cols_b]
     return {
         "refined_q": active.tolist(), "self_dig_by_ai": own, "loci_by_ai": loci,
         "act_off": act_off, "act_lens": act_lens, "act_3di": out_3di,

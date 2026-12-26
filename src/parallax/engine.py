@@ -528,7 +528,7 @@ class ParallaxBlock:
         pq_centroids: np.ndarray | None,
         t_emb_mean: np.ndarray,
         is_legacy_v1: bool = False,
-        *, partitioned: bool = False,
+        *, partitioned: bool = False, _device=None,
     ):
         self.block_dir = block_dir
         self.block_id = block_id
@@ -550,7 +550,8 @@ class ParallaxBlock:
             self.t_bias = np.load(tb_p, mmap_mode="r")
         else:
             self.t_bias = missing_bias(
-                self.t_offsets, self.t_aa, self.t_3di, compute_target_3di_bias_u8,
+                self.t_offsets, self.t_aa, self.t_3di,
+                (lambda off, aa, s3, mat: compute_target_3di_bias_u8(off, aa, s3, mat, device=_device)) if _device is not None else compute_target_3di_bias_u8,
                 MAT3DI_NATS, partitioned,
             )
 
@@ -947,7 +948,7 @@ def _get_ban_masks(idx, device, models=None):
 class ParallaxIndex:
     """Block-sharded mmap PARALLAX target index (v2 native, v1 backward-compatible)."""
 
-    def __init__(self, index_dir: str | Path):
+    def __init__(self, index_dir: str | Path, *, _device=None):
         self.index_dir = Path(index_dir)
         man_p = self.index_dir / "manifest.json"
         if man_p.exists():
@@ -986,7 +987,7 @@ class ParallaxIndex:
             self.model_sha256 = ""
             self.t_emb_mean = np.load(self.index_dir / "t_emb_mean.npy")
             self.pq_centroids = None
-            blk = ParallaxBlock(self.index_dir, 0, 0, None, self.t_emb_mean, is_legacy_v1=True)
+            blk = ParallaxBlock(self.index_dir, 0, 0, None, self.t_emb_mean, is_legacy_v1=True, _device=_device)
             self.blocks = [blk]
             self.n_targets = blk.n_targets
             self.total_aa = blk.total_aa
@@ -2232,7 +2233,7 @@ def search(
     own_model = models is None
     if own_model:
         models = ParallaxModels(model_dir=model_dir, device=device, quiet=quiet)
-    idx = target_index if isinstance(target_index, ParallaxIndex) else ParallaxIndex(target_index)
+    idx = target_index if isinstance(target_index, ParallaxIndex) else ParallaxIndex(target_index, _device=models.device)
     idx.check_model_compatibility(models)
     from ._execution import execution_index, prepare_inputs
     n_files = len(idx.blocks)

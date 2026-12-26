@@ -8,19 +8,22 @@ import numpy as np
 from . import tables as t, dp as d, evalue as e
 
 _I, _L, _D, _P = C.c_int32, C.c_int64, C.c_double, C.c_void_p
+ARRAYS_ABI_VERSION = 7
 _EXT = ".dylib" if sys.platform == "darwin" else ".so"
 try:
     lib = C.CDLL(str(Path(__file__).parent / "_native" / f"libparallax_arrays{_EXT}"))
     _abi_fn = getattr(lib, "parallax_arrays_abi_version", None)
     if _abi_fn is None:
-        raise AttributeError("stale libparallax_arrays ABI < 6")
+        raise AttributeError("stale libparallax_arrays ABI < 7")
     _abi_fn.restype = _I
-    if int(_abi_fn()) < 6:
-        raise AttributeError("stale libparallax_arrays ABI < 6")
+    if int(_abi_fn()) < ARRAYS_ABI_VERSION:
+        raise AttributeError("stale libparallax_arrays ABI < 7")
     for name, types in [
         ("two_strand", [_L] + [_P] * 4 + [_I] + [_P] * 4),
         ("comp_bias_batch", [_L] + [_P] * 5 + [_D, _P, _I, _D, _D, _L, _I, _I, _P]),
         ("tau_batch", [_L] + [_P] * 5 + [_I, _I, _P]),
+        ("locus_sums", [_L, _L] + [_P] * 5),
+        ("area_single", [_L, _P, _P, _D, _D, _I, _I, _P]),
         ("area_batch", [_L] + [_P] * 4 + [_D, _L, _D, _D, _I, _P]),
         ("survivors_v11", [_L] + [_P] * 14 + [_I, _I, _D, _D, _P, _P, _P]),
         ("set_rvq_conf_lut_cpp", [_P]),
@@ -115,7 +118,29 @@ def compute_3di_comp_bias_cpu(o, a, s, m, q_stride=3, q_3di_prof_flat=None):
     return _bias(o, a, s, m, 1 if q_stride == 1 else 3, False, q_prof=q_3di_prof_flat)
 
 
-def compute_target_3di_bias_u8(o, a, s, m):
+def compute_target_3di_bias_u8(o, a, s, m, *, device=None):
+    if (str(device).startswith('cuda') and d._CUDA_LIB is not None
+            and 1 < len(o) <= 2**31 and offsets_ok(o, len(a)) and len(a)
+            and o[0] == 0 and o[-1] == len(a)
+            and array(a, 'u1') and array(s, 'u1', len(a))
+            and m.shape == (20, 20) and m.dtype == np.float32 and m.flags.c_contiguous):
+        import torch
+        from ._stream import upload
+        with torch.cuda.device(device):
+            if not torch.cuda.is_current_stream_capturing():
+                budget = d._get_cuda_l2_sm(torch.cuda.current_device())[0]
+                _, mu, radius = d.derive_3di_ka_equilibrium(m)
+                try:
+                    args = tuple(upload(x, device, budget) for x in (o, a, s, m.reshape(-1)))
+                    out = torch.empty(len(a), dtype=torch.uint8, device=device)
+                    rc = d._CUDA_LIB.parallax_cuda_target_bias(
+                        len(o)-1, *(x.data_ptr() for x in args), mu, d._COMP_BIAS_PRIOR_MASS,
+                        radius, out.data_ptr(), torch.cuda.current_stream(device).cuda_stream)
+                    if rc:
+                        raise RuntimeError(f'CUDA target bias failed with error {rc}')
+                    return out.cpu().numpy()
+                except torch.cuda.OutOfMemoryError:
+                    pass
     return _bias(o, a, s, m, 1, True, q_prof=None)
 
 
@@ -139,6 +164,27 @@ def compute_tau_pairs_cpu(q, u, l, o, a, is_protein=False):
         return e.compute_tau_pairs_cpu(q, u, l, o, a, is_protein)
     out = np.empty(len(q), "f4")
     lib.tau_batch(len(out), ptr(o), ptr(a), ptr(q), ptr(u), ptr(l), 1 if is_protein else 3, e._AA_CARDINALITY, ptr(out))
+    return out
+
+
+def locus_sums(starts, ids, weights, matrix):
+    if (lib is None or not array(ids, 'i8') or not array(weights, 'f8', len(ids))
+            or not offsets_ok(starts, len(ids)) or not bounded(ids, len(matrix))
+            or matrix.ndim != 2 or matrix.dtype != np.float32
+            or not matrix.flags.c_contiguous or not matrix.flags.aligned
+            or not len(matrix) or not matrix.shape[1]):
+        return None
+    n, dim = len(starts)-1, matrix.shape[1]
+    result = np.empty((n, dim), np.float64)
+    lib.locus_sums(n, dim, ptr(starts), ptr(ids), ptr(weights), ptr(matrix), ptr(result))
+    return result
+
+
+def edge_corrected_area_batch_single(q, target, k, h, protein, *, parallel=True):
+    if lib is None or not array(q, 'f8') or not array(target, 'f8', len(q)):
+        return e.edge_corrected_area_batch_single(q, target, k, h, protein)
+    out = np.empty(len(q), dtype=np.float64)
+    lib.area_single(len(q), ptr(q), ptr(target), float(k), float(h), int(protein), int(parallel), ptr(out))
     return out
 
 
@@ -428,20 +474,15 @@ def merge_profile_hits_fast(first, previous, refined, active, profile, digests, 
         return None
     h0, h1 = digests[0] if len(digests) == 1 else (np.concatenate(c) for c in zip(*digests))
     loci = profile['loci_by_ai']
-    loc_off = starts([len(v) for v in loci])
-    bounds = np.asarray([(s['q_lo'],s['q_hi']) for v in loci for s in v], dtype=np.int32)
-    floors = np.asarray([s['guarantor_floor'] for v in loci for s in v], dtype=np.float64)
-    seeds = []
-    seed_off = [0]
-    for v, sd in zip(loci, profile['self_dig_by_ai']):
-        seeds.append(sd)
-        for loc in v:
-            seeds.extend(loc['seed_digests'])
-        seed_off.append(len(seeds))
-    if len(seed_off) != na + 1 or len(loc_off) != na + 1:
+    seed_off, hashes, loc_off, bounds, floors = loci.native(profile['self_dig_by_ai'])
+    if not (array(seed_off, 'i8', na+1) and offsets_ok(seed_off, len(hashes))
+            and hashes.shape == (len(hashes), 2) and hashes.dtype == np.uint64
+            and hashes.flags.c_contiguous and hashes.flags.aligned
+            and array(loc_off, 'i8', na+1) and offsets_ok(loc_off, len(floors))
+            and np.all(np.diff(loc_off)>0) and array(floors, 'f8')
+            and bounds.shape == (len(floors), 2) and bounds.dtype == np.int32
+            and bounds.flags.c_contiguous and bounds.flags.aligned):
         return None
-    seed_off = np.asarray(seed_off, dtype=np.int64)
-    hashes = np.asarray(seeds, dtype=np.uint64)
     args = (active, target_off, h0, h1, seed_off, hashes, loc_off, bounds, floors)
     if final_names is not None:
         if len(digests) != 1 or len(final_names) != len(h0):

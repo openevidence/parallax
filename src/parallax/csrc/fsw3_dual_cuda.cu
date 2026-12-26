@@ -1,3 +1,5 @@
+#include <type_traits>
+#include <cub/block/block_radix_sort.cuh>
 #include <cmath>
 #if defined(__has_include)
 #if __has_include(<cuda_bf16.h>)
@@ -181,20 +183,34 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
         const int64_t qs=q_offsets[pair_q_idx[p]]+pair_q_off[p],ts=t_offsets[pair_t_idx[p]];
         const int Lq=pair_q_len[p],Lt=(int)(t_offsets[pair_t_idx[p]+1]-ts);
         float2 best=z;
-        if(Lq>=S && Lt)for(int i0=0;i0<Lq;i0+=width){
+        // A warp strip covers V residues per lane. Distribute the full
+        // number of 32-residue groups evenly: no strip pads except the
+        // last, and no strip uses more registers than the full one.
+        const int strips = 1 + (Lq - 1) / width;
+        const int groups = 1 + (Lq - 1) / 32;
+        if (Lq>=S && Lt) for (int depth=0,i0=0; depth<strips; ++depth) {
+            const int tile = (S==1 && COMPUTE_JNT && HAS_PROF)
+                           ? groups/strips + (depth < groups%strips) : V;
+            const auto stripe = [&](auto columns) {
+            constexpr int V = decltype(columns)::value;
             int qa[V],qstate[V];float alpha[V],bias[V];
+            [[maybe_unused]] unsigned packed[V][5];
             #pragma unroll
             for (int c=0;c<V;++c){
-                const int i=i0+V*lane+c;
-                const int64_t r=qs+(i<Lq?i:0);
-                const int a=i<Lq?min(21,(int)q_aa_flat[r]):20;
+                const int local=V*lane+c;
+                const bool valid=local<Lq-i0;
+                const int64_t r=qs+(valid ? i0+local : 0);
+                const int a=valid ? min(21,(int)q_aa_flat[r]) : 20;
                 qa[c]=a;
                 if constexpr(COMPUTE_JNT){
                     alpha[c]=a<20?fmaxf(0.f,q_alpha_flat[r]):0.f;bias[c]=q_bias_flat[r];
                     if constexpr(HAS_PROF){
                         auto* row=reinterpret_cast<const unsigned*>(q_3di_prof_flat+20*r);
                         #pragma unroll
-                        for(int k=0;k<5;++k)profiles[warp][c][k][lane]=row[k];
+                        for(int k=0;k<5;++k) {
+                            if constexpr (S==1) packed[c][k]=row[k];
+                            else profiles[warp][c][k][lane]=row[k];
+                        }
                     } else qstate[c]=min(20,q_3di_flat[r]&31);
                 }
             }
@@ -209,7 +225,7 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
             for(int c=0;c<4;++c)prev[c]=border[c]=z;
             #pragma unroll
             for(int c=0;c<S;++c)carry[c]=z;
-            const bool first=i0==0,last=i0+width>=Lq;
+            const bool first=i0==0,last=V*32>=Lq-i0;
             const int end=Lt+min(31,(Lq-1-i0)/V);
             #pragma unroll 1
             for(int u=0;u<end;++u){
@@ -271,8 +287,21 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                         float w=fminf(1.f,alpha[c]*tdata.x);
                         float s3;
                         if constexpr(HAS_PROF){
-                            int k=min(19,tc);unsigned word=profiles[warp][c][k>>2][lane];
-                            s3=tc<20?(float)(int8_t)(word>>((k&3)*8))*.0625f:0.f;
+                            // With one affine border the 20 signed bytes fit in
+                            // lane-local registers. A byte permutation selects the
+                            // same entry without indexing an array of registers.
+                            unsigned word;
+                            if constexpr (S==1) {
+                                const unsigned sel=tc&7;
+                                const unsigned a=__byte_perm(packed[c][0],packed[c][1],sel);
+                                const unsigned b=__byte_perm(packed[c][2],packed[c][3],sel);
+                                const unsigned d=__byte_perm(packed[c][4],0,sel);
+                                word=tc>=16 ? d : (tc>=8 ? b : a);
+                            } else {
+                                int k=min(19,tc);
+                                word=profiles[warp][c][k>>2][lane]>>((k&3)*8);
+                            }
+                            s3=tc<20 ? float(int8_t(word))*.0625f : 0.f;
                         } else s3=sh_m3di[21*qstate[c]+tc];
                         float bi=t_bias_flat?.5f*(bias[c]+tdata.y):bias[c];
                         sj=(1.f-w)*se+w*(s3-bi);
@@ -300,6 +329,23 @@ __global__ void __launch_bounds__(64) fsw3_systolic_kernel(
                 }
             }
             __syncwarp();
+            };
+            // Each full strip exports its last affine border unchanged;
+            // the following strip resumes the same cellwise recurrence.
+            if constexpr(S==1 && COMPUTE_JNT && HAS_PROF) {
+                switch (tile) {
+                    case 1: stripe(std::integral_constant<int,1>{}); break;
+                    case 2: stripe(std::integral_constant<int,2>{}); break;
+                    case 3: stripe(std::integral_constant<int,3>{}); break;
+                    case 4: stripe(std::integral_constant<int,4>{}); break;
+                    case 5: stripe(std::integral_constant<int,5>{}); break;
+                    case 6: stripe(std::integral_constant<int,6>{}); break;
+                    case 7: stripe(std::integral_constant<int,7>{}); break;
+                    case 8: stripe(std::integral_constant<int,8>{}); break;
+                    default: stripe(std::integral_constant<int,V>{});
+                }
+            } else stripe(std::integral_constant<int,V>{});
+            if (depth+1 < strips) i0+=32*tile;
         }
         #pragma unroll
         for(int distance=16;distance>0;distance>>=1)best=_f2_max(best,_f2_shfl_down(best,distance));
@@ -1362,7 +1408,7 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
 // =============================================================================
 // 3. MULTI-CTA L2-RESIDENT PACKED-TARGET DUAL-ALPHABET PREFILTER (EXACT PARITY)
 // =============================================================================
-struct SeedTask { int64_t ls; int32_t pos; uint16_t len; uint8_t tbl; uint8_t pad; };
+struct SeedTask { int64_t ls; int32_t pos; uint16_t len; uint8_t tbl; uint8_t rank; };
 struct TblPtrs { const int64_t* ind[6]; const uint32_t* pt[6]; const uint32_t* pp[6]; const uint4* pages; int page_bits; };
 
 __device__ __forceinline__ uint32_t _f2u_pos(float f) { return (f <= 0.0f) ? 0u : __float_as_uint(f); }
@@ -1522,11 +1568,38 @@ __global__ void pref_prep_tasks_kernel(
                     } else {
                         for (int32_t c = 0; c < nc; ++c) {
                             int32_t off = c * chunk_sz;
-                            mt[base + c] = {ls + off, pos, (uint16_t)min((int64_t)chunk_sz, df - off), (uint8_t)tbl, 0};
+                            const int len = (int)min((int64_t)chunk_sz, df - off);
+                            const uint8_t bin = uint8_t(((off + len / 2) * 256ULL) / df);
+                            mt[base + c] = {ls + off, pos, uint16_t(len), uint8_t(tbl), bin};
                         }
                     }
                 }
             }
+        }
+    }
+    __syncthreads();
+    // A posting list is approximately in target order. Group tasks by the
+    // high byte of their fractional position (not the list's length) to
+    // visit nearby target pages together. This is only a permutation: both
+    // passes consume every task, agree on replay offsets, and reduce with
+    // the same integer max. Use only the unoccupied end of this window's
+    // allocation; if a second copy won't fit, keep the original order.
+    const int nt = n_tasks[sw];
+    if (nt > 0 && nt <= max_tpw/2) {
+        __shared__ int bins[256];
+        bins[threadIdx.x]=0;
+        __syncthreads();
+        for (int k=threadIdx.x; k<nt; k+=blockDim.x) atomicAdd(bins+mt[k].rank,1);
+        __syncthreads();
+        if (!threadIdx.x) {
+            int n=0;
+            #pragma unroll 8
+            for (int q=0;q<256;++q){ int z=bins[q]; bins[q]=n; n+=z; }
+        }
+        __syncthreads();
+        for (int k=threadIdx.x; k<nt; k+=blockDim.x) {
+            const SeedTask task=mt[k];
+            mt[max_tpw-nt+atomicAdd(bins+task.rank,1)] = task;
         }
     }
 }
@@ -1600,17 +1673,41 @@ __device__ __forceinline__ float packet_extension(
     float emax[2] = {}, jmax[2] = {};
     const int lq = (q_step == 1 ? q_pos : q_pos / 3) + 1;
     const int rq = (q_step == 1 ? q_len - q_pos - 1 : (q_len - q_pos - 1) / 3);
+    // Both directions used to decode this same target packet. Its query
+    // and target symbols correspond one-to-one even at a sequence boundary:
+    // HALO covers the other six positions, and dist excludes them below.
+    const unsigned at = unsigned(ts) + t_pos;
+    const int block = at / PACK, split = at % PACK;
+    const Packet pivot = packets[block];
+    float u[PACK], v[PACK];
+    #pragma unroll
+    for (int m = 0; m < PACK; ++m) {
+        const unsigned w = pivot.symbol(m);
+        const unsigned a = w & 31u, t = (w >> 5) & 31u;
+        const QRecord q = rec[q_pos + q_step * (m - split)];
+        const float bi = q.bh + (has_tbias ? float(w >> 10) * .01f : 0.f);
+        u[m] = b62[(q.row & 65535u) + a];
+        const float sp = m3di[(q.row >> 16) + t];
+        v[m] = (a < 20 && t < 20) ? q.om * u[m] + q.al * (sp - bi) : u[m];
+    }
     #pragma unroll
     for (int dir = 0; dir < 2; ++dir) {
         const int sign = dir ? 1 : -1, stride = q_step * sign;
         int left = dir ? min(rq, t_len - t_pos - 1) : min(lq, t_pos + 1);
-        if (left <= 0) continue;
-        const unsigned at = unsigned(ts) + t_pos + dir;
-        int p = at / PACK;
-        int skip = dir ? at % PACK : PACK - 1 - at % PACK;
-        int qi = q_pos + dir * q_step - skip * stride;
-        left += skip;
+        const int covered = dir ? PACK - 1 - split : split + 1;
         float e = 0.f, j = 0.f, be = 0.f, bj = 0.f;
+        #pragma unroll
+        for (int m = 0; m < PACK; ++m) {
+            const int x = dir ? m : PACK - 1 - m;
+            const int dist = dir ? x - split - 1 : split - x;
+            if (unsigned(dist) < unsigned(left)) {
+                e += u[x]; j += v[x]; be = fmaxf(be, e); bj = fmaxf(bj, j);
+                if ((be - e > 5.5f) & (bj - j > 5.5f)) left = 0;
+            }
+        }
+        int p = block + sign;
+        int qi = q_pos + (covered + dir) * stride;
+        left -= covered;
         while (left > 0) {
             const Packet packet = packets[p];
             float se[PACK], sj[PACK];
@@ -1624,13 +1721,18 @@ __device__ __forceinline__ float packet_extension(
                 const float sp = m3di[(q.row >> 16) + t];
                 sj[m] = (a < 20 && t < 20) ? q.om * se[m] + q.al * (sp - bi) : se[m];
             }
+            // Preserve the first simultaneous drop, independently on each
+            // side. Invalid suffixes cannot update either reported maximum.
+            unsigned dropped = 0;
             #pragma unroll
             for (int m = 0; m < PACK; ++m) {
-                if ((m < skip) | (m >= left)) continue;
-                e += se[m]; j += sj[m]; be = fmaxf(be, e); bj = fmaxf(bj, j);
-                if ((be - e > 5.5f) & (bj - j > 5.5f)) { left = 0; break; }
+                e += se[m]; j += sj[m];
+                const bool live = (dropped == 0) & (m < left);
+                be = live ? fmaxf(be, e) : be;
+                bj = live ? fmaxf(bj, j) : bj;
+                dropped |= (be - e > 5.5f) & (bj - j > 5.5f);
             }
-            skip = 0;
+            if (dropped) break;
             left -= PACK; qi += stride * PACK; p += sign;
         }
         emax[dir] = be; jmax[dir] = bj;
@@ -1718,11 +1820,22 @@ __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
     uint64_t* __restrict__ scratch_b1, uint32_t* __restrict__ scratch_b2,
     float* __restrict__ replay, int32_t replay_tiles
 ) {
-    int32_t sw = blockIdx.x / g_ctas;
+    int32_t sw = blockIdx.x % s_win;
     if (sw >= s_win) return;
     int32_t nt_w = n_tasks[sw];
     if (nt_w <= 0 || nt_w > max_tpw) return;
 
+    // Task ranks are already grouped by position within the posting.
+    // Visit the same ranges of adjacent windows together. Each range
+    // has a separate cursor; both passes use the same physical slot for
+    // score replay even when the claiming warps or block order differ.
+    const int group = blockIdx.x / s_win;
+    const int chunks = min(g_ctas, 1 + (nt_w - 1) / int(blockDim.x / warpSize));
+    if (group >= chunks) return;
+    const int first = int(int64_t(group) * nt_w / chunks);
+    const int stop = int(int64_t(group + 1) * nt_w / chunks);
+    __shared__ int next_in_group;
+    if (!threadIdx.x) next_in_group = first;
     __shared__ float sh_b62[441], sh_m3di[441];
     __shared__ QRecord window[1088 + 2 * HALO];
     QRecord* rec = window + HALO;
@@ -1760,16 +1873,17 @@ __global__ void __launch_bounds__(256, 3) pref_pass_multi_kernel(
     const float* qal = qal_f + qs;
     const float* qbi = qbi_f + qs;
     const SeedTask* mt = tasks + (int64_t)sw * max_tpw;
-    int32_t* my_cur = cursors + sw * 2 + PASS;
+    if (nt_w <= max_tpw/2) mt += max_tpw-nt_w;
+    (void)cursors;  // retained in the native calling convention
     uint64_t* s_b1 = scratch_b1 + (int64_t)sw * n_targets;
     uint32_t* s_b2 = scratch_b2 + (int64_t)sw * n_targets;
     const int lane = threadIdx.x & 31;
     const bool htb = (has_tbias != 0);
 
     while (true) {
-        int32_t ti_idx = (lane == 0) ? atomicAdd(my_cur, 1) : 0;
+        int32_t ti_idx = (lane == 0) ? atomicAdd(&next_in_group, 1) : 0;
         ti_idx = __shfl_sync(0xffffffffu, ti_idx, 0);
-        if (ti_idx >= nt_w) break;
+        if (ti_idx >= stop) break;
         SeedTask st = mt[ti_idx];
         const bool cache = (replay != nullptr) && (ti_idx < replay_tiles) && (st.len <= 128);
         float* values = cache ? (replay + ((int64_t)sw * replay_tiles + ti_idx) * 128) : nullptr;
@@ -2342,13 +2456,64 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 17; }
+int32_t parallax_native_abi_version() { return 18; }
 
 } // extern "C"
 
-template <int GROUP>
+// Reconstruct a missing target-bias column on the search device. The
+// inclusive window, order of FP64 additions and final ties-to-even byte
+// conversion are identical to host_arrays.cpp, including packed states.
+__global__ void target_bias_kernel(const int64_t* offsets, const uint8_t* aa,
+        const uint8_t* states, const float* mat, double mu, double alpha,
+        int half_win, uint8_t* out) {
+    const int64_t lo = offsets[blockIdx.x], end = offsets[blockIdx.x + 1];
+    for (int64_t pos = lo + threadIdx.x; pos < end; pos += blockDim.x) {
+        out[pos] = 0;
+        unsigned x = states[pos] & 31u;
+        if (end - lo < 6 || aa[pos] >= 20 || x >= 20) continue;
+        double s = 0.;
+        int used = 0;
+        const int64_t start = pos - lo < half_win ? lo : pos - half_win;
+        const int64_t stop = end - pos <= half_win ? end : pos + half_win + 1;
+        for (int64_t j = start; j < stop; ++j) {
+            unsigned y = states[j] & 31u;
+            if (pos != j && aa[j] < 20 && y < 20) {
+                s += double(mat[20*x + y]);
+                ++used;
+            }
+        }
+        if (used < 4) continue;
+        const double excess = s / double(used) - mu;
+        if (excess > 1e-12) {
+            const double shrink = double(used) / (double(used) + alpha);
+            out[pos] = uint8_t(__double2uint_rn(fmin(255., shrink * excess * 50.)));
+        }
+    }
+}
+
+// The source can be a read-only mmap. Complete all work that reads it on
+// the caller's stream before the host discards the associated file pages.
+extern "C" int parallax_cuda_readonly_to_device(void* dst, const void* src,
+                                                size_t bytes, cudaStream_t stream) {
+    if (!bytes) return 0;
+    const cudaError_t rc = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream);
+    if (rc != cudaSuccess) return int(rc);
+    return int(cudaStreamSynchronize(stream));
+}
+
+extern "C" int parallax_cuda_target_bias(int n, const int64_t* offsets, const uint8_t* aa,
+        const uint8_t* states, const float* mat, double mu, double alpha,
+        int half_win, uint8_t* out, cudaStream_t stream) {
+    if (n <= 0) return 0;
+    target_bias_kernel<<<n, 256, 0, stream>>>(offsets, aa, states, mat, mu, alpha, half_win, out);
+    return int(cudaGetLastError());
+}
+
+template <int GROUP, bool RANK=false>
 __global__ void pq_lut_scores(int n_targets, int n_sub, const uint8_t* __restrict__ codes,
-                              const float* __restrict__ lut, float* __restrict__ scores) {
+                              const float* __restrict__ lut, float* __restrict__ scores,
+                              const float* bias=nullptr, const float* inv_norm=nullptr,
+                              const int32_t* inv_rank=nullptr, uint64_t* keys=nullptr) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n_targets) return;
     const int q = blockIdx.y;
@@ -2371,7 +2536,125 @@ __global__ void pq_lut_scores(int n_targets, int n_sub, const uint8_t* __restric
         }
         sum = __fadd_rn(sum, part[0]);
     }
-    scores[(int64_t)q * n_targets + t] = sum;
+    const int64_t i = (int64_t)q * n_targets + t;
+    if constexpr (RANK) {
+        // The stock path subtracts and multiplies separately in FP32, then
+        // rounds in FP64. Unsigned shift preserves negative keys modulo 2^64.
+        sum = __fmul_rn(__fsub_rn(sum, bias[q]), inv_norm[t]);
+        const int64_t quantized = __double2ll_rn(double(sum) * 1e6);
+        keys[i] = (uint64_t(quantized) << 31) + uint32_t(inv_rank[t]);
+    }
+    scores[i] = sum;
+}
+
+extern "C" int parallax_cuda_pq_rank(int nq, int nt, int m, int group,
+        const uint8_t* codes, const float* lut, const float* bias, const float* inv_norm,
+        const int32_t* inv_rank, float* scores, uint64_t* keys, cudaStream_t stream) {
+    if (nq <= 0 || nt <= 0) return 0;
+    if (m <= 0 || nq > 65535) return int(cudaErrorInvalidValue);
+    dim3 blocks((nt + 255) / 256, nq);
+    if (group == 15) pq_lut_scores<15,true><<<blocks,256,0,stream>>>(
+        nt, m, codes, lut, scores, bias, inv_norm, inv_rank, keys);
+    else if (group == 16) pq_lut_scores<16,true><<<blocks,256,0,stream>>>(
+        nt, m, codes, lut, scores, bias, inv_norm, inv_rank, keys);
+    else return int(cudaErrorInvalidValue);
+    return int(cudaGetLastError());
+}
+
+
+// The unique 31-bit inverse digest rank occupies the low bits of every
+// key. Reducing the local top K therefore gives the same global top K,
+// independent of the order in which blocks or posting lists are visited.
+namespace pq_selection {
+using Key = unsigned long long;
+constexpr unsigned BYTE = 1u << 8, CAPACITY = 2*BYTE;
+constexpr Key SIGN = Key(1) << 63;
+// A unit cosine rounded to six places fits in 20 magnitude bits. Take
+// its leading byte as a monotone partition; even an out-of-range value
+// keeps its full signed 64-bit key for the final comparison.
+constexpr int SHIFT = 31 + 20 - 8;
+
+__global__ void choose(int n, int k, const Key* keys, const float* scores,
+                       Key* out_keys, float* out_scores, int64_t* out_ids) {
+    using Sort = cub::BlockRadixSort<Key, BYTE, 2, unsigned>;
+    __shared__ typename Sort::TempStorage tmp;
+    __shared__ unsigned hist[CAPACITY], size, ids[CAPACITY];
+    __shared__ Key buf[CAPACITY], cutoff;
+    const int lane = threadIdx.x;
+    keys += int64_t(blockIdx.x)*n;
+    scores += int64_t(blockIdx.x)*n;
+    hist[lane] = hist[BYTE+lane] = 0;
+    __syncthreads();
+    for (int i=lane; i<n; i+=BYTE) {
+        int bucket = int(int64_t(keys[i]) >> SHIFT) + int(BYTE);
+        atomicAdd(&hist[min(int(CAPACITY)-1, max(0,bucket))], 1u);
+    }
+    __syncthreads();
+    if (!lane) {
+        int b = CAPACITY-1, need = k;
+        while (b && need > int(hist[b])) need -= int(hist[b--]);
+        cutoff = b ? ((Key(b-int(BYTE)) << SHIFT) ^ SIGN) : 0;
+    }
+    Key prefix = 0, mask = 0;
+    unsigned need = k, count = 0;
+    for (int shift=56; ; shift-=8) {
+        // No thread can reset the size before the previous iteration's
+        // last read. All break conditions are uniform across this block.
+        __syncthreads();
+        if (!lane) size = 0;
+        __syncthreads();
+        for (int i=lane; i<n; i+=BYTE) {
+            const Key key = keys[i] ^ SIGN;
+            if (key < cutoff) continue;
+            const unsigned j = atomicAdd(&size, 1u);
+            if (j < CAPACITY) { buf[j] = key; ids[j] = i; }
+        }
+        __syncthreads();
+        count = size;
+        if (count <= CAPACITY || shift < 0) break;
+        // A large tie (or saturated bucket) is never truncated. Narrow
+        // the exact kth key by one byte at a time. All keys are distinct.
+        hist[lane] = 0;
+        __syncthreads();
+        for (int i=lane; i<n; i+=BYTE) {
+            const Key key = keys[i] ^ SIGN;
+            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (!lane) {
+            int b = BYTE-1;
+            while (b && need > hist[b]) need -= hist[b--];
+            cutoff = prefix | (Key(b) << shift);
+        }
+        __syncthreads();
+        prefix = cutoff;
+        mask |= Key(255) << shift;
+    }
+    Key kv[2]; unsigned pos[2];
+    #pragma unroll
+    for (int j=0; j<2; ++j) {
+        int a = 2*lane+j;
+        // Stable block sort: a legitimate minimum key precedes all padding.
+        kv[j] = a < count ? buf[a] : 0;
+        pos[j] = a < count ? ids[a] : 0;
+    }
+    Sort(tmp).SortDescendingBlockedToStriped(kv, pos);
+    if (lane < k) {
+        const int64_t dst = int64_t(blockIdx.x)*k+lane;
+        out_keys[dst] = kv[0] ^ SIGN;
+        out_scores[dst] = scores[pos[0]];
+        out_ids[dst] = pos[0];
+    }
+}
+} // namespace pq_selection
+
+extern "C" int parallax_cuda_pq_choose(int rows, int n, int k,
+        const pq_selection::Key* keys, const float* scores, pq_selection::Key* out_keys,
+        float* out_scores, int64_t* out_ids, cudaStream_t stream) {
+    if (k<=0 || k>int(pq_selection::BYTE) || n<k || rows<=0 || n>INT_MAX-int(pq_selection::BYTE))
+        return int(cudaErrorInvalidValue);
+    pq_selection::choose<<<rows,pq_selection::BYTE,0,stream>>>(n,k,keys,scores,out_keys,out_scores,out_ids);
+    return int(cudaGetLastError());
 }
 
 extern "C" int parallax_cuda_pq_lut(int n_queries, int n_targets, int n_sub, int group,

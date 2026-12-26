@@ -15,7 +15,7 @@ import os
 import tempfile
 
 import numpy as np
-from numba import njit
+from ._fallback import njit
 
 from . import _stream
 from ._defaults import DEFAULT_BLOCK_AA_LIMIT

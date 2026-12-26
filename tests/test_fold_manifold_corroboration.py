@@ -182,7 +182,7 @@ def test_whitening_subwindow_multiplicity_blastx_and_block_cache(tmp_path: Path)
 
 
 def test_bundled_univ_npz_integrity_and_missing_key_error(tmp_path: Path):
-    bundled = Path(__file__).resolve().parents[1] / "src" / "parallax" / "_data" / fm_mod.UNIV_FOLD_FILENAME
+    bundled = Path(fm_mod.__file__).resolve().parent / "_data" / fm_mod.UNIV_FOLD_FILENAME
     assert bundled.is_file()
     fm = fm_mod.UniversalFoldManifold(bundled)
     assert fm.dim == 1024 and fm.pq_centroids_univ is not None and fm.pq_centroids_univ.shape == (64, 256, 16)

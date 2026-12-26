@@ -22,6 +22,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from . import _layers
 from .tables import EXP_MAT3DI_NATS, PROF_3DI_SCALE
 
 LN20 = math.log(20.0)
@@ -45,10 +46,10 @@ class MaskedProstT5CNN3DiHead(nn.Module):
     def __init__(self, d_in: int = 1024):
         super().__init__()
         self.classifier = nn.Sequential(
-            nn.Conv2d(d_in, 32, kernel_size=(7, 1), padding=(3, 0)),
+            _layers.Conv2d(d_in, 32, kernel_size=(7, 1), padding=(3, 0)),
             nn.ReLU(),
             nn.Dropout(0.0),
-            nn.Conv2d(32, 20, kernel_size=(7, 1), padding=(3, 0)),
+            _layers.Conv2d(32, 20, kernel_size=(7, 1), padding=(3, 0)),
         )
 
     def forward(self, h_res: torch.Tensor, res_mask: torch.Tensor) -> torch.Tensor:
@@ -68,12 +69,12 @@ class MaskedResConvPSSMHead(nn.Module):
     """Multi-scale dilated residual Conv1d evolutionary PSSM head with per-position LayerNorm & <eos>/<pad> masking."""
     def __init__(self, d_in: int = 1024, d_hid: int = 256):
         super().__init__()
-        self.proj_in = nn.Conv1d(d_in, d_hid, kernel_size=1)
-        self.conv1 = nn.Conv1d(d_hid, d_hid, kernel_size=7, padding=3, dilation=1)
-        self.norm1 = nn.LayerNorm(d_hid)
-        self.conv2 = nn.Conv1d(d_hid, d_hid, kernel_size=7, padding=6, dilation=2)
-        self.norm2 = nn.LayerNorm(d_hid)
-        self.proj_out = nn.Conv1d(d_hid, 20, kernel_size=1)
+        self.proj_in = _layers.Conv1d(d_in, d_hid, kernel_size=1)
+        self.conv1 = _layers.Conv1d(d_hid, d_hid, kernel_size=7, padding=3, dilation=1)
+        self.norm1 = _layers.LayerNorm(d_hid)
+        self.conv2 = _layers.Conv1d(d_hid, d_hid, kernel_size=7, padding=6, dilation=2)
+        self.norm2 = _layers.LayerNorm(d_hid)
+        self.proj_out = _layers.Conv1d(d_hid, 20, kernel_size=1)
 
     def forward(self, h_res: torch.Tensor, res_mask: torch.Tensor) -> torch.Tensor:
         x = h_res.float().transpose(1, 2)
@@ -114,9 +115,9 @@ class ParallaxProstT5(nn.Module):
             self.head_pssm = MaskedResConvPSSMHead(d, d_hid=256)
         else:
             self.head_pssm = nn.Sequential(
-                nn.Linear(d, d // 2),
+                _layers.Linear(d, d // 2),
                 nn.GELU(),
-                nn.Linear(d // 2, 20),
+                _layers.Linear(d // 2, 20),
             )
 
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, need_pssm: bool = True, _workspace=None):
@@ -342,6 +343,12 @@ class FastESM3DiRunner:
         self.pad_id = int(cfg["pad_id"])
         self.mask_id = int(cfg["mask_id"])
 
+        compiler = None
+        if (self.arch == "prostt5_enc" and self._is_cuda and self._amp_dtype == torch.bfloat16
+                and not os.environ.get("PARALLAX_DISABLE_RELATIVE_ENCODER")
+                and not os.environ.get("PARALLAX_DISABLE_VARLEN_TURBO")):
+            from ._checkpoint import prefetch_compiler
+            compiler = prefetch_compiler()
         hf_cache = cache_dir or os.environ.get("PARALLAX_HF_CACHE")
         try:
             raw_sd = torch.load(self.model_dir / "esm3di.pt", map_location="cpu", weights_only=True, mmap=True)
@@ -374,7 +381,7 @@ class FastESM3DiRunner:
             self.model.head_pssm.to(device=self.device, dtype=torch.float32)
             self.model.eval()
             if hasattr(self.model.backbone, "prepare_turbo"):
-                self.model.backbone.prepare_turbo()
+                self.model.backbone.prepare_turbo(_compiler=compiler)
         else:
             self.model.to(self.device).eval()
         self.hidden_size = self.model.hidden_size

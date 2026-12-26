@@ -31,16 +31,29 @@ def _forget(m):
 
 
 def upload(x, dev, budget):
+    from .dp import _CUDA_LIB
+    copy = getattr(_CUDA_LIB, "parallax_cuda_readonly_to_device", None)
     if hasattr(x, "parts"):
         result = torch.empty(len(x), device=dev, dtype=torch.from_numpy(np.empty(0, x.dtype)).dtype)
         base = 0
         for part in x.parts:
             n = max(1, budget // x.dtype.itemsize) if budget else max(1, len(part))
             m = _mapping(part)
-            for i in range(0, len(part), n):
-                j = min(i + n, len(part))
-                result[base+i:base+j].copy_(torch.from_numpy(part[i:j].copy()))
-                _forget(m)
+            if copy is not None and result.is_cuda and m is not None:
+                with torch.cuda.device(result.device):
+                    stream = torch.cuda.current_stream(result.device).cuda_stream
+                    for i in range(0, len(part), n):
+                        chunk = part[i:i + n]
+                        rc = copy(result[base + i:].data_ptr(), chunk.ctypes.data, chunk.nbytes, stream)
+                        if rc:
+                            raise RuntimeError(f"CUDA target transfer failed with error {rc}")
+                        _forget(m)
+            else:
+                for i in range(0, len(part), n):
+                    j = min(i + n, len(part))
+                    result[base + i:base + j].copy_(torch.from_numpy(part[i:j].copy()))
+                    _forget(m)
+            _forget(m)
             base += len(part)
         return result
     m = _mapping(x)
@@ -49,12 +62,20 @@ def upload(x, dev, budget):
     else:
         n = max(1, budget // x.itemsize)
         result = torch.empty(len(x), device=dev, dtype=torch.from_numpy(np.empty(0, x.dtype)).dtype)
-        # An explicit independent staging buffer avoids a writable tensor alias
-        # to a read-only index, including during a partially completed upload.
-        for start in range(0, len(x), n):
-            stop = min(start + n, len(x))
-            result[start:stop].copy_(torch.from_numpy(x[start:stop].copy()))
-            _forget(m)
+        if copy is not None and result.is_cuda:
+            with torch.cuda.device(result.device):
+                stream = torch.cuda.current_stream(result.device).cuda_stream
+                for start in range(0, len(x), n):
+                    part = x[start:start + n]
+                    rc = copy(result[start:].data_ptr(), part.ctypes.data, part.nbytes, stream)
+                    if rc:
+                        raise RuntimeError(f"CUDA target transfer failed with error {rc}")
+                    _forget(m)
+        else:
+            for start in range(0, len(x), n):
+                part = x[start:start + n].copy()
+                result[start:start + n].copy_(torch.from_numpy(part))
+                _forget(m)
     _forget(m)
     return result
 
@@ -117,3 +138,37 @@ def prefilter_with_statistics(launch, windows, width, extended, device, statisti
         future = pool.submit(statistics, *args)
         ids, extra = retrieve()
         return ids, extra, future.result()
+
+
+def independent_slices(n, cache_rows, work):
+    """Schedule elementwise work, not reductions. Keep scratch within one tile."""
+    from concurrent.futures import ThreadPoolExecutor
+    count = (n + cache_rows - 1) // cache_rows
+    jobs = min(count, torch.get_num_threads()) if count > 1 else 1
+    if jobs <= 1 or np.geterrcall() is not None:
+        for start in range(0, n, cache_rows):
+            work(slice(start, start + cache_rows))
+        return
+    policy = np.geterr()
+    span = max(1, cache_rows // jobs)
+    def part(lane):
+        with np.errstate(**policy):
+            for start in range(lane * span, n, jobs * span):
+                work(slice(start, start + span))
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        list(pool.map(part, range(jobs)))
+
+
+def unique_pairs(q, t, skip_keys, dev):
+    keys = torch.from_numpy(q).to(dev, dtype=torch.int64, non_blocking=True)
+    keys = keys << 32
+    keys.bitwise_or_(torch.from_numpy(t).to(dev, dtype=torch.int64, non_blocking=True))
+    unique = torch.unique(keys, sorted=True)
+    del keys
+    if skip_keys is not None and len(skip_keys):
+        exclude = torch.from_numpy(skip_keys.astype(np.int64, copy=False)).to(dev)
+        pos = torch.searchsorted(exclude, unique)
+        pos.clamp_max_(len(exclude) - 1)
+        unique = unique[exclude[pos] != unique]
+    columns = torch.stack(((unique >> 32).int(), unique.int())).cpu().numpy()
+    return columns[0], columns[1]

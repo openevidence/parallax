@@ -9,7 +9,7 @@ import ctypes as _ctypes
 import math
 from pathlib import Path as _Path
 import numpy as np
-from numba import njit, prange
+from ._fallback import njit, prange
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, PROF_3DI_SCALE, CALIBRATED_W_3DI_MAX, MAT3DI_NATS, CALIBRATED_W_3DI_MAX
 
 
@@ -659,8 +659,30 @@ def solve_yu_altschul_batch_cpu(
     )
 
 
-@njit(cache=True)
+_SCALAR_ROOT_CACHE: dict[tuple, float] = {}
+
+
 def _product_mgf_root(pi_qa, pi_ta, b62, pi_q3, pi_t3, m3di_sh, al: float) -> float:
+    key = (
+        "prod", float(al),
+        np.ascontiguousarray(pi_qa, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(pi_ta, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(b62, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(pi_q3, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(pi_t3, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(m3di_sh, dtype=np.float64).tobytes(),
+    )
+    cached = _SCALAR_ROOT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    val = _product_mgf_root_uncached(pi_qa, pi_ta, b62, pi_q3, pi_t3, m3di_sh, al)
+    if len(_SCALAR_ROOT_CACHE) >= 256:
+        _SCALAR_ROOT_CACHE.clear()
+    _SCALAR_ROOT_CACHE[key] = val
+    return val
+
+
+def _product_mgf_root_uncached(pi_qa, pi_ta, b62, pi_q3, pi_t3, m3di_sh, al: float) -> float:
     om = 1.0 - al; ea = 0.0; e3 = 0.0
     for a in range(20):
         for b in range(20):
@@ -677,6 +699,11 @@ def _product_mgf_root(pi_qa, pi_ta, b62, pi_q3, pi_t3, m3di_sh, al: float) -> fl
         if ma * m3 > 1.0: hi = mid
         else: lo = mid
     return 0.5 * (lo + hi)
+
+
+# Reference roots outside the pair loops are scalar, one per background.
+# Only the Numba pair loop needs a compiled specialization.
+_product_mgf_root_nb = njit(cache=True)(_product_mgf_root_uncached)
 
 
 @njit(parallel=True, cache=True)
@@ -699,7 +726,7 @@ def solve_joint_product_mgf_ya_batch(
     exp3_lut = np.empty((N_G, 20, 20), dtype=np.float64)
     for gi in range(N_G):
         al_g = 0.01 * gi
-        lb = _product_mgf_root(aa_bg_f64, aa_bg_f64, b62, bg3_f64, bg3_f64, m3di, al_g)
+        lb = _product_mgf_root_nb(aa_bg_f64, aa_bg_f64, b62, bg3_f64, bg3_f64, m3di, al_g)
         lam_bg_lut[gi] = lb
         for a in range(20):
             for b in range(20):
@@ -789,7 +816,7 @@ def solve_joint_product_mgf_ya_batch(
         if mgf_at_bg <= 1.0: continue
 
         m_sh = m3di - mean_bias
-        lam_qt = _product_mgf_root(pqa, pta, b62, pq3, pt3, m_sh, al_g)
+        lam_qt = _product_mgf_root_nb(pqa, pta, b62, pq3, pt3, m_sh, al_g)
         out[k] = min(1.0, max(0.30, lam_qt / max(0.05, lam_bg_al)))
     return out
 
@@ -1009,8 +1036,24 @@ _LAM_GRID_EVO = np.geomspace(0.15, 2.20, 44).astype(np.float64)
 _LAM_GRID_JNT = np.geomspace(0.15, 2.80, 44).astype(np.float64)
 
 
-@njit(cache=True)
 def _mgf_root_20x20_exact(pi_a: np.ndarray, pi_b: np.ndarray, mat: np.ndarray) -> float:
+    key = (
+        "20x20",
+        np.ascontiguousarray(pi_a, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(pi_b, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(mat, dtype=np.float64).tobytes(),
+    )
+    cached = _SCALAR_ROOT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    val = _mgf_root_20x20_exact_uncached(pi_a, pi_b, mat)
+    if len(_SCALAR_ROOT_CACHE) >= 256:
+        _SCALAR_ROOT_CACHE.clear()
+    _SCALAR_ROOT_CACHE[key] = val
+    return val
+
+
+def _mgf_root_20x20_exact_uncached(pi_a: np.ndarray, pi_b: np.ndarray, mat: np.ndarray) -> float:
     e = 0.0
     for a in range(20):
         for b in range(20):

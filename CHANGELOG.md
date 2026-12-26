@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.26.0] - 2026-12-25
+
+### Added & Changed
+- **Bit-Exact GPU Search, Indexing & Startup Acceleration (`src/parallax/csrc/fsw3_dual_cuda.cu`, `src/parallax/csrc/host_arrays.cpp`, `src/parallax/quantize.py`, `src/parallax/_stream.py`, `src/parallax/_iterative.py`, `src/parallax/_fallback.py`, `src/parallax/_layers.py`, `src/parallax/evalue.py` — Native ABI 18 / Arrays ABI 7 / SeqCPU ABI 10):**
+  - Accelerates GPU protein profile DP with register-packed warp strips (`__byte_perm` lane selection), groups prefilter posting tasks into 256 fractional-rank bins with pivot-packet reuse, adds exact GPU `target_bias_kernel` (matching host FP64 rounding bit-for-bit on legacy bias-less indexes), fuses PQ dense ranking & CUB `BlockRadixSort` top-K selection (`parallax_cuda_pq_rank` / `parallax_cuda_pq_choose`), and adds zero-copy read-only CUDA transfers (`parallax_cuda_readonly_to_device`) and GPU unique-pair deduplication (`_stream.unique_pairs`).
+  - Defers Numba compilation via `_fallback.py` (`njit`/`prange` shim) and `_layers.py`, overlaps compiler warm-up with checkpoint loading, caches scalar MGF roots (`_SCALAR_ROOT_CACHE`), adds C++ `area_single` & `locus_sums` in `host_arrays.cpp`, and hashes the `.cu` source into auto-JIT CUDA library cache filenames.
+
+### Benchmark Highlights & Verification (Paired vs. v0.25.1, `benchmarks/v0260_paired_summary.json`)
+- **11/11 H100 3× Alternating Suites Faster & 100% SHA-256 Bit-Identical:** On 10k × 558k `blastp -n 2`, wall drops 39.8613 → **32.8318 s** (**1.214×** faster; non-encoder search 27.1123 → **20.1558 s**, **1.345×**), host `VmHWM` drops 7,971.0 → **7,589.6 MB** (-381.4 MB), and active VRAM stays identical at 9.495 GB. Every remaining suite is also faster at 100% SHA-256 identity: 10k `-n 1` (26.9183 → 24.8521 s), SCOPe40 (2.2322 → **1.9274 s**, 1.158×), CATH40 `blastp` (2.7693 → **2.4466 s**, 1.132×), CATH40 150bp/300bp/5% fs, and all 4 translated CDS suites (*Sulfolobus* 47.3592 → **45.1177 s**, *M. pneumoniae* 17.9689 → **17.2511 s**, Syn 300bp 8.1231 → **7.9738 s**, Syn 5% fs 27.9411 → **27.2367 s**).
+- **Fresh CLI Speedup, Nulls & Build Hygiene:** On L40S fresh CLI invocations against live v0.25.1, 200-query `blastp` runs **1.480×** faster (6.599 → 4.459 s) and 150bp `blastx` runs **1.190×** faster (10.923 → 9.180 s), both SHA-256 identical. All 5/5 null classes (including `-k 10 vs -k 1000` prefix invariance) are 100% identical; 314 passed, 1 skipped GPU pytest + CPU wave-split PASS; all 3 C++ libraries compile cleanly with `-Wall -Wextra -Werror`.
+
 ## [0.25.1] - 2026-12-25
 
 ### Added & Changed

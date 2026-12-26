@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parallax-align"
-version = "0.25.1"
+version = "0.26.0"
 description = "PARALLAX: Single-setting three-phase structural-evolutionary sequence aligner (blastx, blastp, tblastn, tblastx)"
 readme = "README.md"
 license = "MIT"

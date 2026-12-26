@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.25.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.25.1)
+[![Release](https://img.shields.io/badge/release-v0.26.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.26.0)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** structural–evolutionary sequence aligner for **`blastx`**, **`blastp`**, **`tblastn`**, and **`tblastx`**. It writes standard 12-column BLAST tabular (`outfmt 6`) output from one default, plus an explicit zero-neural **`--fast`** CPU mode and prebuilt database downloads (`parallax download-db`).
@@ -22,7 +22,27 @@ pip install parallax-align
 
 ---
 
-## What's New in v0.25.1
+## What's New in v0.26.0
+
+- **Bit-Exact GPU Search & Startup Acceleration (Native ABI 18 / Arrays ABI 7):** Register-packed warp strips for profile DP, 256-bin prefilter task locality, exact GPU target-bias reconstruction, fused PQ dense ranking + CUB top-K selection, zero-copy CUDA index transfers, deferred Numba imports, and cached scalar MGF roots.
+- **11/11 H100 3× Alternating Suites Faster & 100% SHA-256 Bit-Identical:** On 10k × 558k `blastp -n 2`, wall drops 39.8613 → **32.8318 s** (**1.214×**; non-encoder search 27.1123 → **20.1558 s**, **1.345×**) and host RAM drops 7,971.0 → **7,589.6 MB** (-381.4 MB) at identical active VRAM (9.495 GB). SCOPe40 (2.2322 → **1.9274 s**), CATH40 (2.7693 → **2.4466 s**), and all 4 translated CDS suites (*Sulfolobus* 47.3592 → **45.1177 s**) are all faster with 0 output changes.
+- **Faster Cold CLI Startup & Full Verification:** Fresh CLI searches run **1.480×** faster on `blastp` (6.599 → 4.459 s) and **1.190×** faster on `blastx` (10.923 → 9.180 s) on L40S with SHA-256 identity. All 5/5 null classes (including `-k` prefix invariance) are 100% identical; 314 passed, 1 skipped GPU pytest + CPU wave-split PASS; `-Wall -Wextra -Werror` clean.
+
+### v0.26.0 Paired H100 3× Alternating & L40S Fresh CLI Summary (vs. v0.25.1)
+
+| Benchmark | v0.25.1 | v0.26.0 | Notes |
+|---|---:|---:|---|
+| 10k × 558k `blastp -n 2` wall (H100 3× alt) | 39.8613 s | 32.8318 s | 1.214× faster (non-enc 1.345×), SHA-256 exact |
+| 10k × 558k `blastp -n 2` host RSS (H100 3× alt) | 7971.0 MB | 7589.6 MB | -381.4 MB host RAM, 9.495 GB active VRAM |
+| 10k × 558k `blastp -n 1` wall (H100 3× alt) | 26.9183 s | 24.8521 s | 1.083× faster, SHA-256 exact |
+| SCOPe40 `blastp` wall (H100 3× alt) | 2.2322 s | 1.9274 s | 1.158× faster, SHA-256 exact |
+| CATH40 `blastp` wall (H100 3× alt) | 2.7693 s | 2.4466 s | 1.132× faster, SHA-256 exact |
+| *Sulfolobus* CDS wall (H100 3× alt) | 47.3592 s | 45.1177 s | 1.050× faster, SHA-256 exact |
+| *M. pneumoniae* CDS wall (H100 3× alt) | 17.9689 s | 17.2511 s | 1.042× faster, SHA-256 exact |
+| Fresh CLI `blastp` 200q (L40S) | 6.599 s | 4.459 s | 1.480× faster, SHA-256 exact |
+| Fresh CLI `blastx` 150bp (L40S) | 10.923 s | 9.180 s | 1.190× faster, SHA-256 exact |
+
+### Highlights from v0.25.1
 
 - **Exact `-k` (`--max-target-seqs`) Prefix Invariance for `blastp` and `blastx` (Zero New Constants):** Decouples dense retrieval (2 × SPARSE_TOP_K), saturated sparse adaptive extension (4 × SPARSE_TOP_K), Pass-2 Layer-3 pruning, and non-swapped `blastx` pre-chaining caps from `-k`, applying `-k` strictly on final emission after exact `(evalue, -bitscore, sseqid)` tie sorting. (Swapped `tblastn` / `tblastx` paths are not yet `-k`-prefix-invariant.)
 - **Zero `-k` Top-10 or Prefix Drift on `blastp` and `blastx` (26/26 Pairs):** Across k = 10, 50, 128, 500, 1000, and 2000 (`-n 1` and `-n 2`, 1-block and 3-block, 5k, CATH40, and Swiss-Prot 1k), `-k k1` is the exact k1-target prefix of `-k k2` (0 mismatched queries, 0 top-10 symdiff, 0.0 bitscore drift vs. up to 251 symdiff on `-n 1` and 24 symdiff / 1.1 bits on `-n 2` in v0.25.0).
@@ -373,7 +393,7 @@ hits = parallax.search("reads.fna", idx, out_tsv="hits.tsv", genetic_code=1)
   author  = {Tarashansky, Alexander},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {0.25.1},
+  version = {0.26.0},
   url     = {https://github.com/openevidence/parallax},
   license = {MIT}
 }

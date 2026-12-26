@@ -16,6 +16,24 @@ import threading
 
 DEFAULT_MODEL_NAME = "parallax_prostt5_v11"
 _pending = ContextVar("parallax_pending_checkpoint", default=None)
+_startup_io = ContextVar("parallax_startup_io", default=None)
+
+
+def _warm_compiler():
+    # Triton computes this process-local, memoized installation fingerprint
+    # before it can use even a perfectly warm compiler cache. Compute the
+    # very same key, not a substitute based on version numbers or file dates.
+    try:
+        from triton.runtime.cache import triton_key
+        triton_key()
+    except Exception:
+        pass  # Optional optimization. The regular compiler path still runs.
+
+
+def prefetch_compiler():
+    io = _startup_io.get()
+    if io is not None:
+        return io.submit(_warm_compiler)
 
 
 def default_cache_dir() -> Path:
@@ -46,7 +64,7 @@ def _digest(path, stop_ev: threading.Event | None = None):
 
 
 @contextmanager
-def overlap_digest(model_dir):
+def overlap_digest(model_dir, *, parallel_compiler=False):
     # Only speculate on an already installed regular file.  Resolution, downloads
     # and migration still belong exclusively to engine.resolve_model_dir.
     if model_dir is None:
@@ -56,13 +74,15 @@ def overlap_digest(model_dir):
         yield
         return
     stop_ev = threading.Event()
-    with ThreadPoolExecutor(max_workers=1) as io:
+    with ThreadPoolExecutor(max_workers=2 if parallel_compiler else 1) as io:
+        startup = _startup_io.set(io if parallel_compiler else None)
         token = _pending.set((path, io.submit(_digest, path, stop_ev)))
         try:
             yield
         finally:
             stop_ev.set()
             _pending.reset(token)
+            _startup_io.reset(startup)
 
 
 def checked_load(path: Path, fallback, load):

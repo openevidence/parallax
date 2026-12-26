@@ -81,8 +81,8 @@ def test_stale_abi_16_cuda_and_abi_5_arrays_rejected():
     from parallax._native_loader import NATIVE_ABI_VERSION, check_native_abi
     from parallax import _host_arrays as ha
 
-    assert NATIVE_ABI_VERSION == 17
-    assert ha.lib is not None and int(ha.lib.parallax_arrays_abi_version()) == 6
+    assert NATIVE_ABI_VERSION == 18
+    assert ha.lib is not None and int(ha.lib.parallax_arrays_abi_version()) == 7
 
     class _FakeFn:
         def __init__(self, v):
@@ -96,7 +96,8 @@ def test_stale_abi_16_cuda_and_abi_5_arrays_rejected():
             self.parallax_native_abi_version = _FakeFn(v)
 
     assert check_native_abi(_FakeLib(16)) is False
-    assert check_native_abi(_FakeLib(17)) is True
+    assert check_native_abi(_FakeLib(17)) is False
+    assert check_native_abi(_FakeLib(18)) is True
 
 
 def test_modes_pooled_tail_serialized_under_numba_workqueue_fallback():
@@ -137,7 +138,8 @@ def test_modes_pooled_tail_serialized_under_numba_workqueue_fallback():
             out.append(score_group(prev, rest, done.result(), run_tail))
     assert len(out) == 4 and max_active == 1
 
-    modes_src = (Path(__file__).resolve().parents[1] / "src/parallax/modes.py").read_text()
+    from parallax import modes
+    modes_src = Path(modes.__file__).read_text()
     assert "run_tail = lambda idx, rev: pool.submit(_finish_l3, idx, rev).result()" in modes_src
 
 

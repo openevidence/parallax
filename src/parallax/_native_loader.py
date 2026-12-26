@@ -19,7 +19,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 17
+NATIVE_ABI_VERSION = 18
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
@@ -84,6 +84,14 @@ def loaded_cpu_lib_path() -> Path | None:
     return _CACHED_CPU_PATH
 
 
+def _cuda_source_tag() -> str:
+    cu_src = _PKG_DIR / "csrc" / "fsw3_dual_cuda.cu"
+    if not cu_src.is_file():
+        return "nosrc"
+    import hashlib
+    return hashlib.sha256(cu_src.read_bytes()).hexdigest()[:8]
+
+
 def _native_cache_dir() -> Path:
     base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
     return base / "parallax" / "native"
@@ -123,7 +131,7 @@ def _try_auto_jit_cuda_lib(major: int, minor: int) -> Path | None:
     cu_src = _PKG_DIR / "csrc" / "fsw3_dual_cuda.cu"
     if not cu_src.is_file():
         return None
-    cache_so = _native_cache_dir() / f"libparallax_cuda_abi{NATIVE_ABI_VERSION}_sm{major}{minor}.so"
+    cache_so = _native_cache_dir() / f"libparallax_cuda_abi{NATIVE_ABI_VERSION}_{_cuda_source_tag()}_sm{major}{minor}.so"
     if cache_so.is_file():
         return cache_so
     nvcc = _find_nvcc()
@@ -162,7 +170,7 @@ def load_native_cuda_lib() -> ctypes.CDLL | None:
         return None
 
     cands = candidate_cuda_lib_paths()
-    cache_so = _native_cache_dir() / f"libparallax_cuda_abi{NATIVE_ABI_VERSION}_sm{major}{minor}.so"
+    cache_so = _native_cache_dir() / f"libparallax_cuda_abi{NATIVE_ABI_VERSION}_{_cuda_source_tag()}_sm{major}{minor}.so"
     if cache_so.is_file() and cache_so not in cands:
         cands.append(cache_so)
 

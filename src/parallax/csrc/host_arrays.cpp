@@ -18,7 +18,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 6; }
+extern "C" i32 parallax_arrays_abi_version() { return 7; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -144,6 +144,41 @@ static inline double reversed_area(double q, double N, double K, double h, bool 
     const double raw = max(1.0, K * (s * f) * N);
     const double mu = max(0.0, std::log(raw) / max(1e-6, h));
     return s * smooth_len(f, mu) * smooth_len(N, mu);
+}
+
+// Like reversed_area, but the vector reference multiplies by the shared
+// reciprocal of h. Do not change the rounding by dividing per pair.
+extern "C" void area_single(i64 n, const double* q, const double* target,
+                            double K, double h, int protein, [[maybe_unused]] int parallel, double* out) {
+    const double strands = protein ? 1.0 : 2.0, inv = 1.0 / max(1e-6, h);
+#ifdef _OPENMP
+    #pragma omp parallel for if(parallel) schedule(static)
+#endif
+    for (i64 i = 0; i < n; ++i) {
+        const double f = max(1.0, protein ? q[i] : q[i] / 3.0);
+        const double N = max(1.0, target[i]);
+        const double mu = max(0.0, std::log(max(1.0, K * (strands * f) * N)) * inv);
+        out[i] = strands * smooth_len(f, mu) * smooth_len(N, mu);
+    }
+}
+
+// Each coordinate follows its input seed order in double precision.
+// No cross-seed reduction or reassociation; each row has one writer.
+extern "C" void locus_sums(i64 n, i64 dim, const i64* starts, const i64* ids,
+                           const double* weights, const float* data, double* sums) {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (i64 i = 0; i < n; ++i) {
+        double* out = sums + i * dim;
+        std::fill_n(out, dim, 0.);
+        for (i64 j = starts[i]; j < starts[i+1]; ++j) {
+            const double w = weights[j];
+            if (!(w > 1e-8)) continue;
+            const float* v = data + ids[j] * dim;
+            for (i64 k = 0; k < dim; ++k) out[k] += w * double(v[k]);
+        }
+    }
 }
 
 extern "C" void area_batch(i64 n, const i32* q, const i32* t, const i32* lens, const i64* offsets,

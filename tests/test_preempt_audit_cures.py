@@ -227,18 +227,16 @@ def test_p1_02_linear_content_hash_prefilter_thinning_recall_and_invariance():
     csr_1b = prefilter.build_block_seed_csr(to_all, t_aa, t_3d, stride=1, seed_params=sp)
 
     # Exact 1b == 4b global posting parity on 5,000 100%-identical copies!
-    gdf = [np.zeros(sp[1] if i < 4 else sp[3], dtype=np.int64) for i in range(6)]
-    for b in range(4):
-        s0, s1 = b * 1500, (b + 1) * 1500
-        to_b = to_all[s0:s1 + 1] - to_all[s0]
-        c_b = prefilter.build_block_seed_csr(to_b, t_aa[to_all[s0]:to_all[s1]], t_3d[to_all[s0]:to_all[s1]], stride=1, seed_params=(6, 1771561, 5, 200003, 0))
-        for ti, nm in enumerate(prefilter._TABLES):
-            gdf[ti] += np.diff(c_b[nm + "_ind"])
+    blks_4 = [
+        (to_all[b * 1500 : (b + 1) * 1500 + 1] - to_all[b * 1500],
+         t_aa[to_all[b * 1500] : to_all[(b + 1) * 1500]],
+         t_3d[to_all[b * 1500] : to_all[(b + 1) * 1500]])
+        for b in range(4)
+    ]
+    gdf = prefilter.count_global_seed_df_blocks(blks_4, sp)
     tot_4b = [0] * 6
-    for b in range(4):
-        s0, s1 = b * 1500, (b + 1) * 1500
-        to_b = to_all[s0:s1 + 1] - to_all[s0]
-        c_b = prefilter.build_block_seed_csr(to_b, t_aa[to_all[s0]:to_all[s1]], t_3d[to_all[s0]:to_all[s1]], stride=1, seed_params=sp, ban_masks=gdf)
+    for to_b, aa_b, s3_b in blks_4:
+        c_b = prefilter.build_block_seed_csr(to_b, aa_b, s3_b, stride=1, seed_params=sp, ban_masks=gdf)
         for ti, nm in enumerate(prefilter._TABLES):
             tot_4b[ti] += int(c_b[nm + "_ind"][-1])
     for ti, nm in enumerate(prefilter._TABLES):
@@ -261,6 +259,7 @@ def test_p1_02_linear_content_hash_prefilter_thinning_recall_and_invariance():
             csr_1b["d5_ind"], csr_1b["d5_t"], csr_1b["d5_p"],
             csr_1b["d5s_ind"], csr_1b["d5s_t"], csr_1b["d5s_p"],
             n_cons + n_div, 500, 4096, 1.0, use_aa, use_3di, 6, 1771561, 5, 200003, 1,
+            ext_maps=csr_1b.get("ext_maps"),
         )
         assert int(np.sum((ct[0] >= 0) & (ct[0] < n_cons))) == 500
 

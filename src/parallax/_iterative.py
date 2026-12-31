@@ -2556,9 +2556,22 @@ def build_blastx_round_profiles(
             s_off_act, act_aa_flat, _bx_tcf, act_z_i8, _cc_r, q_stride=3, q_enc_mask=act_tok_enc_mask,
             q_dm_i8_flat=act_dm_i8, q_dp_i8_flat=act_dp_i8, damp_pssm_by_mol_fold=False, q_dm_raw_i8_flat=act_dm_raw_i8, q_dp_raw_i8_flat=act_dp_raw_i8,
         )
+    _dna_f0 = qdata_orig.get("q_dna_flat")
+    _dna_o0 = qdata_orig.get("q_dna_offsets")
+    _act_dna_off = None
+    _act_dna_flat = None
+    if _dna_f0 is not None and _dna_o0 is not None:
+        _act_dna_off = np.zeros(len(refined_q) + 1, dtype=np.int64)
+        _dna_parts = []
+        for _ai_d, _qi_d in enumerate(refined_q):
+            _ds0, _ds1 = int(_dna_o0[_qi_d]), int(_dna_o0[_qi_d + 1])
+            _dna_parts.append(_dna_f0[_ds0:_ds1])
+            _act_dna_off[_ai_d + 1] = _act_dna_off[_ai_d] + (_ds1 - _ds0)
+        _act_dna_flat = np.concatenate(_dna_parts) if _dna_parts else np.empty(0, dtype=np.uint8)
     qdata_act = {
         "q_names": act_q_names,
         "q_nt_lens": np.array(act_q_nt_lens, dtype=np.int32),
+        **({"q_dna_offsets": _act_dna_off, "q_dna_flat": _act_dna_flat} if _act_dna_flat is not None else {}),
         "s_lens": s_lens_act,
         "s_offsets": s_off_act,
         "q_aa": act_aa_flat,

@@ -62,7 +62,7 @@ static constexpr float TCONF_SQRT_LUT[8] = {
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 26; }
+int32_t parallax_native_abi_version() { return 27; }
 void parallax_cpu_set_num_threads(int32_t n) {
 #ifdef _OPENMP
     if (n > 0) omp_set_num_threads((int)n);
@@ -941,15 +941,102 @@ static inline bool _keep_over_df_occ_csr(uint64_t seq_h, int32_t pos, int32_t ke
     return (uint32_t)(h >> 32) < thr_u32;
 }
 
-int64_t build_block_seed_csr_cpp(
+static inline void _ext_flank_syms(
+    const uint8_t* aa, const uint8_t* s3d, const uint8_t* aa2m11,
+    int32_t pos, int32_t len, int32_t step, int32_t tbl, int32_t w_m11, int32_t w_3di,
+    int32_t& e1, int32_t& e2
+) {
+    static const int8_t OFF[4][8] = {
+        {0, 1, 2, 3, 4, 5, 6, 7},
+        {0, 1, 3, 4, 5, 6, 7, 8},
+        {0, 1, 2, 4, 5, 6, 7, 8},
+        {0, 1, 3, 5, 6, 7, 8, 9},
+    };
+    static const int8_t OFF3[2][6] = {
+        {0, 1, 2, 3, 4, 5},
+        {0, 1, 3, 4, 5, 6},
+    };
+    const int32_t p2 = pos - step;
+    if (tbl < 4) {
+        const int32_t p1 = pos + ((int32_t)OFF[tbl][w_m11 - 1] + 1) * step;
+        e1 = (p1 < len && aa[p1] < 20) ? (int32_t)aa2m11[aa[p1]] : 11;
+        e2 = (p2 >= 0 && aa[p2] < 20) ? (int32_t)aa2m11[aa[p2]] : 11;
+    } else {
+        const int32_t p1 = pos + ((int32_t)OFF3[tbl - 4][w_3di - 1] + 1) * step;
+        uint8_t s1 = (p1 < len && aa[p1] < 20) ? (uint8_t)(s3d[p1] & 0x1Fu) : 20u;
+        uint8_t s2 = (p2 >= 0 && aa[p2] < 20) ? (uint8_t)(s3d[p2] & 0x1Fu) : 20u;
+        e1 = (s1 < 20u) ? (int32_t)s1 : 20;
+        e2 = (s2 < 20u) ? (int32_t)s2 : 20;
+    }
+}
+
+static inline int32_t _resolve_ext_key(
+    int32_t k0, int32_t e1, int32_t e2, int32_t n_base, int32_t alpha,
+    const int32_t* l1_id, int32_t m1, const int32_t* l2_id, int32_t m2
+) {
+    if (k0 < 0 || l1_id == nullptr || m1 <= 0) return k0;
+    const int32_t id1 = l1_id[k0];
+    if (id1 < 0) return k0;
+    const int32_t u = id1 * alpha + e1;
+    if (l2_id != nullptr && m2 > 0) {
+        const int32_t id2 = l2_id[u];
+        if (id2 >= 0) return n_base + m1 * alpha + id2 * alpha + e2;
+    }
+    return n_base + u;
+}
+
+void count_ext_seed_level_cpp(
+    int32_t n_targets,
+    const int64_t* t_offsets, const uint8_t* t_aa, const uint8_t* t_3di, const uint8_t* aa2m11,
+    int32_t tbl, int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys,
+    int32_t stride, const int32_t* l1_id, int32_t m1, const int32_t* l2_id, int32_t m2,
+    int32_t level, int64_t* counts_out
+) {
+    const int32_t alpha = (tbl < 4) ? 12 : 21;
+    const int32_t out_n = (level == 1) ? (m1 * alpha) : (m2 * alpha);
+    if (out_n <= 0 || n_targets <= 0 || l1_id == nullptr) return;
+    const int32_t st = (stride < 1) ? 1 : stride;
+    std::vector<std::atomic<int64_t>> cnt((size_t)out_n);
+    for (int32_t i = 0; i < out_n; ++i) cnt[i].store(0, std::memory_order_relaxed);
+    _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
+        int32_t _b0, _b1; while (_next(_b0, _b1))
+        for (int32_t ti = _b0; ti < _b1; ++ti) {
+            int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+            const uint8_t* aa = t_aa + ts; const uint8_t* s3 = t_3di + ts;
+            for (int32_t pos = 0; pos < Lt; pos += st) {
+                int32_t k0 = (tbl < 4)
+                    ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
+                    : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
+                if (k0 < 0) continue;
+                int32_t id1 = l1_id[k0];
+                if (id1 < 0) continue;
+                int32_t e1, e2;
+                _ext_flank_syms(aa, s3, aa2m11, pos, Lt, 1, tbl, w_m11, w_3di, e1, e2);
+                int32_t u = id1 * alpha + e1;
+                if (level == 1) {
+                    cnt[(size_t)u].fetch_add(1, std::memory_order_relaxed);
+                } else if (l2_id != nullptr) {
+                    int32_t id2 = l2_id[u];
+                    if (id2 >= 0) cnt[(size_t)(id2 * alpha + e2)].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    });
+    for (int32_t i = 0; i < out_n; ++i) counts_out[i] = cnt[(size_t)i].load(std::memory_order_relaxed);
+}
+
+int64_t build_block_seed_csr_ext_cpp(
     int32_t n_targets,
     const int64_t* t_offsets, const uint8_t* t_aa, const uint8_t* t_3di, const uint8_t* aa2m11,
     int32_t tbl, int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys,
     int32_t stride, int64_t max_df, int32_t mode,
     int64_t* indptr, uint32_t* pt, uint32_t* pp,
-    const int64_t* global_df, uint32_t* thr_io
+    const int64_t* global_df, uint32_t* thr_io,
+    const int32_t* l1_id, int32_t m1, const int32_t* l2_id, int32_t m2
 ) {
-    const int32_t n_keys = (tbl < 4) ? n_m11_keys : n_3di_keys;
+    const int32_t n_base = (tbl < 4) ? n_m11_keys : n_3di_keys;
+    const int32_t alpha = (tbl < 4) ? 12 : 21;
+    const int32_t n_keys = n_base + (m1 > 0 ? m1 * alpha : 0) + (m2 > 0 ? m2 * alpha : 0);
     const int32_t st = (stride < 1) ? 1 : stride;
     auto build_digests = [&]() {
         std::vector<uint64_t> dh((size_t)std::max<int32_t>(0, n_targets), 0ULL);
@@ -977,7 +1064,14 @@ int64_t build_block_seed_csr_cpp(
                     int32_t k = (tbl < 4)
                         ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
                         : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
-                    if (k >= 0) cnt[k].fetch_add(1, std::memory_order_relaxed);
+                    if (k >= 0) {
+                        if (l1_id != nullptr && m1 > 0 && l1_id[k] >= 0) {
+                            int32_t e1, e2;
+                            _ext_flank_syms(aa, s3, aa2m11, pos, Lt, 1, tbl, w_m11, w_3di, e1, e2);
+                            k = _resolve_ext_key(k, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2);
+                        }
+                        cnt[k].fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         });
@@ -989,6 +1083,12 @@ int64_t build_block_seed_csr_cpp(
         }
         bool any_over = false;
         for (int32_t i = 0; i < n_keys; ++i) {
+            if (l1_id != nullptr && m1 > 0) {
+                if (i < n_base && l1_id[i] >= 0) { thr[i] = 0xFFFFFFFFu; continue; }
+                if (l2_id != nullptr && m2 > 0 && i >= n_base && i < n_base + m1 * alpha && l2_id[i - n_base] >= 0) {
+                    thr[i] = 0xFFFFFFFFu; continue;
+                }
+            }
             int64_t c = cnt[i].load(std::memory_order_relaxed);
             int64_t ce = (global_df != nullptr && global_df[i] > c) ? global_df[i] : c;
             uint32_t t = _inv_df_keep_u32_csr(ce, max_df);
@@ -1010,8 +1110,15 @@ int64_t build_block_seed_csr_cpp(
                         int32_t k = (tbl < 4)
                             ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
                             : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
-                        if (k >= 0 && thr[k] != 0xFFFFFFFFu && _keep_over_df_occ_csr(sh, pos, k, thr[k])) {
-                            cnt[k].fetch_add(1, std::memory_order_relaxed);
+                        if (k >= 0) {
+                            if (l1_id != nullptr && m1 > 0 && l1_id[k] >= 0) {
+                                int32_t e1, e2;
+                                _ext_flank_syms(aa, s3, aa2m11, pos, Lt, 1, tbl, w_m11, w_3di, e1, e2);
+                                k = _resolve_ext_key(k, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2);
+                            }
+                            if (thr[k] != 0xFFFFFFFFu && _keep_over_df_occ_csr(sh, pos, k, thr[k])) {
+                                cnt[k].fetch_add(1, std::memory_order_relaxed);
+                            }
                         }
                     }
                 }
@@ -1047,13 +1154,20 @@ int64_t build_block_seed_csr_cpp(
                     int32_t k = (tbl < 4)
                         ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
                         : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
-                    if (k >= 0 && indptr[k + 1] > indptr[k]) {
-                        if (any_over && thr_io[k] != 0xFFFFFFFFu && !_keep_over_df_occ_csr(sh, pos, k, thr_io[k])) {
-                            continue;
+                    if (k >= 0) {
+                        if (l1_id != nullptr && m1 > 0 && l1_id[k] >= 0) {
+                            int32_t e1, e2;
+                            _ext_flank_syms(aa, s3, aa2m11, pos, Lt, 1, tbl, w_m11, w_3di, e1, e2);
+                            k = _resolve_ext_key(k, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2);
                         }
-                        int64_t idx = cur[k].fetch_add(1, std::memory_order_relaxed);
-                        if (idx < indptr[k + 1]) {
-                            pt[idx] = (uint32_t)ti; pp[idx] = (uint32_t)pos;
+                        if (indptr[k + 1] > indptr[k]) {
+                            if (any_over && thr_io[k] != 0xFFFFFFFFu && !_keep_over_df_occ_csr(sh, pos, k, thr_io[k])) {
+                                continue;
+                            }
+                            int64_t idx = cur[k].fetch_add(1, std::memory_order_relaxed);
+                            if (idx < indptr[k + 1]) {
+                                pt[idx] = (uint32_t)ti; pp[idx] = (uint32_t)pos;
+                            }
                         }
                     }
                 }
@@ -1061,6 +1175,22 @@ int64_t build_block_seed_csr_cpp(
         });
         return indptr[n_keys];
     }
+}
+
+int64_t build_block_seed_csr_cpp(
+    int32_t n_targets,
+    const int64_t* t_offsets, const uint8_t* t_aa, const uint8_t* t_3di, const uint8_t* aa2m11,
+    int32_t tbl, int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys,
+    int32_t stride, int64_t max_df, int32_t mode,
+    int64_t* indptr, uint32_t* pt, uint32_t* pp,
+    const int64_t* global_df, uint32_t* thr_io
+) {
+    return build_block_seed_csr_ext_cpp(
+        n_targets, t_offsets, t_aa, t_3di, aa2m11,
+        tbl, w_m11, n_m11_keys, w_3di, n_3di_keys,
+        stride, max_df, mode, indptr, pt, pp, global_df, thr_io,
+        nullptr, 0, nullptr, 0
+    );
 }
 
 static inline int32_t _encode_3di_arr_key_cpu(
@@ -1141,7 +1271,7 @@ static inline uint32_t _hash_tid(int32_t tid) {
     return (x >> 16) ^ x;
 }
 
-void prefilter_unified_prof_cpp(
+void prefilter_unified_prof_ext_cpp(
     int32_t W,
     const int32_t* win_q_idx, const int32_t* win_q_off, const int32_t* win_q_len,
     const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
@@ -1158,13 +1288,27 @@ void prefilter_unified_prof_cpp(
     float min_u_score, int32_t use_aa, int32_t use_3di,
     int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys, int32_t q_stride,
     int32_t* cand_t, float* cand_s,
-    const int8_t* q_prof_flat, int32_t max_nb_drop, float min_nb_info, int32_t nb_only
+    const int8_t* q_prof_flat, int32_t max_nb_drop, float min_nb_info, int32_t nb_only,
+    const int32_t* const* ext_l1, const int32_t* ext_m1,
+    const int32_t* const* ext_l2, const int32_t* ext_m2
 ) {
     if (W <= 0 || n_targets <= 0) return;
 
     const int64_t* tbl_ind[6] = {m6_ind, m6s_ind, m6a_ind, m6b_ind, d5_ind, d5s_ind};
     const uint32_t* tbl_t[6]  = {m6_t,   m6s_t,   m6a_t,   m6b_t,   d5_t,   d5s_t};
     const uint32_t* tbl_p[6]  = {m6_p,   m6s_p,   m6a_p,   m6b_p,   d5_p,   d5s_p};
+    const int32_t* l1_arr[6]  = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    const int32_t* l2_arr[6]  = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    int32_t m1_arr[6] = {0, 0, 0, 0, 0, 0};
+    int32_t m2_arr[6] = {0, 0, 0, 0, 0, 0};
+    if (ext_l1 != nullptr && ext_m1 != nullptr) {
+        for (int t = 0; t < 6; ++t) {
+            l1_arr[t] = ext_l1[t];
+            m1_arr[t] = ext_m1[t];
+            l2_arr[t] = (ext_l2 != nullptr) ? ext_l2[t] : nullptr;
+            m2_arr[t] = (ext_m2 != nullptr) ? ext_m2[t] : 0;
+        }
+    }
     const int32_t qs_step = (q_stride == 1) ? 1 : 3;
 
     _parallax_parallel_chunks(W, 4, [&](auto&& _next) {
@@ -1245,6 +1389,13 @@ void prefilter_unified_prof_cpp(
 
             auto scan_posting = [&](int t_id, int32_t key, int32_t pos, int pass) {
                 if (key < 0) return;
+                if (l1_arr[t_id] != nullptr && m1_arr[t_id] > 0 && l1_arr[t_id][key] >= 0) {
+                    int32_t e1, e2;
+                    _ext_flank_syms(q_aa_w, q_3d_w, aa2m11, pos, q_len, qs_step, t_id, w_m11, w_3di, e1, e2);
+                    const int32_t n_base_t = (t_id < 4) ? n_m11_keys : n_3di_keys;
+                    const int32_t alpha_t = (t_id < 4) ? 12 : 21;
+                    key = _resolve_ext_key(key, e1, e2, n_base_t, alpha_t, l1_arr[t_id], m1_arr[t_id], l2_arr[t_id], m2_arr[t_id]);
+                }
                 const int64_t* ind = tbl_ind[t_id];
                 const uint32_t* pt_arr = tbl_t[t_id];
                 const uint32_t* pp_arr = tbl_p[t_id];
@@ -1394,6 +1545,37 @@ void prefilter_unified_prof_cpp(
             }
         }
     });
+}
+
+void prefilter_unified_prof_cpp(
+    int32_t W,
+    const int32_t* win_q_idx, const int32_t* win_q_off, const int32_t* win_q_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat, const uint8_t* t_bias_flat,
+    const float* b62, const float* m3di, const uint8_t* aa2m11,
+    const int64_t* m6_ind, const uint32_t* m6_t, const uint32_t* m6_p,
+    const int64_t* m6s_ind, const uint32_t* m6s_t, const uint32_t* m6s_p,
+    const int64_t* m6a_ind, const uint32_t* m6a_t, const uint32_t* m6a_p,
+    const int64_t* m6b_ind, const uint32_t* m6b_t, const uint32_t* m6b_p,
+    const int64_t* d5_ind, const uint32_t* d5_t, const uint32_t* d5_p,
+    const int64_t* d5s_ind, const uint32_t* d5s_t, const uint32_t* d5s_p,
+    int32_t n_targets, int32_t top_k_out, int32_t max_df,
+    float min_u_score, int32_t use_aa, int32_t use_3di,
+    int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys, int32_t q_stride,
+    int32_t* cand_t, float* cand_s,
+    const int8_t* q_prof_flat, int32_t max_nb_drop, float min_nb_info, int32_t nb_only
+) {
+    prefilter_unified_prof_ext_cpp(
+        W, win_q_idx, win_q_off, win_q_len, q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+        t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
+        m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p,
+        m6b_ind, m6b_t, m6b_p, d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
+        n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+        w_m11, n_m11_keys, w_3di, n_3di_keys, q_stride, cand_t, cand_s,
+        q_prof_flat, max_nb_drop, min_nb_info, nb_only,
+        nullptr, nullptr, nullptr, nullptr
+    );
 }
 
 void prefilter_unified_cpp(

@@ -7,7 +7,7 @@ import numpy as np
 
 from . import _host_arrays, _stream
 from .dp import _CUDA_LIB, _get_cuda_l2_sm
-from .prefilter import AA_TO_M11, _HAS_CUDA_CSR, choose_block_seed_params
+from .prefilter import AA_TO_M11, _HAS_CUDA_CSR, _CUDA_COUNT_EXT, choose_block_seed_params, count_ext_block_seed_level, _make_ext_id_map, wrap_ext_seed_df
 
 
 _keys = getattr(_CUDA_LIB, 'parallax_cuda_row_keys', None)
@@ -58,7 +58,80 @@ def _collect(blocks, n, params, device, ranges, capacity):
             writer[sl] = keys[0].view('>u8')
             left[sl], right[sl] = keys[1:]
             del aa, state, dev_keys, pages, offs
-    masks = tuple(to_host(total).astype(np.int64, copy=False) for total in totals)
+    base_masks = [to_host(total).astype(np.int64, copy=False) for total in totals]
+    if max_df > 0:
+        empty_i32 = np.empty(0, dtype=np.int32)
+        l1_maps = [_make_ext_id_map(base_masks[ti], max_df) for ti in range(6)]
+        if any(m1 > 0 for _, m1 in l1_maps):
+            def _gpu_ext_pass(level_i, l1_m, l2_m):
+                outs_g = [
+                    xp.zeros((l1_m[ti][1] if level_i == 1 else l2_m[ti][1]) * (12 if ti < 4 else 21), dtype=xp.int64, device=device)
+                    if (l1_m[ti][1] if level_i == 1 else l2_m[ti][1]) > 0 else None
+                    for ti in range(6)
+                ]
+                if _CUDA_COUNT_EXT is None:
+                    res_cpu = [np.zeros(outs_g[ti].numel(), dtype=np.int64) if outs_g[ti] is not None else None for ti in range(6)]
+                    for b in blocks:
+                        for ti in range(6):
+                            if res_cpu[ti] is not None:
+                                res_cpu[ti] += count_ext_block_seed_level(
+                                    b.t_offsets, b.t_aa, b.t_3di, params, ti,
+                                    l1_m[ti][0], l1_m[ti][1], l2_m[ti][0], l2_m[ti][1], level_i,
+                                )
+                    return res_cpu
+                l1_dev = [to_device(np.ascontiguousarray(l1_m[ti][0], np.int32), device) if l1_m[ti][1] > 0 else None for ti in range(6)]
+                l2_dev = [to_device(np.ascontiguousarray(l2_m[ti][0], np.int32), device) if (level_i == 2 and l2_m[ti][1] > 0) else None for ti in range(6)]
+                max_o = max((int(o.numel()) for o in outs_g if o is not None), default=0)
+                if max_o <= 0:
+                    return [None] * 6
+                tmp_c = xp.empty(max_o, dtype=xp.int32, device=device)
+                for b in blocks:
+                    for lo, hi in ranges(b.t_offsets, capacity):
+                        x, y = int(b.t_offsets[lo]), int(b.t_offsets[hi])
+                        na, nr = y - x, hi - lo
+                        offs = to_device(b.t_offsets[lo:hi + 1] - x, device)
+                        aa = _stream.upload(b.t_aa[x:y], device, budget)
+                        state = _stream.upload(b.t_3di[x:y], device, budget)
+                        for ti in range(6):
+                            if outs_g[ti] is None:
+                                continue
+                            cur = tmp_c[:outs_g[ti].numel()].zero_()
+                            rc = _CUDA_COUNT_EXT(
+                                nr, offs.data_ptr(), aa.data_ptr(), state.data_ptr(), m11.data_ptr(),
+                                ti, wm, nm, w3, n3, 1,
+                                l1_dev[ti].data_ptr(), l1_m[ti][1],
+                                l2_dev[ti].data_ptr() if l2_dev[ti] is not None else 0,
+                                l2_m[ti][1] if level_i == 2 else 0,
+                                level_i, cur.data_ptr(), stream,
+                            )
+                            if rc:
+                                raise RuntimeError(f'CUDA summary ext L{level_i} count failed with error {rc}')
+                            outs_g[ti].add_(cur)
+                        del aa, state, offs
+                return [to_host(o).astype(np.int64, copy=False) if o is not None else None for o in outs_g]
+
+            empty_l2 = [(empty_i32, 0)] * 6
+            tot_l1 = _gpu_ext_pass(1, l1_maps, empty_l2)
+            l2_maps = [(_make_ext_id_map(tot_l1[ti], max_df) if tot_l1[ti] is not None else (empty_i32, 0)) for ti in range(6)]
+            tot_l2 = _gpu_ext_pass(2, l1_maps, l2_maps) if any(m2 > 0 for _, m2 in l2_maps) else [None] * 6
+            out_m = []
+            for ti in range(6):
+                c0 = base_masks[ti]
+                l1_id, m1 = l1_maps[ti]
+                if m1 == 0:
+                    out_m.append(c0)
+                else:
+                    l2_id, m2 = l2_maps[ti]
+                    c0_eff = c0.copy(); c0_eff[l1_id >= 0] = 0
+                    c1_eff = tot_l1[ti].copy()
+                    if m2 > 0:
+                        c1_eff[l2_id >= 0] = 0
+                    parts = [c0_eff, c1_eff] + ([tot_l2[ti]] if m2 > 0 else [])
+                    gdf_all = np.ascontiguousarray(np.concatenate(parts), dtype=np.int64)
+                    out_m.append(wrap_ext_seed_df(c0, (gdf_all, l1_id, m1, l2_id, m2)))
+            masks = tuple(out_m)
+            return writer, (left, right), masks
+    masks = tuple(base_masks)
     return writer, (left, right), masks
 
 
@@ -83,7 +156,11 @@ def summarize(index, device, ranges, capacity):
 
 
 def publish(index, digests, masks):
-    masks = tuple(np.frombuffer(x.tobytes(), dtype=x.dtype) for x in masks)
+    masks = tuple(
+        wrap_ext_seed_df(np.frombuffer(x.tobytes(), dtype=x.dtype), getattr(x, "ext_meta", None), readonly=True)
+        if getattr(x, "ext_meta", None) is not None else np.frombuffer(x.tobytes(), dtype=x.dtype)
+        for x in masks
+    )
     params = choose_block_seed_params(index.total_aa)
     for b in index.blocks:
         b._census = params, masks, b.t_offsets, b.t_aa, b.t_3di

@@ -1939,6 +1939,7 @@ def _search_chunk(
     allow_peer_transfer: bool = True,
     max_hsps: int = 1,
     emit_aln_ops: bool = False,
+    chain_exons_only: bool = False,
 ):
     want_titles = needs_title_cols(cols)
     query = _query_columns(recs, mode, genetic_code)
@@ -1977,7 +1978,7 @@ def _search_chunk(
         hits, st = _score_page(
             recs, idx, lib, query, page, evalue, max_target_seqs, cols, cal_d,
             allow_multi_target_per_window, subject_lengths, encode, allow_peer_transfer,
-            max_hsps=max_hsps, t_titles=page_titles, emit_aln_ops=emit_aln_ops,
+            max_hsps=max_hsps, t_titles=page_titles, emit_aln_ops=emit_aln_ops, chain_exons_only=chain_exons_only,
         )
         del page
         st["t_pref"] = t_pref
@@ -2022,7 +2023,7 @@ def _trace_banded_aln_one(lib, q_slice: np.ndarray, t_slice: np.ndarray, q_strid
 
 def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, cal_d,
                 allow_multi_target_per_window, subject_lengths, encode, allow_peer_transfer,
-                max_hsps: int = 1, t_titles=None, emit_aln_ops: bool = False):
+                max_hsps: int = 1, t_titles=None, emit_aln_ops: bool = False, chain_exons_only: bool = False):
     (
         q_names, q_raw_lens, q_lens_aa, strand_to_q, strand_is_rc,
         strand_wstart, strand_wend, q_offsets, q_aa_flat, q_stride,
@@ -2288,6 +2289,43 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
                     is_rc_w = bool(rc_list[w_si])
                     ws_w = sw_list[w_si]; we_w = we_list[w_si]
                     mq0_l, mq1_l, mt0_l, mt1_l = [], [], [], []
+                    if chain_exons_only:
+                        # Single-locus (max_hsps == 1) exon-extension guard: skip once target protein is covered.
+                        cov_iv = sorted((max(0, _mt0), min(Lt - 1, _mt1)) for (_, _, _, _mt0, _mt1) in g_ms)
+                        uncov_max = cov_iv[0][0] if cov_iv else Lt
+                        if cov_iv:
+                            cur_hi = cov_iv[0][1]
+                            for _a, _b in cov_iv[1:]:
+                                if _a - cur_hi - 1 > uncov_max:
+                                    uncov_max = _a - cur_hi - 1
+                                if _b > cur_hi:
+                                    cur_hi = _b
+                            if (Lt - 1 - cur_hi) > uncov_max:
+                                uncov_max = Lt - 1 - cur_hi
+                        if uncov_max < 6:
+                            continue
+                    else:
+                        # Lossless 2D single-box skip: skip window ONLY when a single existing 2D mask
+                        # rectangle on is_rc_w leaves < 6*q_stride uncovered on [0, Lq) AND < 6 AA
+                        # uncovered on [0, Lt). Preserves 100% of tandem repeats, same-tile paralogs,
+                        # and swapped-domain HSPs while skipping covered single-gene windows with 0 DP!
+                        min_q_rem = 6 * q_stride
+                        full_2d_cov = False
+                        for (m_rc, g_lo, g_hi, _mt0, _mt1) in g_ms:
+                            if m_rc != is_rc_w:
+                                continue
+                            if is_prot or not is_rc_w:
+                                ll, lh = g_lo - ws_w, g_hi - ws_w
+                            else:
+                                ll, lh = (we_w - 1 - g_hi) - 2, we_w - 1 - g_lo
+                            if lh >= 0 and ll < Lq:
+                                q_rem = max(max(0, ll), max(0, Lq - 1 - lh))
+                                t_rem = max(max(0, _mt0), max(0, Lt - 1 - _mt1))
+                                if q_rem < min_q_rem and t_rem < 6:
+                                    full_2d_cov = True
+                                    break
+                        if full_2d_cov:
+                            continue
                     for (m_rc, g_lo, g_hi, mt0, mt1) in g_ms:
                         if m_rc != is_rc_w:
                             continue
@@ -2298,6 +2336,13 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
                             loc_lo = (we_w - 1 - g_hi) - 2
                             loc_hi = we_w - 1 - g_lo
                         if loc_hi < 0 or loc_lo >= Lq:
+                            if chain_exons_only:
+                                # Mask already-covered target protein intervals across other windows so only
+                                # genuinely uncovered collinear exons (not redundant paralogs) are extracted!
+                                mq0_l.append(0)
+                                mq1_l.append(Lq - 1)
+                                mt0_l.append(max(0, mt0))
+                                mt1_l.append(min(Lt - 1, mt1))
                             continue
                         mq0_l.append(max(0, loc_lo))
                         mq1_l.append(min(Lq - 1, loc_hi))
@@ -2491,6 +2536,7 @@ def fast_search(
     _subject_lengths=None,
     _allow_peer_transfer: bool = True,
     _emit_aln_ops: bool = False,
+    _chain_exons_only: bool = False,
 ) -> dict:
     """Search translated DNA or protein against a protein index in chunks.
 
@@ -2554,7 +2600,7 @@ def fast_search(
                         allow_multi_target_per_window=_allow_multi_target_per_window,
                         subject_lengths=_subject_lengths, encode=(not _exact_prefix) and (not want_a3m) and (int(max_hsps) == 1),
                         row_budget=limit, allow_peer_transfer=_allow_peer_transfer,
-                        max_hsps=int(max_hsps), emit_aln_ops=_emit_aln_ops,
+                        max_hsps=int(max_hsps), emit_aln_ops=_emit_aln_ops, chain_exons_only=_chain_exons_only,
                     )
                     # A later name can refer to an earlier unique query. Keep
                     # only records still needed for expansion, in input order.
@@ -2686,6 +2732,7 @@ def fast_tblastn(
     outfmt: str | None = None,
     quiet: bool = False,
     threads: int | None = None,
+    max_hsps: int = 0,
 ) -> dict:
     """Zero-torch fast CPU tblastn: protein query -> translated DNA subject with exact subject-size E-values."""
     cols = _parse_outfmt(outfmt)
@@ -2712,7 +2759,11 @@ def fast_tblastn(
             + (" qaln taln" if want_aln else "")
         )
 
-        max_s_strands = max((2 * max(1, (len(seq) - FAST_WIN_NT + FAST_STRIDE_NT - 1) // FAST_STRIDE_NT + 1) if len(seq) > FAST_WIN_NT else 2) for _, seq in s_recs) if s_recs else 2
+        max_s_wins = max((1 + max(0, (len(seq) - FAST_WIN_NT + FAST_STRIDE_NT - 1) // FAST_STRIDE_NT) if len(seq) > FAST_WIN_NT else 1) for _, seq in s_recs) if s_recs else 1
+        max_s_strands = 2 * max_s_wins
+        max_hsps_tn = int(max_hsps)
+        chain_only_tn = (max_hsps_tn == 1)
+        inner_tn_hsps = max(8, 2 * max_s_wins, max_hsps_tn)
         q_batch_cap = max(1, min(n_q_prot, max(64, FAST_DEFAULT_CHUNK_NT // max(1, max_s_strands))))
         use_single_batch = (q_batch_cap >= n_q_prot) and (not has_dup_q)
         raw_tsv = td_p / "swapped.tsv"
@@ -2733,12 +2784,14 @@ def fast_tblastn(
                 s_path, q_idx, out_tsv=raw_tsv, mode="blastx",
                 genetic_code=genetic_code, evalue=evalue,
                 max_target_seqs=max(int(max_target_seqs), n_q_prot), top_k=n_q_prot,
+                max_hsps=inner_tn_hsps,
                 outfmt=inner_outfmt,
                 quiet=quiet,
                 threads=threads,
                 _allow_multi_target_per_window=True,
                 _subject_lengths=s_lens_np,
                 _exact_prefix=True,
+                _chain_exons_only=chain_only_tn,
             )
         else:
             res = {"n_queries": len(q_recs), "n_targets": len(s_recs), "n_dp_pairs": 0, "n_hits": 0}
@@ -2760,12 +2813,14 @@ def fast_tblastn(
                         s_path, b_idx, out_tsv=b_tsv, mode="blastx",
                         genetic_code=genetic_code, evalue=evalue,
                         max_target_seqs=max(int(max_target_seqs), b_n), top_k=b_n,
+                        max_hsps=inner_tn_hsps,
                         outfmt=inner_outfmt,
                         quiet=True,
                         threads=threads,
                         _allow_multi_target_per_window=True,
                         _subject_lengths=s_lens_np,
                         _exact_prefix=True,
+                        _chain_exons_only=chain_only_tn,
                     )
                     res["n_dp_pairs"] += int(r_b.get("n_dp_pairs", 0))
                     with open(b_tsv, "rt") as _bi:
@@ -2812,26 +2867,78 @@ def fast_tblastn(
                     attach_alignment_fields(rd, c[20], c[19])
                 by_qi[qi_g].append(rd)
 
+        from ._chaining import chain_cross_tile_hsps
+        def _cap_distinct_s(hs_sorted: list[dict], max_t: int) -> list[dict]:
+            if max_t <= 0:
+                return hs_sorted
+            seen_s: set[str] = set()
+            out_s: list[dict] = []
+            for _d in hs_sorted:
+                _sid = str(_d["sseqid"])
+                if _sid not in seen_s:
+                    if len(seen_s) >= max_t:
+                        continue
+                    seen_s.add(_sid)
+                out_s.append(_d)
+            return out_s
+
+        def _chain_tn_hits(hs_in: list[dict]) -> list[dict]:
+            if len(hs_in) <= 1:
+                return hs_in
+            by_s_tn: dict[str, list[dict]] = {}
+            for _d in hs_in:
+                by_s_tn.setdefault(str(_d["sseqid"]), []).append(_d)
+            if all(len(v) <= 1 for v in by_s_tn.values()):
+                return hs_in
+            chained: list[dict] = []
+            for _hlist in by_s_tn.values():
+                if len(_hlist) > 1:
+                    _ch = chain_cross_tile_hsps(_hlist, q_is_nuc=False)
+                    _ch.sort(key=lambda x: (
+                        float(x["evalue"]), -float(x["bitscore"]),
+                        -(abs(int(x["send"]) - int(x["sstart"])) + 1),
+                        min(int(x["sstart"]), int(x["send"])), min(int(x["qstart"]), int(x["qend"])),
+                    ))
+                    _kept_iv: list[tuple[int, int]] = []
+                    _s_out: list[dict] = []
+                    for _h in _ch:
+                        _slo = min(int(_h["sstart"]), int(_h["send"]))
+                        _shi = max(int(_h["sstart"]), int(_h["send"]))
+                        _shl = max(1, _shi - _slo + 1)
+                        if any(max(0, min(_shi, _bs) - max(_slo, _as) + 1) >= 0.5 * min(_shl, max(1, _bs - _as + 1)) for _as, _bs in _kept_iv):
+                            continue
+                        _kept_iv.append((_slo, _shi))
+                        if "_bs_fmt" in _h and len(_ch) < len(_hlist):
+                            _h.pop("_bs_fmt", None)
+                        _s_out.append(_h)
+                    if max_hsps_tn > 0:
+                        chained.extend(_s_out[:max_hsps_tn])
+                    else:
+                        chained.extend(_s_out)
+                else:
+                    chained.extend(_hlist)
+            return chained
+
         n_rows = 0
         if want_a3m:
             with A3MStreamWriter(out_tsv, keep_in_mem=False) as a3m_w:
                 for qi_g, (q_id, q_seq) in enumerate(q_recs):
-                    hs = by_qi[qi_g]
+                    hs = _chain_tn_hits(by_qi[qi_g])
                     if not hs:
                         continue
                     hs.sort(key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), str(d["sseqid"])))
-                    hs = hs[:max_target_seqs]
+                    hs = _cap_distinct_s(hs, max_target_seqs)
                     n_rows += len(hs)
                     a3m_w.write_block(q_id, build_protein_a3m_block(q_id, q_seq, hs))
         else:
             fout, close = _open_text_out(out_tsv)
             try:
                 for qi_g in range(len(q_recs)):
-                    hs = by_qi[qi_g]
+                    hs = _chain_tn_hits(by_qi[qi_g])
                     if not hs:
                         continue
                     hs.sort(key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), str(d["sseqid"])))
-                    hs = hs[:max_target_seqs]
+                    hs = _cap_distinct_s(hs, max_target_seqs)
                     if "qcovs" in cols:
                         populate_union_qcovs(hs)
                     for d in hs:
@@ -2857,6 +2964,7 @@ def fast_tblastx(
     outfmt: str | None = None,
     quiet: bool = False,
     threads: int | None = None,
+    max_hsps: int = 0,
 ) -> dict:
     """Zero-torch fast CPU tblastx: 6-frame translated DNA -> 6-frame translated DNA (exact nt coords + fingerprinted cache)."""
     cols = _parse_outfmt(outfmt)
@@ -2929,23 +3037,30 @@ def fast_tblastx(
             meta_json_p.write_text(json.dumps(frame_meta))
 
         raw_tsv = td_p / "tx_raw.tsv"
-        tx_max_t = min(max(int(max_target_seqs) * 6, 512), max(int(max_target_seqs) * 6, min(len(frame_meta), 4096)))
+        tx_max_t = max(1, min(len(frame_meta), max(int(max_target_seqs) * 6, 512)))
         inner_outfmt = (
             "qseqid sseqid pident length mismatch gapopen qstart qend sstart send evalue bitscore qlen slen frames score n_fs"
             + (" qaln taln" if want_aln else "")
         )
+        max_q_wins = max((1 + max(0, (len(seq) - FAST_WIN_NT + FAST_STRIDE_NT - 1) // FAST_STRIDE_NT) if len(seq) > FAST_WIN_NT else 1) for _, seq in q_recs) if q_recs else 1
+        max_hsps_tx = int(max_hsps)
+        chain_only_tx = (max_hsps_tx == 1)
+        inner_tx_hsps = max(8, 2 * max_q_wins, max_hsps_tx)
         res = fast_search(
             q_search_path, s_idx_p, out_tsv=raw_tsv, mode="blastx",
             genetic_code=genetic_code, evalue=evalue,
             max_target_seqs=tx_max_t,
+            max_hsps=inner_tx_hsps,
             outfmt=inner_outfmt,
             quiet=quiet,
             threads=threads,
             _exact_prefix=True,
             _allow_peer_transfer=(not any_tiled_subj),
             _emit_aln_ops=want_a3m,
+            _chain_exons_only=chain_only_tx,
         )
-        best: dict[tuple[int, str], tuple[float, float, dict]] = {}
+        from ._chaining import chain_cross_tile_hsps
+        per_pair_tx: dict[tuple[int, str], list[dict]] = {}
         with open(raw_tsv, "rt") as _raw_fh:
             for ln in _raw_fh:
                 ln = ln.rstrip("\r\n")
@@ -2999,14 +3114,49 @@ def fast_tblastx(
                     attach_alignment_fields(rd, c[19], c[20])
                     if want_a3m and len(c) >= 22 and c[21]:
                         rd["_aln_ops"] = np.fromiter((ord(ch) - 48 for ch in c[21]), dtype=np.uint8, count=len(c[21]))
-                key = (qi_g, orig_s)
-                prev = best.get(key)
-                if prev is None or ev < prev[0] or (ev == prev[0] and bs > prev[1]):
-                    best[key] = (ev, bs, rd)
+                if ev > evalue:
+                    continue
+                per_pair_tx.setdefault((qi_g, orig_s), []).append(rd)
 
         by_qi: list[list[dict]] = [[] for _ in q_recs]
-        for (qi_g, _), (_, _, rd) in best.items():
-            by_qi[qi_g].append(rd)
+        for (qi_g, _orig_s), h_list in per_pair_tx.items():
+            ch = chain_cross_tile_hsps(h_list, q_is_nuc=True) if len(h_list) > 1 else h_list
+            ch.sort(key=lambda x: (
+                float(x["evalue"]), -float(x["bitscore"]),
+                -(abs(int(x["qend"]) - int(x["qstart"])) + 1),
+                min(int(x["qstart"]), int(x["qend"])), min(int(x["sstart"]), int(x["send"])),
+            ))
+            kept_iv: list[tuple[int, int, int, int]] = []
+            s_clean: list[dict] = []
+            for h in ch:
+                qlo, qhi = min(int(h["qstart"]), int(h["qend"])), max(int(h["qstart"]), int(h["qend"]))
+                slo, shi = min(int(h["sstart"]), int(h["send"])), max(int(h["sstart"]), int(h["send"]))
+                qhl = max(1, qhi - qlo + 1); shl = max(1, shi - slo + 1)
+                if any(
+                    max(0, min(qhi, bq) - max(qlo, aq) + 1) >= 0.5 * min(qhl, max(1, bq - aq + 1))
+                    and max(0, min(shi, bs_) - max(slo, as_) + 1) >= 0.5 * min(shl, max(1, bs_ - as_ + 1))
+                    for aq, bq, as_, bs_ in kept_iv
+                ):
+                    continue
+                kept_iv.append((qlo, qhi, slo, shi))
+                s_clean.append(h)
+            if s_clean:
+                by_qi[qi_g].extend(s_clean[:max_hsps_tx] if max_hsps_tx > 0 else s_clean)
+
+        def _cap_distinct_tx(hs_sorted: list[dict], max_t: int) -> list[dict]:
+            if max_t <= 0:
+                return hs_sorted
+            seen_s: set[str] = set()
+            out_s: list[dict] = []
+            for _d in hs_sorted:
+                _sid = str(_d["sseqid"])
+                if _sid not in seen_s:
+                    if len(seen_s) >= max_t:
+                        continue
+                    seen_s.add(_sid)
+                out_s.append(_d)
+            return out_s
+
         n_rows = 0
         if want_a3m:
             with A3MStreamWriter(out_tsv, keep_in_mem=False) as a3m_w:
@@ -3015,7 +3165,7 @@ def fast_tblastx(
                     if not hs:
                         continue
                     hs.sort(key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), str(d["sseqid"])))
-                    hs = hs[:max_target_seqs]
+                    hs = _cap_distinct_tx(hs, max_target_seqs)
                     n_rows += len(hs)
                     for loc_tag, blk_s in build_blastx_a3m_blocks(q_id, q_dna, hs, genetic_code=genetic_code):
                         a3m_w.write_block(loc_tag, blk_s)
@@ -3027,7 +3177,7 @@ def fast_tblastx(
                     if not hs:
                         continue
                     hs.sort(key=lambda d: (float(d["evalue"]), -float(d["bitscore"]), str(d["sseqid"])))
-                    hs = hs[:max_target_seqs]
+                    hs = _cap_distinct_tx(hs, max_target_seqs)
                     if "qcovs" in cols:
                         populate_union_qcovs(hs)
                     for d in hs:

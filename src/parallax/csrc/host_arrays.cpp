@@ -19,7 +19,7 @@ using i8 = int8_t;
 using i32 = int32_t;
 using i64 = int64_t;
 
-extern "C" i32 parallax_arrays_abi_version() { return 12; }
+extern "C" i32 parallax_arrays_abi_version() { return 13; }
 
 extern "C" void two_strand(i64 n, const u8* dna, const u8* map, const u8* complement,
                            const u8* c2aa, int unknown, u8* fc, u8* fa, u8* rc, u8* ra) {
@@ -2998,7 +2998,10 @@ extern "C" i64 parallax_cluster_windows(i64 groups,const i64* starts,i64 cap,dou
                     const i64 next=rows[m].second;
                     if(side[next]!=side[last] || hi(next)<=hi(last) || t1(next)<t1(last))break;
                     const i64 dq=lo(next)-hi(last),ds=t0(next)-t1(last);
-                    if(!((dq<=360 && ds>=-60 && std::abs(dq/3.-ds)<=120.) || (dq<0 && ds<=60)))break;
+                    const i64 prev_aa=max(i64(1),(hi(last)-lo(last))/3);
+                    const bool ov_same_exon=(dq<0 && ds<=prev_aa);
+                    const bool gap_same_exon=(dq>=0 && ds>=0 && dq<=i64(nt_per_aa*double(max(i64(1),ds))) && std::abs(dq/3.-double(ds))<=double(max(i64(1),ds)));
+                    if(!(ov_same_exon || gap_same_exon))break;
                     i64 new_low=min(low,t0(next));
                     const i64 width=max(i64(1),t1(next)-new_low+1);
                     if(hi(next)-lo(root)>i64(nt_per_aa*width)+span[root])break;

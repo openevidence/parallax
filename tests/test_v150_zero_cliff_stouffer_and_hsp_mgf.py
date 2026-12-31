@@ -17,8 +17,8 @@ from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS, CALIBRATED_W_3DI_MAX, MA
 
 def test_v140_abi_versions_and_zero_cliff_ka_relative_entropy_window():
     """Verify ABI 24/11/13 and exact 12-order-of-magnitude scale invariance of w_KA = round(N_eff / H_rel) == 23."""
-    assert _native_loader.NATIVE_ABI_VERSION == 26
-    assert _host_arrays.ARRAYS_ABI_VERSION == 12
+    assert _native_loader.NATIVE_ABI_VERSION == 27
+    assert _host_arrays.ARRAYS_ABI_VERSION == 13
 
     pi0, mu0, hw = derive_3di_ka_equilibrium(MAT3DI_NATS)
     assert len(pi0) == 20

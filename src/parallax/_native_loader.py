@@ -21,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 26
+NATIVE_ABI_VERSION = 27
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None

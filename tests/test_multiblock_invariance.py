@@ -105,15 +105,22 @@ def test_build_block_seed_csr_global_ban_masks_exact_parity():
                 tot_df[ti] += c_b[ti]
     ban_masks = tuple(np.ascontiguousarray(c, dtype=np.int64) for c in tot_df)
 
-    # Without ban_masks: total m6 postings across 3 blocks EXCEED 1-block (bug reproduced!)
-    tot_m6_buggy = sum(int(build_block_seed_csr(bo, ba, b3, seed_params=sp)["m6_ind"][-1]) for bo, ba, b3 in blocks)
-    tot_m6_1b = int(csr_1b["m6_ind"][-1])
-    assert tot_m6_buggy > tot_m6_1b, "Sanity: without global ban_masks, split blocks leak overloaded seeds!"
+    # With exact (w+1)/(w+2) extended-seed disambiguation, 1-block promotes the over-full base key
+    # losslessly out of base bucket 0 into extended buckets (len(m6_ind) > n_m11_keys + 1), whereas
+    # split blocks without global ban_masks keep it in base bucket 0!
+    from parallax.prefilter import AA_TO_M11
+    k_a = sum(int(AA_TO_M11[0]) * (11 ** p) for p in range(6))
+    assert len(csr_1b["m6_ind"]) > sp[1] + 1 and int(csr_1b["m6_ind"][k_a + 1] - csr_1b["m6_ind"][k_a]) == 0
+    buggy_base_ka = sum(int(build_block_seed_csr(bo, ba, b3, seed_params=sp)["m6_ind"][k_a + 1] - build_block_seed_csr(bo, ba, b3, seed_params=sp)["m6_ind"][k_a]) for bo, ba, b3 in blocks)
+    assert buggy_base_ka > 0, "Sanity: without global ban_masks, split blocks fail to promote globally over-full keys!"
 
-    # With ban_masks: total postings across 3 blocks match 1-block EXACTLY across all 6 tables!
+    # With global ban_masks: per-bucket counts AND total postings across 3 blocks match 1-block BIT-FOR-BIT across all 6 tables!
+    from parallax.prefilter import count_global_seed_df_blocks
+    gdf_full = count_global_seed_df_blocks(blocks, sp)
     for nm in ("m6", "m6s", "m6a", "m6b", "d5", "d5s"):
-        tot_fixed = sum(int(build_block_seed_csr(bo, ba, b3, seed_params=sp, ban_masks=ban_masks)[f"{nm}_ind"][-1]) for bo, ba, b3 in blocks)
-        assert tot_fixed == int(csr_1b[f"{nm}_ind"][-1]), f"Table {nm} posting count mismatch: {tot_fixed} vs {int(csr_1b[f'{nm}_ind'][-1])}"
+        c_blks = [build_block_seed_csr(bo, ba, b3, seed_params=sp, ban_masks=gdf_full) for bo, ba, b3 in blocks]
+        sum_lens = sum(np.diff(cb[f"{nm}_ind"]) for cb in c_blks)
+        assert np.array_equal(sum_lens, np.diff(csr_1b[f"{nm}_ind"])), f"Table {nm} per-bucket 3b != 1b mismatch!"
 
 
 def test_merge_multiblock_topk_quantized_tie_break():

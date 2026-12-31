@@ -72,6 +72,7 @@ from .prefilter import (
     count_block_seed_df,
     AA_TO_M11, N_M11_6, N_3DI_5,
     choose_block_seed_params, build_block_seed_csr, build_block_seed_csr_cuda,
+    count_ext_block_seed_level, _make_ext_id_map, wrap_ext_seed_df,
     prefilter_unified_fast, prefilter_unified_cuda, _HAS_CUDA_PREF,
 )
 from .dp import (
@@ -1297,7 +1298,54 @@ class ParallaxIndex:
                     tot_df[ti] += c_b[ti]
             blk.release_transient()
             del tg, c_b
-        self._global_ban_masks = tuple(np.ascontiguousarray(c, dtype=np.int64) for c in tot_df) if tot_df is not None else None
+        if tot_df is None:
+            self._global_ban_masks = None
+            return None
+        if max_df <= 0:
+            self._global_ban_masks = tuple(np.ascontiguousarray(c, dtype=np.int64) for c in tot_df)
+            return self._global_ban_masks
+        empty_i32 = np.empty(0, dtype=np.int32)
+        l1_maps = [_make_ext_id_map(tot_df[ti], max_df) for ti in range(6)]
+        if not any(m1 > 0 for _, m1 in l1_maps):
+            self._global_ban_masks = tuple(np.ascontiguousarray(c, dtype=np.int64) for c in tot_df)
+            return self._global_ban_masks
+        tot_l1 = [np.zeros(m1 * (12 if ti < 4 else 21), dtype=np.int64) if m1 > 0 else None for ti, (_, m1) in enumerate(l1_maps)]
+        for blk in self.blocks:
+            tg = blk._seed_store(device, count_only=True, models=models) if (device is not None and str(device).startswith("cuda")) else None
+            for ti, (l1_id, m1) in enumerate(l1_maps):
+                if m1 > 0:
+                    tot_l1[ti] += count_ext_block_seed_level(blk.t_offsets, blk.t_aa, blk.t_3di, sp, ti, l1_id, m1, empty_i32, 0, 1, t_gpu=tg)
+            blk.release_transient()
+            del tg
+        l2_maps = [(_make_ext_id_map(tot_l1[ti], max_df) if tot_l1[ti] is not None else (empty_i32, 0)) for ti in range(6)]
+        tot_l2 = [np.zeros(m2 * (12 if ti < 4 else 21), dtype=np.int64) if m2 > 0 else None for ti, (_, m2) in enumerate(l2_maps)]
+        if any(m2 > 0 for _, m2 in l2_maps):
+            for blk in self.blocks:
+                tg = blk._seed_store(device, count_only=True, models=models) if (device is not None and str(device).startswith("cuda")) else None
+                for ti in range(6):
+                    l1_id, m1 = l1_maps[ti]
+                    l2_id, m2 = l2_maps[ti]
+                    if m2 > 0:
+                        tot_l2[ti] += count_ext_block_seed_level(blk.t_offsets, blk.t_aa, blk.t_3di, sp, ti, l1_id, m1, l2_id, m2, 2, t_gpu=tg)
+                blk.release_transient()
+                del tg
+        out_bm = []
+        for ti in range(6):
+            c0 = np.ascontiguousarray(tot_df[ti], dtype=np.int64)
+            l1_id, m1 = l1_maps[ti]
+            if m1 == 0:
+                out_bm.append(c0)
+            else:
+                l2_id, m2 = l2_maps[ti]
+                c0_eff = c0.copy()
+                c0_eff[l1_id >= 0] = 0
+                c1_eff = tot_l1[ti].copy()
+                if m2 > 0:
+                    c1_eff[l2_id >= 0] = 0
+                parts = [c0_eff, c1_eff] + ([tot_l2[ti]] if m2 > 0 else [])
+                gdf_all = np.ascontiguousarray(np.concatenate(parts), dtype=np.int64)
+                out_bm.append(wrap_ext_seed_df(c0, (gdf_all, l1_id, m1, l2_id, m2)))
+        self._global_ban_masks = tuple(out_bm)
         return self._global_ban_masks
 
     # Backward-compatible convenience properties for single-block indexes & tests
@@ -2100,6 +2148,13 @@ def _dual_boundary_transframe_viterbi_stitch(
     return n_acc
 
 
+_DNA_BASE_LUT = np.full(256, 4, dtype=np.uint8)
+_DNA_BASE_LUT[ord("A")] = _DNA_BASE_LUT[ord("a")] = 0
+_DNA_BASE_LUT[ord("C")] = _DNA_BASE_LUT[ord("c")] = 1
+_DNA_BASE_LUT[ord("G")] = _DNA_BASE_LUT[ord("g")] = 2
+_DNA_BASE_LUT[ord("T")] = _DNA_BASE_LUT[ord("t")] = _DNA_BASE_LUT[ord("U")] = _DNA_BASE_LUT[ord("u")] = 3
+
+
 def _encode_queries(
     recs: list[tuple[str, str]], models: ParallaxModels, genetic_code: int = 1,
     need_3di_prof: bool = True, need_pooled: bool = False, want_tok: bool = True,
@@ -2109,11 +2164,18 @@ def _encode_queries(
     Nq = len(recs)
     q_names = [nm for nm, _ in recs]
     q_nt_lens = np.array([len(seq) for _, seq in recs], dtype=np.int32)
+    q_dna_offsets = np.zeros(Nq + 1, dtype=np.int64)
+    if Nq > 0:
+        np.cumsum(q_nt_lens, out=q_dna_offsets[1:])
+    q_dna_flat = np.empty(int(q_dna_offsets[-1]), dtype=np.uint8)
     s_aa_list = []
-    for _, seq in recs:
+    for qi_d, (_, seq) in enumerate(recs):
         _, f_aa, _, r_aa = dna_to_2strand_codons(seq, genetic_code=genetic_code)
         s_aa_list.append(f_aa)
         s_aa_list.append(r_aa)
+        if seq:
+            sb = np.frombuffer(seq.encode("ascii", "replace"), dtype=np.uint8)
+            q_dna_flat[int(q_dna_offsets[qi_d]) : int(q_dna_offsets[qi_d + 1])] = _DNA_BASE_LUT[sb]
 
     Ns = 2 * Nq
     s_offsets = np.zeros(Ns + 1, dtype=np.int64)
@@ -2293,6 +2355,7 @@ def _encode_queries(
         )
     return {
         "q_names": q_names, "q_nt_lens": q_nt_lens, "s_lens": s_lens,
+        "q_dna_offsets": q_dna_offsets, "q_dna_flat": q_dna_flat,
         "s_offsets": s_offsets, "q_aa": q_aa_flat, "q_3di": q_3di_flat, "q_conf": q_conf_flat,
         "q_3di_prof": q_3di_prof_flat, "q_encoded_mask": q_encoded_mask, "_q_z_i8": q_z_i8_flat,
         "_q_dm_i8": q_dm_i8_flat, "_q_dp_i8": q_dp_i8_flat,
@@ -2319,6 +2382,94 @@ def _filter_windows_evalue(h: _compact.Windows | None, max_ev: float) -> _compac
     )
 
 
+def _stitch_spliced_exons(
+    sp_ex: list[tuple[int, int, int, int, int, int]],
+    tb_arr: np.ndarray,
+    aln_list,
+    row_offset: int,
+    t_aa_arr: np.ndarray,
+    t_base: int,
+) -> tuple[str, str, list[np.ndarray], list[tuple[int, int, str, str, np.ndarray]], int | None, int | None, int | None, int | None]:
+    """Single canonical per-exon splice clipper & stitcher shared by _chain_and_emit_chunk and _emit_chunk."""
+    q_parts: list[str] = []
+    t_parts: list[str] = []
+    op_parts: list[np.ndarray] = []
+    exon_alns: list[tuple[int, int, str, str, np.ndarray]] = []
+    prev_t_end: int | None = None
+    first_q0: int | None = None
+    last_q1: int | None = None
+    first_t0: int | None = None
+    last_t1: int | None = None
+    for ex_k, (ex_o, _ex_l, _q0s, _q1s, t0_s, t1_s) in enumerate(sp_ex):
+        f_i = row_offset + ex_k
+        if aln_list is None or not aln_list[f_i][0]:
+            continue
+        qa_e, ta_e, ops_e = aln_list[f_i]
+        ops_arr = np.asarray(ops_e, dtype=np.uint8)
+        raw_q0 = int(ex_o) + int(tb_arr[f_i, 0])
+        raw_t0 = int(tb_arr[f_i, 2])
+        t_lo_keep = t0_s if prev_t_end is None else max(t0_s, prev_t_end + 1)
+        q_cur = raw_q0
+        t_cur = raw_t0
+        q_keep_ch: list[str] = []
+        t_keep_ch: list[str] = []
+        op_keep: list[int] = []
+        kept_q0: int | None = None
+        kept_q1 = raw_q0
+        kept_t0: int | None = None
+        kept_t1 = raw_t0 - 1
+        for ci in range(len(qa_e)):
+            qc = qa_e[ci]
+            tc = ta_e[ci]
+            op = int(ops_arr[ci]) if ci < len(ops_arr) else (4 if qc == "-" else (5 if tc == "-" else 1))
+            q_step = (2 if op == 2 else (4 if op == 3 else 3)) if qc != "-" else 0
+            t_step = 1 if tc != "-" else 0
+            in_t = (t_lo_keep <= t_cur <= t1_s) if tc != "-" else (kept_t0 is not None and t_cur <= t1_s)
+            if in_t:
+                if kept_q0 is None and qc != "-":
+                    kept_q0 = q_cur
+                if kept_t0 is None and tc != "-":
+                    kept_t0 = t_cur
+                q_keep_ch.append(qc)
+                t_keep_ch.append(tc)
+                op_keep.append(op)
+                if qc != "-":
+                    kept_q1 = q_cur + q_step
+                if tc != "-":
+                    kept_t1 = t_cur
+            q_cur += q_step
+            t_cur += t_step
+        if not q_keep_ch:
+            continue
+        qa_k = "".join(q_keep_ch)
+        ta_k = "".join(t_keep_ch)
+        ops_k = np.asarray(op_keep, dtype=np.uint8)
+        if kept_q0 is not None:
+            exon_alns.append((kept_q0, kept_q1, qa_k, ta_k, ops_k))
+            if first_q0 is None:
+                first_q0 = kept_q0
+            last_q1 = kept_q1
+        if kept_t0 is not None and first_t0 is None:
+            first_t0 = kept_t0
+        if kept_t1 >= 0:
+            last_t1 = kept_t1
+        if prev_t_end is not None and kept_t0 is not None and kept_t0 > prev_t_end + 1:
+            dt_gap = kept_t0 - prev_t_end - 1
+            t_gap_s = "".join(
+                AA_ALPHABET[int(v)] if int(v) < 20 else "X"
+                for v in t_aa_arr[t_base + prev_t_end + 1 : t_base + kept_t0]
+            )
+            q_parts.append("-" * dt_gap)
+            t_parts.append(t_gap_s)
+            op_parts.append(np.full(dt_gap, 4, dtype=np.uint8))
+        q_parts.append(qa_k)
+        t_parts.append(ta_k)
+        op_parts.append(ops_k)
+        if kept_t1 >= 0:
+            prev_t_end = kept_t1
+    return "".join(q_parts), "".join(t_parts), op_parts, exon_alns, first_q0, last_q1, first_t0, last_t1
+
+
 def _chain_and_emit_chunk(
     chunk_hits: _compact.Windows | None,
     qdata: dict, q_alpha_joint: np.ndarray, q_alpha_zero: np.ndarray, q_bias: np.ndarray,
@@ -2330,40 +2481,81 @@ def _chain_and_emit_chunk(
     """Process a single block's columnar results, then expand by query as needed."""
     h = chunk_hits
     n = len(qdata["q_names"])
-    c = None if h is None else _compact.clusters(h, max_target_seqs, rvq_cb=models.rvq_cb)
+    # Cluster all surviving windows before target truncation so spliced multi-exon boosts
+    # preserve exact -k prefix invariance; final max_target_seqs truncation runs below.
+    c = None if h is None else _compact.clusters(h, len(h.si), rvq_cb=models.rvq_cb, qdata=qdata)
     if c is None:
         if packed:
             return _compact.chains(None, None, None, None, (), idx.blocks[0], qdata)
         return [[] for _ in range(n)]
-    trace, offset = h.trace[c.winners], h.off[c.winners]
-    # With one HSP, the winner depends only on rank and score. For
-    # multiple HSPs, selection reads the final interval and must wait.
+    has_spliced = bool(c.spliced)
+    trace, offset = h.trace[c.winners].copy(), h.off[c.winners].copy()
+    # With one HSP, pre-prune unspliced queries (keeping all candidates strictly on queries with
+    # spliced chains so spliced boosts preserve -k prefix invariance without tracing c.multi on dropped targets!).
     keep = None
     if max_hsps <= 1:
-        keep = _compact.select_hsps(h, c, trace, offset, max_hsps, qdata["q_nt_lens"])
+        if len(c.winners) > 0:
+            q_c = h.si[c.winners] >> 1
+            r_ord = np.lexsort((c.rank, q_c))
+            r_s = c.rank[r_ord]
+            new_r = np.r_[True, r_s[1:] != r_s[:-1]]
+            first_r = r_ord[new_r]
+            keep_r_idx = _compact._within(q_c[first_r], max_target_seqs)
+            if len(keep_r_idx) < len(first_r):
+                allowed = np.zeros(int(c.rank.max()) + 1, dtype=bool)
+                allowed[c.rank[first_r[keep_r_idx]]] = True
+                if has_spliced:
+                    spliced_qs = {int(h.si[int(c.winners[ci_s])]) >> 1 for ci_s in c.spliced}
+                    for ci_k in range(len(c.winners)):
+                        if int(q_c[ci_k]) in spliced_qs:
+                            allowed[c.rank[ci_k]] = True
+                m_c = allowed[c.rank]
+                if not np.all(m_c):
+                    old_to_new = np.full(len(c.winners), -1, dtype=np.int64)
+                    old_to_new[m_c] = np.arange(int(m_c.sum()), dtype=np.int64)
+                    m_multi = old_to_new[c.multi]
+                    m_keep_m = m_multi >= 0
+                    new_sp = (
+                        {int(old_to_new[ci_s]): sp_v for ci_s, sp_v in c.spliced.items() if old_to_new[ci_s] >= 0}
+                        if has_spliced else None
+                    )
+                    c = _compact.Clusters(
+                        c.winners[m_c], c.rank[m_c],
+                        m_multi[m_keep_m], c.start[m_keep_m], c.length[m_keep_m], new_sp,
+                    )
+                    trace, offset = trace[m_c], offset[m_c]
+        if not has_spliced:
+            keep = _compact.select_hsps(h, c, trace, offset, max_hsps, qdata["q_nt_lens"])
+
+    # Collect targets needing O(L_exon) Gotoh traceback (unspliced multi-window clusters +
+    # multi-window exon components of spliced chains; NEVER dense Gotoh over introns!)
+    spliced_multi_reqs: list[tuple[int, int, int, int, int]] = []  # (c_idx, ex_pos, win_row, ex_off, ex_len)
+    if has_spliced:
+        for c_idx, ex_specs in c.spliced.items():
+            for ex_pos, (w_row, ex_off, ex_len, is_m) in enumerate(ex_specs):
+                if is_m:
+                    spliced_multi_reqs.append((c_idx, ex_pos, w_row, ex_off, ex_len))
+
+    need_tb_targets = []
     if len(c.multi):
+        need_tb_targets.append(h.target[c.winners[c.multi]])
+    if spliced_multi_reqs:
+        need_tb_targets.append(h.target[np.array([r[2] for r in spliced_multi_reqs], dtype=np.int64)])
+
+    off_new = None
+    span_new = None
+    spliced_ex_traces: dict[tuple[int, int], tuple[np.ndarray, int, int]] = {}
+    if need_tb_targets:
         blk = h.block
+        all_tb_t = np.concatenate(need_tb_targets) if len(need_tb_targets) > 1 else need_tb_targets[0]
         if retained:
             ha, t_gpu = retained['targets']
         else:
-            ha, t_gpu = selected_arrays(blk, models.device if use_gpu else None, h.target[c.winners[c.multi]], models=models)
+            ha, t_gpu = selected_arrays(blk, models.device if use_gpu else None, all_tb_t, models=models)
         use_gpu_blk = use_gpu and (t_gpu is not None) and (q_gpu is not None)
         q_prof = qdata.get("q_3di_prof")
-        winners = c.winners[c.multi]
-        channel = h.joint[winners]
-        wanted = np.ones(len(c.multi), dtype=bool)
-        if keep is not None:
-            selected = np.zeros(len(c.winners), dtype=bool)
-            selected[keep] = True
-            wanted = selected[c.multi]
-        first = bool(channel[0])
-        for is_j in (first, not first):
-            take = np.flatnonzero(wanted & (channel == is_j))
-            if not len(take):
-                continue
-            which = winners[take]
-            cpq, cpt = h.si[which], h.target[which]
-            cpo, cpl = c.start[take], c.length[take]
+
+        def _run_exon_tb(cpq, cpt, cpo, cpl, is_j: bool):
             tb_go, tb_ge, tb_fs = (CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J) if is_j else (CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS)
             def walk(cpq, cpt, cpo, cpl):
                 if use_gpu_blk and _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
@@ -2372,29 +2564,281 @@ def _chain_and_emit_chunk(
                         models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                         tb_go, tb_ge, tb_fs, CALIBRATED_STOP_PEN, is_j, q_stride=3,
                     )
-                else:
-                    qa_use = q_alpha_joint if is_j else q_alpha_zero
-                    return fsw3_traceback_batch_fast(
-                        cpq, cpt, cpo, cpl, qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], qa_use, q_bias,
-                        ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
-                        models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                        tb_go, tb_ge, tb_fs, CALIBRATED_STOP_PEN, q_stride=3,
-                        q_3di_prof_flat=q_prof,
-                        q_tok_p3=(qdata.get("_q_tok_p3") if getattr(idx, "has_tok_store", False) else None),
-                        t_tok_p3=(ha if getattr(idx, "has_tok_store", False) else None),
-                    )
-            tb_m = _compact.shared_span_trace(span_cache, is_j, (cpq, cpt, cpo, cpl), walk)
-            positive = tb_m[:, 4] > 0
-            to = c.multi[take[positive]]
-            trace[to] = tb_m[positive]
-            offset[to] = cpo[positive]
+                qa_use = q_alpha_joint if is_j else q_alpha_zero
+                return fsw3_traceback_batch_fast(
+                    cpq, cpt, cpo, cpl, qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"], qa_use, q_bias,
+                    ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
+                    models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                    tb_go, tb_ge, tb_fs, CALIBRATED_STOP_PEN, q_stride=3,
+                    q_3di_prof_flat=q_prof,
+                    q_tok_p3=(qdata.get("_q_tok_p3") if getattr(idx, "has_tok_store", False) else None),
+                    t_tok_p3=(ha if getattr(idx, "has_tok_store", False) else None),
+                )
+            return _compact.shared_span_trace(span_cache, is_j, (cpq, cpt, cpo, cpl), walk)
+
+        if len(c.multi):
+            winners = c.winners[c.multi]
+            channel = h.joint[winners]
+            wanted = np.ones(len(c.multi), dtype=bool)
+            if keep is not None:
+                selected = np.zeros(len(c.winners), dtype=bool)
+                selected[keep] = True
+                wanted = selected[c.multi]
+            first = bool(channel[0])
+            for is_j in (first, not first):
+                take = np.flatnonzero(wanted & (channel == is_j))
+                if not len(take):
+                    continue
+                which = winners[take]
+                cpq, cpt = h.si[which], h.target[which]
+                cpo, cpl = c.start[take], c.length[take]
+                tb_m = _run_exon_tb(cpq, cpt, cpo, cpl, bool(is_j))
+                positive = tb_m[:, 4] > 0
+                to = c.multi[take[positive]]
+                trace[to] = tb_m[positive]
+                offset[to] = cpo[positive]
+                if np.any(positive):
+                    if off_new is None:
+                        off_new = h.off.copy()
+                        span_new = h.span.copy()
+                    w_pos = c.winners[to]
+                    off_new[w_pos] = cpo[positive]
+                    span_new[w_pos] = cpl[positive]
+
+        if spliced_multi_reqs:
+            req_w = np.array([r[2] for r in spliced_multi_reqs], dtype=np.int64)
+            req_off = np.array([r[3] for r in spliced_multi_reqs], dtype=np.int32)
+            req_len = np.array([r[4] for r in spliced_multi_reqs], dtype=np.int32)
+            req_ch = h.joint[req_w]
+            for is_j in (False, True):
+                take = np.flatnonzero(req_ch == is_j)
+                if not len(take):
+                    continue
+                which = req_w[take]
+                tb_ex = _run_exon_tb(h.si[which], h.target[which], req_off[take], req_len[take], bool(is_j))
+                for loc_k, req_i in enumerate(take.tolist()):
+                    if tb_ex[loc_k, 4] > 0:
+                        ci_r, ep_r, _, eo_r, el_r = spliced_multi_reqs[req_i]
+                        spliced_ex_traces[(ci_r, ep_r)] = (tb_ex[loc_k], eo_r, el_r)
+
         if len(idx.blocks) > 1 and release_multi_block:
             blk.release_transient()
+
+    h_eff = h if off_new is None else h._replace(off=off_new, span=span_new)
+    spliced_exons_map: dict[tuple[int, int, int, int, int], list[tuple[int, int, int, int, int, int]]] | None = None
+    if has_spliced:
+        ev_new = h_eff.ev.copy()
+        bits_new = h_eff.bits.copy()
+        if off_new is None:
+            off_new = h_eff.off.copy()
+            span_new = h_eff.span.copy()
+        spliced_exons_map = {}
+        dna_flat = qdata.get("q_dna_flat")
+        dna_offs = qdata.get("q_dna_offsets")
+        q_nt_lens = qdata.get("q_nt_lens")
+        # Cache block host arrays ONCE across all spliced hits in this chunk (zero per-hit I/O thrashing!)
+        _can_reconcile_sp = bool(
+            qdata.get("q_aa") is not None
+            and q_alpha_joint is not None
+            and q_alpha_zero is not None
+            and q_bias is not None
+        )
+        ha_sp = h.block.get_host_arrays() if _can_reconcile_sp else None
+        try:
+            for c_idx, ex_specs in c.spliced.items():
+                w_win = int(c.winners[c_idx])
+                qi_v = int(h.si[w_win]) >> 1
+                st_v = int(h.si[w_win]) & 1
+                has_dna = (dna_flat is not None and dna_offs is not None and q_nt_lens is not None and qi_v < len(q_nt_lens))
+                d_s = int(dna_offs[qi_v]) if has_dna else 0
+                d_l = int(q_nt_lens[qi_v]) if has_dna else 0
+
+                # Build per-exon traced records: [q0, q1, t0, t1, alen, nid, nmm, ngo, nfs, ev, bits, ex_off, ex_len]
+                ex_recs = []
+                for ex_pos, (w_row, ex_off, ex_len, is_m) in enumerate(ex_specs):
+                    if (c_idx, ex_pos) in spliced_ex_traces:
+                        tb_e, base_e, len_e = spliced_ex_traces[(c_idx, ex_pos)]
+                    else:
+                        tb_e, base_e, len_e = h.trace[w_row], int(h.off[w_row]), int(h.span[w_row])
+                    if int(tb_e[4]) <= 0:
+                        continue
+                    q0_e = int(base_e) + int(tb_e[0])
+                    q1_e = int(base_e) + int(tb_e[1]) + 3
+                    ex_recs.append([
+                        q0_e, q1_e, int(tb_e[2]), int(tb_e[3]),
+                        int(tb_e[4]), int(tb_e[5]), int(tb_e[6]), int(tb_e[7]), int(tb_e[8]),
+                        float(h.ev[w_row]), float(h.bits[w_row]),
+                        int(base_e), int(len_e),
+                    ])
+                if len(ex_recs) < 2:
+                    if len(ex_recs) == 1:
+                        r0 = ex_recs[0]
+                        offset[c_idx] = r0[0]
+                        trace[c_idx] = np.array([0, max(0, r0[1] - r0[0] - 3), r0[2], r0[3], r0[4], r0[5], r0[6], r0[7], r0[8]], dtype=np.int32)
+                        ev_new[w_win] = r0[9]
+                        bits_new[w_win] = np.float32(r0[10])
+                        off_new[w_win] = r0[11]
+                        span_new[w_win] = r0[12]
+                    continue
+                ex_recs.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+                # Snapshot untrimmed exon records & original target lengths so BOTH trim_a and trim_b
+                # are deducted across ALL exons (i=0, middle, last -> zero anti-conservative double-counting!)
+                ex_recs_orig = [list(r) for r in ex_recs]
+                orig_lt = [max(1, r[3] - r[2] + 1) for r in ex_recs]
+
+                # Snap each adjacent intron boundary to canonical GT..AG / GC..AG splice junctions & trim overshoot
+                gap_areas = []
+                for k in range(len(ex_recs) - 1):
+                    ea, eb = ex_recs[k], ex_recs[k + 1]
+                    lt_a_cur = max(1, ea[3] - ea[2] + 1)
+                    lt_b_cur = max(1, eb[3] - eb[2] + 1)
+                    nq1_a, nt1_a, nq0_b, nt0_b, sr_k = _compact.snap_splice_junction(
+                        ea[1], ea[3], eb[0], eb[2], dna_flat if has_dna else None, d_s, d_l, st_v,
+                    )
+                    trim_a = max(0, ea[3] - nt1_a)
+                    trim_b = max(0, nt0_b - eb[2])
+                    if trim_a > 0 and nq1_a > ea[0] + 3 and nt1_a >= ea[2]:
+                        fa = max(0.0, float(lt_a_cur - trim_a)) / float(lt_a_cur)
+                        ea[1], ea[3] = nq1_a, nt1_a
+                        ea[4] = max(1, int(round(ea[4] * fa)))
+                        ea[5] = min(ea[4], int(round(ea[5] * fa)))
+                        ea[6] = min(ea[4] - ea[5], int(round(ea[6] * fa)))
+                    elif sr_k > 0 and nq1_a != ea[1] and nq1_a > ea[0] + 3 and nt1_a >= ea[2]:
+                        ea[1], ea[3] = nq1_a, nt1_a
+                    if trim_b > 0 and eb[1] > nq0_b + 3 and eb[3] >= nt0_b:
+                        fb = max(0.0, float(lt_b_cur - trim_b)) / float(lt_b_cur)
+                        eb[0], eb[2] = nq0_b, nt0_b
+                        eb[4] = max(1, int(round(eb[4] * fb)))
+                        eb[5] = min(eb[4], int(round(eb[5] * fb)))
+                        eb[6] = min(eb[4] - eb[5], int(round(eb[6] * fb)))
+                    elif sr_k > 0 and nq0_b != eb[0] and eb[1] > nq0_b + 3 and eb[3] >= nt0_b:
+                        eb[0], eb[2] = nq0_b, nt0_b
+                    dq_k = max(0, eb[0] - ea[1])
+                    dt_k = eb[2] - ea[3] - 1
+                    gap_areas.append(4.0 * float(1 + dq_k) * float(1 + abs(dt_k)))
+
+                # Exact post-trim non-overlapping fraction on EVERY exon (deducts BOTH left & right trims!)
+                non_ov_fracs: list[float] = []
+                for idx_e, r_e in enumerate(ex_recs):
+                    kept_lt_e = max(0, r_e[3] - r_e[2] + 1)
+                    if idx_e > 0:
+                        ov_rem = max(0, ex_recs[idx_e - 1][3] - r_e[2] + 1)
+                        kept_lt_e = max(0, kept_lt_e - ov_rem)
+                    non_ov_fracs.append(min(1.0, float(kept_lt_e) / float(orig_lt[idx_e])))
+
+                ev_c, bt_c, imp = _compact.erlang_chain_evalue_bits(
+                    [r[9] for r in ex_recs], [r[10] for r in ex_recs], gap_areas, non_ov_fracs,
+                )
+                if imp:
+                    q0_all = ex_recs[0][0]
+                    q1_all = ex_recs[-1][1]
+                    t0_all = min(r[2] for r in ex_recs)
+                    t1_all = max(r[3] for r in ex_recs)
+                    sp_list = [(r[11], r[12], r[0], r[1], r[2], r[3]) for r in ex_recs]
+                    sum_dt_del = sum(max(0, ex_recs[k + 1][2] - ex_recs[k][3] - 1) for k in range(len(ex_recs) - 1))
+                    sum_dt_go = sum(1 for k in range(len(ex_recs) - 1) if (ex_recs[k + 1][2] - ex_recs[k][3] - 1) > 0)
+                    sum_alen = sum(r[4] for r in ex_recs) + sum_dt_del
+                    sum_nid = sum(r[5] for r in ex_recs)
+                    sum_nmm = sum(r[6] for r in ex_recs)
+                    sum_ngo = sum(r[7] for r in ex_recs) + sum_dt_go
+                    sum_nfs = sum(r[8] for r in ex_recs)
+                    if ha_sp is not None:
+                        is_j_sp = bool(h.joint[w_win])
+                        n_ex_sp = len(sp_list)
+                        pq_sp = np.full(n_ex_sp, int(h.si[w_win]), dtype=np.int32)
+                        pt_sp = np.full(n_ex_sp, int(h.target[w_win]), dtype=np.int32)
+                        po_sp = np.asarray([int(x[0]) for x in sp_list], dtype=np.int32)
+                        pl_sp = np.asarray([int(x[1]) for x in sp_list], dtype=np.int32)
+                        caps_sp = np.asarray([max(1, int(x[1]) // 3, int(x[5] - x[4] + 1)) + 16 for x in sp_list], dtype=np.int64)
+                        go_sp = CALIBRATED_GO_J if is_j_sp else CALIBRATED_GO
+                        ge_sp = CALIBRATED_GE_J if is_j_sp else CALIBRATED_GE
+                        fs_sp = CALIBRATED_FS_J if is_j_sp else CALIBRATED_FS
+                        tb_sp, _, _, aln_sp = fsw3_trace_alignment_batch_fast(
+                            pq_sp, pt_sp, po_sp, pl_sp,
+                            qdata["s_offsets"], qdata["q_aa"], qdata["q_3di"],
+                            (q_alpha_joint if is_j_sp else q_alpha_zero), q_bias,
+                            ha_sp["t_offsets"], ha_sp["t_aa"], ha_sp["t_3di"], ha_sp["t_rvq"], ha_sp["t_bias"],
+                            models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                            go_sp, ge_sp, fs_sp, CALIBRATED_STOP_PEN, q_stride=3,
+                            q_3di_prof_flat=qdata.get("q_3di_prof"),
+                            q_tok_p3=(qdata.get("_q_tok_p3") if getattr(idx, "has_tok_store", False) else None),
+                            t_tok_p3=(ha_sp if getattr(idx, "has_tok_store", False) else None),
+                            want_strings=True, want_mgf=False, aln_cap_hint=caps_sp,
+                        )
+                        qf_s, tf_s, _, _, fq0_s, lq1_s, ft0_s, lt1_s = _stitch_spliced_exons(
+                            sp_list, tb_sp, aln_sp, 0, ha_sp["t_aa"], int(ha_sp["t_offsets"][int(h.target[w_win])]),
+                        )
+                        if qf_s:
+                            sum_alen = len(qf_s)
+                            sum_nid = sum(1 for a_c, b_c in zip(qf_s, tf_s) if a_c == b_c and a_c != "-")
+                            sum_nmm = sum(1 for a_c, b_c in zip(qf_s, tf_s) if a_c != b_c and a_c != "-" and b_c != "-")
+                            sum_ngo = 0
+                            in_gq = in_gt = False
+                            for a_c, b_c in zip(qf_s, tf_s):
+                                if a_c == "-":
+                                    if not in_gq:
+                                        sum_ngo += 1
+                                        in_gq = True
+                                    in_gt = False
+                                elif b_c == "-":
+                                    if not in_gt:
+                                        sum_ngo += 1
+                                        in_gt = True
+                                    in_gq = False
+                                else:
+                                    in_gq = in_gt = False
+                            # Reconcile outer qstart..qend and sstart..send with exact clipped alignment span!
+                            if fq0_s is not None and lq1_s is not None and lq1_s >= fq0_s + 3:
+                                q0_all, q1_all = int(fq0_s), int(lq1_s)
+                            if ft0_s is not None and lt1_s is not None and lt1_s >= ft0_s:
+                                t0_all, t1_all = int(ft0_s), int(lt1_s)
+                    offset[c_idx] = q0_all
+                    trace[c_idx] = np.array([
+                        0, max(0, q1_all - q0_all - 3), t0_all, t1_all,
+                        sum_alen, sum_nid, sum_nmm, sum_ngo, sum_nfs,
+                    ], dtype=np.int32)
+                    ev_new[w_win] = ev_c
+                    bits_new[w_win] = np.float32(bt_c)
+                    spliced_exons_map[(h.block.block_id, int(h.target[w_win]), int(h.si[w_win]), q0_all, q1_all)] = sp_list
+                else:
+                    best_ex = min(ex_recs_orig, key=lambda r: (r[9], -r[10]))
+                    offset[c_idx] = best_ex[0]
+                    trace[c_idx] = np.array([
+                        0, max(0, best_ex[1] - best_ex[0] - 3), best_ex[2], best_ex[3],
+                        best_ex[4], best_ex[5], best_ex[6], best_ex[7], best_ex[8],
+                    ], dtype=np.int32)
+                    ev_new[w_win] = best_ex[9]
+                    bits_new[w_win] = np.float32(best_ex[10])
+                    off_new[w_win] = best_ex[11]
+                    span_new[w_win] = best_ex[12]
+        finally:
+            if ha_sp is not None and len(idx.blocks) > 1 and release_multi_block:
+                h.block.release_transient()
+        h_eff = h_eff._replace(ev=ev_new, bits=bits_new, off=off_new, span=span_new)
+
     if keep is None:
-        keep = _compact.select_hsps(h, c, trace, offset, max_hsps, qdata["q_nt_lens"])
+        keep = _compact.select_hsps(h_eff, c, trace, offset, max_hsps, qdata["q_nt_lens"])
+        # Final -k-prefix-invariant target truncation (after spliced chain E-value/bitscore update!)
+        if len(keep) > 0 and max_target_seqs > 0:
+            kw = c.winners[keep]
+            q_k = h_eff.si[kw] >> 1
+            t_k = h_eff.target[kw]
+            e_k = h_eff.ev[kw]
+            b_k = h_eff.bits[kw]
+            ord_k = np.lexsort((t_k, -b_k, e_k, q_k))
+            keys_qt = (q_k[ord_k].astype(np.uint64) << np.uint64(32)) | t_k[ord_k].astype(np.uint64)
+            _, first_i, inv_i = np.unique(keys_qt, return_index=True, return_inverse=True)
+            ord_t = np.argsort(first_i, kind="stable")
+            q_first = q_k[ord_k[first_i[ord_t]]]
+            keep_t = np.zeros(len(first_i), dtype=bool)
+            keep_t[ord_t[_compact._within(q_first, int(max_target_seqs))]] = True
+            keep_mask = np.zeros(len(keep), dtype=bool)
+            keep_mask[ord_k[keep_t[inv_i]]] = True
+            keep = keep[keep_mask]
+
     if packed:
-        return _compact.chains(h, c, trace, offset, keep, h.block, qdata)
-    return _compact.rows(h, c, trace, offset, keep, qdata)
+        return _compact.chains(h_eff, c, trace, offset, keep, h_eff.block, qdata, spliced_exons=(spliced_exons_map or None))
+    return _compact.rows(h_eff, c, trace, offset, keep, qdata, spliced_exons=(spliced_exons_map or None))
 
 
 
@@ -2467,9 +2911,9 @@ def _bind_dp_confidence(models, idx, device):
     return lut
 
 
-def _sparse_ext_cap(n_targets: int) -> int:
-    """-k-independent sparse adaptive extension ceiling (4 * SPARSE_TOP_K = 512)."""
-    return min(int(n_targets), 4 * SPARSE_TOP_K)
+def _sparse_ext_cap(n_targets: int, max_target_seqs: int = 0) -> int:
+    """Adaptive iterative-doubling sparse ceiling driven from max(8*SPARSE_TOP_K, max_target_seqs)."""
+    return min(int(n_targets), max(8 * SPARSE_TOP_K, int(max_target_seqs)))
 
 
 def _apply_multiblock_adaptive_extension(
@@ -2553,7 +2997,7 @@ def _block_prefilter(block, models, windows, host_query, top_k, use_aa, use_3di,
     csr = (block.get_transient_csr() if seed_params is None else
            block.get_transient_csr(seed_params=seed_params, ban_masks=ban_masks))
     ha = targets if targets is not None else block._target_views()
-    host_kw = {'q_3di_prof_flat': q_3di_prof, 'nb_only': nb_only} if host is prefilter_unified_fast else {}
+    host_kw = {'q_3di_prof_flat': q_3di_prof, 'nb_only': nb_only, 'ext_maps': csr.get('ext_maps')} if host is prefilter_unified_fast else {}
     ids, scores = host(
         *windows, *host_query, ha['t_offsets'], ha['t_aa'], ha['t_3di'], ha['t_bias'],
         BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
@@ -4058,15 +4502,40 @@ def search(
                 qd_g, qaj_g, qaz_g, qbi_g = _get_ctx(pid)
                 blk_g = idx.blocks[bi_h]
                 ha_g = blk_g.get_host_arrays()
-                pq_g = np.asarray([int(h["si"]) for h in h_grp], dtype=np.int32)
-                pt_g = np.asarray([int(h["loc_ti"]) for h in h_grp], dtype=np.int32)
-                po_g = np.asarray([int(h["win_off"]) for h in h_grp], dtype=np.int32)
-                pl_g = np.asarray([int(h["win_len"]) for h in h_grp], dtype=np.int32)
-                caps_g = np.asarray([max(1, int(h["length"])) + 8 for h in h_grp], dtype=np.int64)
+                # Flatten unspliced hits (1 box each) and spliced hits (1 box per exon; O(L_exons) RAM!)
+                flat_si: list[int] = []
+                flat_ti: list[int] = []
+                flat_po: list[int] = []
+                flat_pl: list[int] = []
+                flat_cap: list[int] = []
+                hit_slices: list[tuple[int, int, list[tuple[int, int, int, int, int, int]] | None]] = []
+                for h in h_grp:
+                    sp_ex = h.get("_spliced_exons")
+                    s_idx = len(flat_si)
+                    if sp_ex and len(sp_ex) >= 2:
+                        for ex_o, ex_l, _q0s, _q1s, _t0s, _t1s in sp_ex:
+                            flat_si.append(int(h["si"]))
+                            flat_ti.append(int(h["loc_ti"]))
+                            flat_po.append(int(ex_o))
+                            flat_pl.append(int(ex_l))
+                            flat_cap.append(max(1, int(ex_l) // 3, int(_t1s - _t0s + 1)) + 16)
+                        hit_slices.append((s_idx, len(flat_si), sp_ex))
+                    else:
+                        flat_si.append(int(h["si"]))
+                        flat_ti.append(int(h["loc_ti"]))
+                        flat_po.append(int(h["win_off"]))
+                        flat_pl.append(int(h["win_len"]))
+                        flat_cap.append(max(1, int(h["length"])) + 8)
+                        hit_slices.append((s_idx, len(flat_si), None))
+                pq_g = np.asarray(flat_si, dtype=np.int32)
+                pt_g = np.asarray(flat_ti, dtype=np.int32)
+                po_g = np.asarray(flat_po, dtype=np.int32)
+                pl_g = np.asarray(flat_pl, dtype=np.int32)
+                caps_g = np.asarray(flat_cap, dtype=np.int64)
                 go_g = CALIBRATED_GO_J if ch_h else CALIBRATED_GO
                 ge_g = CALIBRATED_GE_J if ch_h else CALIBRATED_GE
                 fs_g = CALIBRATED_FS_J if ch_h else CALIBRATED_FS
-                _tb_g, sc_g, _, aln_g = fsw3_trace_alignment_batch_fast(
+                tb_g, sc_g, _, aln_g = fsw3_trace_alignment_batch_fast(
                     pq_g, pt_g, po_g, pl_g,
                     qd_g["s_offsets"], qd_g["q_aa"], qd_g["q_3di"], (qaj_g if ch_h else qaz_g), qbi_g,
                     ha_g["t_offsets"], ha_g["t_aa"], ha_g["t_3di"], ha_g["t_rvq"], ha_g["t_bias"],
@@ -4078,10 +4547,24 @@ def search(
                     want_strings=want_aln, want_mgf=False, aln_cap_hint=caps_g,
                 )
                 for j_h, h in enumerate(h_grp):
-                    h["score"] = raw_nats_to_halfbits(float(sc_g[j_h]))
-                    if want_aln and aln_g is not None and aln_g[j_h][0]:
-                        attach_alignment_fields(h, aln_g[j_h][0], aln_g[j_h][1])
-                        h["_aln_ops"] = aln_g[j_h][2]
+                    s0_i, s1_i, sp_ex = hit_slices[j_h]
+                    if sp_ex is None:
+                        h["score"] = raw_nats_to_halfbits(float(sc_g[s0_i]))
+                        if want_aln and aln_g is not None and aln_g[s0_i][0]:
+                            attach_alignment_fields(h, aln_g[s0_i][0], aln_g[s0_i][1])
+                            h["_aln_ops"] = aln_g[s0_i][2]
+                    else:
+                        tot_sc_nats = float(sum(float(sc_g[s0_i + ex_k]) for ex_k in range(len(sp_ex))))
+                        h["score"] = raw_nats_to_halfbits(tot_sc_nats)
+                        if want_aln:
+                            q_full, t_full, op_parts, exon_alns, _, _, _, _ = _stitch_spliced_exons(
+                                sp_ex, tb_g, aln_g, s0_i, ha_g["t_aa"], int(ha_g["t_offsets"][int(h["loc_ti"])]),
+                            )
+                            if q_full:
+                                attach_alignment_fields(h, q_full, t_full)
+                                h["_aln_ops"] = np.concatenate(op_parts)
+                                if exon_alns:
+                                    h["_exon_alns"] = exon_alns
                 blk_g.release_transient()
             ctx_cache.clear()
 
@@ -4217,6 +4700,9 @@ def search(
                                 save_d["win_frame_conf"] = qdata["win_frame_conf"]
                                 if qdata.get("win_mid_pooled") is not None:
                                     save_d["win_mid_pooled"] = qdata["win_mid_pooled"]
+                            if qdata.get("q_dna_flat") is not None and qdata.get("q_dna_offsets") is not None:
+                                save_d["q_dna_offsets"] = qdata["q_dna_offsets"]
+                                save_d["q_dna_flat"] = qdata["q_dna_flat"]
                             if qdata.get("q_3di_prof") is not None:
                                 save_d["q_3di_prof"] = qdata["q_3di_prof"]
                             if qdata.get("_q_tok_p3") is not None:
@@ -4245,6 +4731,8 @@ def search(
                                 qd = {
                                     "q_names": json.loads((td / f"n_{prefix}_{ci_i:06d}.json").read_text()) if prefix != "q" else json.loads((td / f"n_{ci_i:06d}.json").read_text()),
                                     "q_nt_lens": zf["q_nt_lens"], "s_lens": zf["s_lens"],
+                                    "q_dna_offsets": zf["q_dna_offsets"] if "q_dna_offsets" in zf.files else None,
+                                    "q_dna_flat": zf["q_dna_flat"] if "q_dna_flat" in zf.files else None,
                                     "s_offsets": zf["s_offsets"], "q_aa": zf["q_aa"],
                                     "q_3di": zf["q_3di"],
                                     "q_conf": zf["q_conf"] if "q_conf" in zf.files else np.ones(len(zf["q_aa"]), dtype=np.float32),

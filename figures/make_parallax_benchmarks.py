@@ -193,6 +193,7 @@ def panel_a(ax, rows):
         shown = [t for t in tools if row.get(t[0]) is not None]
         if i:
             edge += gap if is_protein[i] == is_protein[i - 1] else split_gap
+            edge += 0.55 if i == len(rows) - 1 else 0  # room for the last name
             if is_protein[i] != is_protein[i - 1]:
                 split = edge - split_gap / 2
         best = max((k for k in rivals if row[k] is not None), key=lambda k: row[k])
@@ -255,7 +256,8 @@ def panel_b(ax, rows, order):
     for y, row in zip(ys, rows + [mean]):
         weight = "bold" if row is mean else "normal"
         fast, gpu, f1 = (row[k] for k in keys)
-        ax.plot([fast, gpu], [y, y], color="#B5D3D8", linewidth=3, solid_capstyle="butt", zorder=2)
+        if row is not mean:  # the mean's --fast score is printed where its line would be
+            ax.plot([fast, gpu], [y, y], color="#B5D3D8", linewidth=3, solid_capstyle="butt", zorder=2)
         ax.plot(fast, y, "o", ms=9.5, color=TEAL_LIGHT, mec="white", mew=1, zorder=3)
         ax.plot(gpu, y, "o", ms=10.5, color=TEAL, mec="white", mew=1, zorder=4)
         ax.plot(f1, y, "D", ms=6.8, color="white", mec=TEAL, mew=1.8, zorder=5)
@@ -271,8 +273,7 @@ def panel_b(ax, rows, order):
                     fontweight="semibold", color=colour, annotation_clip=False)
     ax.annotate(num(mean["sf_fast"], 3), ((mean["sf_fast"] + mean["sf_gpu"]) / 2, 0), xytext=(-0.5, LIFT),
                 textcoords="offset points", ha="center", va="center_baseline", fontsize=SMALL,
-                fontweight="bold", color="#2F7480", zorder=2.5,
-                bbox=dict(boxstyle="square,pad=0.36", fc="white", ec="none"))
+                fontweight="bold", color="#2F7480", zorder=2.5)
 
     ax.plot([-1.2, columns[-1][0] + 0.3], [0.63, 0.63], color=RULE, linewidth=1, clip_on=False)
     ax.set_xlim(0, 1.0)
@@ -441,6 +442,8 @@ def build(data):
     text_in(fig, left, H - 0.86, "Remote superfamily accuracy, archaeal genome annotation, and "
             "false-positive control (zero dataset-specific tuning)", fontsize=BODY + 1.5, color=MUTED,
             va="baseline")
+    text_in(fig, right, H - 0.86, data["version"], fontsize=BODY + 1.5, fontweight="semibold", color=MUTED,
+            ha="right", va="baseline")
 
     # One key for the whole figure.
     key = [("PARALLAX (GPU)", TEAL), ("PARALLAX --fast (CPU)", TEAL_LIGHT),

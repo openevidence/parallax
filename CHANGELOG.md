@@ -2,6 +2,14 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [1.5.0] - 2026-12-30
+
+### Full-Span Cross-Tile Chaining, Intron-Aware Spliced `blastx` & Lossless Superfamily Prefiltering (`ABI 27` / `ARRAYS ABI 13`)
+- **Cross-tile collinear chaining in `tblastn`, `tblastx`, `--fast tblastn`, and `--fast tblastx`:** Overlapping genomic tiles are now strictly a bounded-memory encoding/seeding partition; hits map back to exact full-chromosome coordinates and are stitched via global collinear DP with Karlin-Altschul logarithmic gap scaling and Altschul-Gish Gamma/Erlang sum-statistics (`src/parallax/_chaining.py`), recovering giant proteins (> 2,000 AA), multi-tile spliced loci, and non-overlapping paralogous chromosome loci while preserving exact NCBI `frames`, `stitle`, alignment strings (`qaln`/`taln`/`cigar`/`btop`/`score`), and in-register streaming A3M output (with zero GPU/Numba import on `--fast` paths).
+- **Intron-aware spliced collinear chaining in `blastx`:** Removes the hardcoded `dq <= 360 nt` cross-window cutoff (`host_arrays.cpp`, `_compact.py`, `engine.py`, `_iterative.py`) with two-level Gotoh same-exon + Karlin-Altschul logarithmic intron-gap chaining, canonical phase-0/1/2 `GT-AG`/`GC-AG` splice-site boundary snapping across both strands, strictly per-exon banded Gotoh traceback (`O(L_exons)` RAM), and exon-only A3M alignment emission, unifying multi-exon eukaryotic genes even at default `--max-hsps 1`.
+- **Adaptive iterative-doubling `blastp` prefilter & exact `(w+1)/(w+2)` extended spaced-seed disambiguation:** Replaces fixed `512 / 256 / 128` superfamily candidate caps with streaming iterative doubling driven from `max(8 * SPARSE_TOP_K, max_target_seqs)` (preserving `k10 == k1000`, `e1e6 == e1e3 == e10`, and `1b == 4b == shuf4b` invariance across every doubling boundary), and replaces lossy `max_df` hash subsampling across C++, Numba, full CUDA CSR, sharded `_projected_csr`, and GPU `_summary` with deterministic 2-level `(w+1)/(w+2)` flank sub-keying so 100% of rare-flank homologs inside over-full conserved motifs survive.
+- **Corrupt gzip stream safety:** `_outfmt.py` now catches `zlib.error` alongside `OSError` / `gzip.BadGzipFile` as `InputFormatError` (exit code `2`).
+
 ## [1.4.5] - 2026-12-30
 
 - **Intel macOS wheel test:** The AVX2 compile test no longer passes `-fopenmp` to Apple Clang, which rejects it. This failure kept 1.4.4 off PyPI. Search code and results are unchanged from 1.4.4.

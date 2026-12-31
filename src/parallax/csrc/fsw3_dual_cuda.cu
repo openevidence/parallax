@@ -3299,7 +3299,56 @@ __global__ void __launch_bounds__(1024) fsw3_traceback_cta_ckpt_kernel(
 // 3. MULTI-CTA L2-RESIDENT PACKED-TARGET DUAL-ALPHABET PREFILTER (EXACT PARITY)
 // =============================================================================
 struct SeedTask { int64_t ls; int32_t pos; uint16_t len; uint8_t tbl; uint8_t rank; };
-struct TblPtrs { const int64_t* ind[6]; const uint32_t* pt[6]; const uint32_t* pp[6]; const uint4* pages; int page_bits; bool ranked; };
+struct TblPtrs {
+    const int64_t* ind[6];
+    const uint32_t* pt[6];
+    const uint32_t* pp[6];
+    const int32_t* l1[6];
+    const int32_t* l2[6];
+    int32_t m1[6];
+    int32_t m2[6];
+    const uint4* pages;
+    int page_bits;
+    bool ranked;
+};
+
+__device__ __forceinline__ void _gpu_ext_flank_syms(
+    int tbl, int32_t pos, int32_t len, int32_t step,
+    const uint8_t* __restrict__ aa, const uint8_t* __restrict__ s3d,
+    const uint8_t* __restrict__ aa2m11,
+    int32_t w_m11, int32_t w_3di, int32_t& e1, int32_t& e2
+) {
+    const int32_t p2 = pos - step;
+    if (tbl < 4) {
+        const int8_t OFF[4][8] = {{0,1,2,3,4,5,6,7},{0,1,3,4,5,6,7,8},{0,1,2,4,5,6,7,8},{0,1,3,5,6,7,8,9}};
+        const int32_t p1 = pos + ((int32_t)OFF[tbl][w_m11 - 1] + 1) * step;
+        e1 = (p1 < len && aa[p1] < 20) ? (int32_t)aa2m11[aa[p1]] : 11;
+        e2 = (p2 >= 0 && aa[p2] < 20) ? (int32_t)aa2m11[aa[p2]] : 11;
+    } else {
+        const int8_t OFF3[2][6] = {{0,1,2,3,4,5},{0,1,3,4,5,6}};
+        const int32_t p1 = pos + ((int32_t)OFF3[tbl - 4][w_3di - 1] + 1) * step;
+        uint8_t s1 = (p1 < len && aa[p1] < 20) ? (uint8_t)(s3d[p1] & 0x1Fu) : 20u;
+        uint8_t s2 = (p2 >= 0 && aa[p2] < 20) ? (uint8_t)(s3d[p2] & 0x1Fu) : 20u;
+        e1 = (s1 < 20u) ? (int32_t)s1 : 20;
+        e2 = (s2 < 20u) ? (int32_t)s2 : 20;
+    }
+}
+
+__device__ __forceinline__ int32_t _gpu_resolve_ext_key(
+    int32_t k0, int32_t e1, int32_t e2, int32_t n_base, int32_t alpha,
+    const int32_t* __restrict__ l1_id, int32_t m1,
+    const int32_t* __restrict__ l2_id, int32_t m2
+) {
+    if (k0 < 0 || l1_id == nullptr || m1 <= 0) return k0;
+    const int32_t id1 = l1_id[k0];
+    if (id1 < 0) return k0;
+    const int32_t u = id1 * alpha + e1;
+    if (l2_id != nullptr && m2 > 0) {
+        const int32_t id2 = l2_id[u];
+        if (id2 >= 0) return n_base + m1 * alpha + id2 * alpha + e2;
+    }
+    return n_base + u;
+}
 
 __device__ __forceinline__ uint32_t _f2u_pos(float f) { return (f <= 0.0f) ? 0u : __float_as_uint(f); }
 __device__ __forceinline__ int _score_bucket_log256(float sc) {
@@ -3354,14 +3403,23 @@ __global__ void mark_query_words(
     const int32_t* wq, const int32_t* wo, const int32_t* wl,
     const int64_t* qo, const uint8_t* qa, const uint8_t* qs, const uint8_t* translate,
     int table, int wm, int nm, int w3, int n3, int step,
-    const uint8_t* excluded, uint32_t* image
+    const uint8_t* excluded, uint32_t* image,
+    const int32_t* l1_id = nullptr, int32_t m1 = 0,
+    const int32_t* l2_id = nullptr, int32_t m2 = 0
 ) {
     const int i = blockIdx.x;
     const int64_t start = qo[wq[i]] + wo[i];
-    const int length = wl[i], width = table < 4 ? nm : n3;
+    const int length = wl[i], n_base = table < 4 ? nm : n3;
+    const int alpha = table < 4 ? 12 : 21;
+    const int width = n_base + (m1 > 0 ? m1 * alpha : 0) + (m2 > 0 ? m2 * alpha : 0);
     for (int64_t p = threadIdx.x; p < length; p += blockDim.x) {
         int k = _compute_seed_key(table, int(p), length, step, qa + start, qs + start,
                                   translate, wm, nm, w3, n3);
+        if (k >= 0 && l1_id != nullptr && m1 > 0 && l1_id[k] >= 0) {
+            int32_t e1, e2;
+            _gpu_ext_flank_syms(table, int(p), length, step, qa + start, qs + start, translate, wm, w3, e1, e2);
+            k = _gpu_resolve_ext_key(k, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2);
+        }
         if (unsigned(k) < unsigned(width) && !excluded[k]) {
             const uint32_t word = uint32_t(k) >> 5;
             const uint32_t bit = uint32_t(1) << (k & 31);
@@ -3461,22 +3519,31 @@ __global__ void mark_query_words_prof(
     int table, int wm, int nm, int w3, int n3, int step,
     const uint8_t* excluded, uint32_t* image,
     const int8_t* __restrict__ qprof_f, const float* __restrict__ qbi_f,
-    int32_t max_nb_drop, float min_nb_info, int32_t nb_only
+    int32_t max_nb_drop, float min_nb_info, int32_t nb_only,
+    const int32_t* l1_id = nullptr, int32_t m1 = 0,
+    const int32_t* l2_id = nullptr, int32_t m2 = 0
 ) {
     if (nb_only && table < 4) return;
     const int i = blockIdx.x;
     const int64_t start = qo[wq[i]] + wo[i];
-    const int length = wl[i], width = table < 4 ? nm : n3;
+    const int length = wl[i], n_base = table < 4 ? nm : n3;
+    const int alpha = table < 4 ? 12 : 21;
+    const int width = n_base + (m1 > 0 ? m1 * alpha : 0) + (m2 > 0 ? m2 * alpha : 0);
     const uint32_t words = (uint32_t(width) + 31u) >> 5;
-    auto mark_one = [&](int k) {
-        if (unsigned(k) < unsigned(width) && !excluded[k]) {
-            const uint32_t word = uint32_t(k) >> 5;
-            const uint32_t bit = uint32_t(1) << (k & 31);
-            const uint32_t prior = atomicOr(image + word, bit);
-            if (!(prior & bit)) atomicAdd(image + words + 1 + word, 1u);
-        }
-    };
     for (int64_t p = threadIdx.x; p < length; p += blockDim.x) {
+        auto mark_one = [&](int k) {
+            if (k >= 0 && l1_id != nullptr && m1 > 0 && l1_id[k] >= 0) {
+                int32_t e1, e2;
+                _gpu_ext_flank_syms(table, int(p), length, step, qa + start, qs_f + start, translate, wm, w3, e1, e2);
+                k = _gpu_resolve_ext_key(k, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2);
+            }
+            if (unsigned(k) < unsigned(width) && !excluded[k]) {
+                const uint32_t word = uint32_t(k) >> 5;
+                const uint32_t bit = uint32_t(1) << (k & 31);
+                const uint32_t prior = atomicOr(image + word, bit);
+                if (!(prior & bit)) atomicAdd(image + words + 1 + word, 1u);
+            }
+        };
         int key0 = _compute_seed_key(table, int(p), length, step, qa + start, qs_f + start,
                                      translate, wm, nm, w3, n3);
         if (!nb_only) mark_one(key0);
@@ -3487,17 +3554,46 @@ __global__ void mark_query_words_prof(
     }
 }
 
+extern "C" int parallax_cuda_mark_query_ranks_ext(
+    int windows, const int32_t* wq, const int32_t* wo, const int32_t* wl,
+    const int64_t* qo, const uint8_t* qa, const uint8_t* qs, const uint8_t* translate,
+    int table, int wm, int nm, int w3, int n3, int step,
+    const uint8_t* excluded, uint32_t* image, cudaStream_t stream,
+    const int32_t* l1_id, int32_t m1, const int32_t* l2_id, int32_t m2
+) {
+    if (!windows) return 0;
+    if (windows < 0 || unsigned(table) >= 6 || !image || !excluded || (step != 1 && step != 3))
+        return int(cudaErrorInvalidValue);
+    mark_query_words<<<windows, 128, 0, stream>>>(
+        wq, wo, wl, qo, qa, qs, translate, table, wm, nm, w3, n3, step, excluded, image, l1_id, m1, l2_id, m2);
+    return int(cudaGetLastError());
+}
+
 extern "C" int parallax_cuda_mark_query_ranks(
     int windows, const int32_t* wq, const int32_t* wo, const int32_t* wl,
     const int64_t* qo, const uint8_t* qa, const uint8_t* qs, const uint8_t* translate,
     int table, int wm, int nm, int w3, int n3, int step,
     const uint8_t* excluded, uint32_t* image, cudaStream_t stream
 ) {
+    return parallax_cuda_mark_query_ranks_ext(
+        windows, wq, wo, wl, qo, qa, qs, translate, table, wm, nm, w3, n3, step, excluded, image, stream,
+        nullptr, 0, nullptr, 0);
+}
+
+extern "C" int parallax_cuda_mark_query_ranks_prof_ext(
+    int windows, const int32_t* wq, const int32_t* wo, const int32_t* wl,
+    const int64_t* qo, const uint8_t* qa, const uint8_t* qs, const uint8_t* translate,
+    int table, int wm, int nm, int w3, int n3, int step,
+    const uint8_t* excluded, uint32_t* image, cudaStream_t stream,
+    const int8_t* qprof, const float* qbi, int32_t max_nb_drop, float min_nb_info, int32_t nb_only,
+    const int32_t* l1_id, int32_t m1, const int32_t* l2_id, int32_t m2
+) {
     if (!windows) return 0;
     if (windows < 0 || unsigned(table) >= 6 || !image || !excluded || (step != 1 && step != 3))
         return int(cudaErrorInvalidValue);
-    mark_query_words<<<windows, 128, 0, stream>>>(wq, wo, wl, qo, qa, qs, translate,
-                                                table, wm, nm, w3, n3, step, excluded, image);
+    mark_query_words_prof<<<windows, 128, 0, stream>>>(
+        wq, wo, wl, qo, qa, qs, translate, table, wm, nm, w3, n3, step, excluded, image,
+        qprof, qbi, max_nb_drop, min_nb_info, nb_only, l1_id, m1, l2_id, m2);
     return int(cudaGetLastError());
 }
 
@@ -3508,13 +3604,9 @@ extern "C" int parallax_cuda_mark_query_ranks_prof(
     const uint8_t* excluded, uint32_t* image, cudaStream_t stream,
     const int8_t* qprof, const float* qbi, int32_t max_nb_drop, float min_nb_info, int32_t nb_only
 ) {
-    if (!windows) return 0;
-    if (windows < 0 || unsigned(table) >= 6 || !image || !excluded || (step != 1 && step != 3))
-        return int(cudaErrorInvalidValue);
-    mark_query_words_prof<<<windows, 128, 0, stream>>>(
-        wq, wo, wl, qo, qa, qs, translate, table, wm, nm, w3, n3, step, excluded, image,
-        qprof, qbi, max_nb_drop, min_nb_info, nb_only);
-    return int(cudaGetLastError());
+    return parallax_cuda_mark_query_ranks_prof_ext(
+        windows, wq, wo, wl, qo, qa, qs, translate, table, wm, nm, w3, n3, step, excluded, image, stream,
+        qprof, qbi, max_nb_drop, min_nb_info, nb_only, nullptr, 0, nullptr, 0);
 }
 
 __device__ __forceinline__ int32_t visible_rank(const uint32_t* image, int width, int key) {
@@ -3596,6 +3688,53 @@ extern "C" int parallax_cuda_inv_df_thr(
     return (int)cudaGetLastError();
 }
 
+__global__ void count_ext_seed_level_kernel(
+    const int64_t* __restrict__ offsets, const uint8_t* __restrict__ aa,
+    const uint8_t* __restrict__ s3d, const uint8_t* __restrict__ aa2m11,
+    int32_t tbl, int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
+    const int32_t* __restrict__ l1_id, int32_t m1,
+    const int32_t* __restrict__ l2_id, int32_t m2, int32_t level,
+    uint32_t* __restrict__ counts_out
+) {
+    const int32_t ti = blockIdx.x;
+    const int64_t start = offsets[ti];
+    const int32_t len = (int32_t)(offsets[ti + 1] - start);
+    const int32_t n_base = (tbl < 4) ? n_m11 : n_3di;
+    const int32_t alpha = (tbl < 4) ? 12 : 21;
+    (void)m1; (void)m2;
+    for (int64_t pos = (int64_t)threadIdx.x * stride; pos < len; pos += (int64_t)blockDim.x * stride) {
+        int32_t k0 = _compute_seed_key(tbl, (int32_t)pos, len, 1, aa + start, s3d + start,
+                                       aa2m11, w_m11, n_m11, w_3di, n_3di);
+        if ((uint32_t)k0 >= (uint32_t)n_base) continue;
+        int32_t id1 = l1_id[k0];
+        if (id1 < 0) continue;
+        int32_t e1, e2;
+        _gpu_ext_flank_syms(tbl, (int32_t)pos, len, 1, aa + start, s3d + start, aa2m11, w_m11, w_3di, e1, e2);
+        int32_t u = id1 * alpha + e1;
+        if (level == 1) {
+            atomicAdd(counts_out + u, 1u);
+        } else if (l2_id != nullptr) {
+            int32_t id2 = l2_id[u];
+            if (id2 >= 0) atomicAdd(counts_out + id2 * alpha + e2, 1u);
+        }
+    }
+}
+
+extern "C" int parallax_cuda_count_ext_seed_level(
+    int32_t n_targets, const int64_t* offsets, const uint8_t* aa,
+    const uint8_t* s3d, const uint8_t* aa2m11,
+    int32_t table, int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
+    const int32_t* l1_id, int32_t m1, const int32_t* l2_id, int32_t m2, int32_t level,
+    uint32_t* counts_out, cudaStream_t stream
+) {
+    if (n_targets <= 0 || m1 <= 0 || !l1_id || !counts_out) return 0;
+    if (stride <= 0 || (unsigned)table >= 6u) return (int)cudaErrorInvalidValue;
+    count_ext_seed_level_kernel<<<n_targets, 128, 0, stream>>>(
+        offsets, aa, s3d, aa2m11, table, w_m11, n_m11, w_3di, n_3di, stride,
+        l1_id, m1, l2_id, m2, level, counts_out);
+    return (int)cudaGetLastError();
+}
+
 template <int TABLE, bool FILL>
 __global__ void build_seed_table_kernel(
     const int64_t* __restrict__ offsets, const uint8_t* __restrict__ aa,
@@ -3604,12 +3743,16 @@ __global__ void build_seed_table_kernel(
     uint32_t* __restrict__ cursor, const int64_t* __restrict__ ind,
     uint32_t* __restrict__ pt, uint4* __restrict__ pages, int page_bits,
     const uint32_t* __restrict__ image,
-    const uint64_t* __restrict__ seq_hash, const uint32_t* __restrict__ key_thr
+    const uint64_t* __restrict__ seq_hash, const uint32_t* __restrict__ key_thr,
+    const int32_t* __restrict__ l1_id, int32_t m1,
+    const int32_t* __restrict__ l2_id, int32_t m2
 ) {
     const int32_t ti = blockIdx.x;
     const int64_t start = offsets[ti];
     const int32_t len = (int32_t)(offsets[ti + 1] - start);
-    const int32_t n_keys = TABLE < 4 ? n_m11 : n_3di;
+    const int32_t n_base = TABLE < 4 ? n_m11 : n_3di;
+    const int32_t alpha = TABLE < 4 ? 12 : 21;
+    const int32_t n_keys = n_base + (m1 > 0 ? m1 * alpha : 0) + (m2 > 0 ? m2 * alpha : 0);
     const uint32_t page0 = (uint32_t)ti + ((uint32_t)start >> page_bits);
     const uint64_t sh = (seq_hash != nullptr) ? seq_hash[ti] : 0ULL;
     if constexpr (TABLE == 0 && !FILL) {
@@ -3622,6 +3765,12 @@ __global__ void build_seed_table_kernel(
     for (int64_t pos = (int64_t)threadIdx.x * stride; pos < len; pos += (int64_t)blockDim.x * stride) {
         int32_t orig_key = _compute_seed_key(TABLE, (int32_t)pos, len, 1, aa + start, s3d + start,
                                                aa2m11, w_m11, n_m11, w_3di, n_3di);
+        if ((uint32_t)orig_key >= (uint32_t)n_base) continue;
+        if (l1_id != nullptr && m1 > 0 && l1_id[orig_key] >= 0) {
+            int32_t e1, e2;
+            _gpu_ext_flank_syms(TABLE, (int32_t)pos, len, 1, aa + start, s3d + start, aa2m11, w_m11, w_3di, e1, e2);
+            orig_key = _gpu_resolve_ext_key(orig_key, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2);
+        }
         if ((uint32_t)orig_key >= (uint32_t)n_keys) continue;
         if (key_thr != nullptr) {
             uint32_t thr = key_thr[orig_key];
@@ -3645,17 +3794,18 @@ __global__ void build_seed_table_kernel(
     }
 }
 
-extern "C" int parallax_cuda_build_seed_table_thinned(
+extern "C" int parallax_cuda_build_seed_table_ext(
     int32_t n_targets, const int64_t* offsets, const uint8_t* aa,
     const uint8_t* s3d, const uint8_t* aa2m11,
     int32_t table, int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
     uint32_t* cursor, const int64_t* ind, uint32_t* pt, uint4* pages, int32_t page_bits,
-    const uint32_t* image, const uint64_t* seq_hash, const uint32_t* key_thr, cudaStream_t stream
+    const uint32_t* image, const uint64_t* seq_hash, const uint32_t* key_thr,
+    const int32_t* l1_id, int32_t m1, const int32_t* l2_id, int32_t m2, cudaStream_t stream
 ) {
     if (n_targets == 0) return 0;
     if (stride <= 0 || n_targets < 0 || (ind && !pt) || !pages || page_bits < 0 || page_bits > 31) return (int)cudaErrorInvalidValue;
 #define BUILD(T, FILL) build_seed_table_kernel<T, FILL><<<n_targets, 128, 0, stream>>>( \
-    offsets, aa, s3d, aa2m11, w_m11, n_m11, w_3di, n_3di, stride, cursor, ind, pt, pages, page_bits, image, seq_hash, key_thr)
+    offsets, aa, s3d, aa2m11, w_m11, n_m11, w_3di, n_3di, stride, cursor, ind, pt, pages, page_bits, image, seq_hash, key_thr, l1_id, m1, l2_id, m2)
 #define TABLE_CASE(T) case T: if (ind) { BUILD(T, true); } else { BUILD(T, false); } break
     switch (table) {
         TABLE_CASE(0); TABLE_CASE(1); TABLE_CASE(2); TABLE_CASE(3); TABLE_CASE(4); TABLE_CASE(5);
@@ -3664,6 +3814,18 @@ extern "C" int parallax_cuda_build_seed_table_thinned(
 #undef TABLE_CASE
 #undef BUILD
     return (int)cudaGetLastError();
+}
+
+extern "C" int parallax_cuda_build_seed_table_thinned(
+    int32_t n_targets, const int64_t* offsets, const uint8_t* aa,
+    const uint8_t* s3d, const uint8_t* aa2m11,
+    int32_t table, int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t stride,
+    uint32_t* cursor, const int64_t* ind, uint32_t* pt, uint4* pages, int32_t page_bits,
+    const uint32_t* image, const uint64_t* seq_hash, const uint32_t* key_thr, cudaStream_t stream
+) {
+    return parallax_cuda_build_seed_table_ext(
+        n_targets, offsets, aa, s3d, aa2m11, table, w_m11, n_m11, w_3di, n_3di, stride,
+        cursor, ind, pt, pages, page_bits, image, seq_hash, key_thr, nullptr, 0, nullptr, 0, stream);
 }
 
 extern "C" int parallax_cuda_build_seed_table_ranked(
@@ -3729,10 +3891,19 @@ __global__ void pref_prep_tasks_kernel(
         if (tbl < 4 && !use_aa) continue;
         if (tbl >= 4 && !use_3di) continue;
         const int64_t* indp = tp.ind[tbl];
-        const int32_t n_keys_tbl = (tbl < 4) ? n_m11 : n_3di;
+        const int32_t n_base_tbl = (tbl < 4) ? n_m11 : n_3di;
+        const int32_t alpha_tbl = (tbl < 4) ? 12 : 21;
+        const int32_t m1_tbl = tp.m1[tbl], m2_tbl = tp.m2[tbl];
+        const int32_t n_keys_tbl = n_base_tbl + (m1_tbl > 0 ? m1_tbl * alpha_tbl : 0) + (m2_tbl > 0 ? m2_tbl * alpha_tbl : 0);
         if (nb_only && tbl < 4) continue;
         auto emit_one_key = [&](int32_t k_em, int32_t pos_em, uint8_t tbl_tag) {
-            if ((uint32_t)k_em < (uint32_t)n_keys_tbl) {
+            if ((uint32_t)k_em < (uint32_t)n_base_tbl) {
+                if (tp.l1[tbl] != nullptr && m1_tbl > 0 && tp.l1[tbl][k_em] >= 0) {
+                    int32_t e1, e2;
+                    _gpu_ext_flank_syms(tbl, pos_em, q_len, q_step, qa, q3, sh_m11, w_m11, w_3di, e1, e2);
+                    k_em = _gpu_resolve_ext_key(k_em, e1, e2, n_base_tbl, alpha_tbl, tp.l1[tbl], m1_tbl, tp.l2[tbl], m2_tbl);
+                }
+                if ((uint32_t)k_em >= (uint32_t)n_keys_tbl) return;
                 if (tp.ranked) {
                     k_em = visible_rank(tp.pp[tbl], n_keys_tbl, k_em);
                     if (k_em < 0) return;
@@ -5085,7 +5256,7 @@ int parallax_cuda_fsw3_traceback(
         go, ge, fs, stop_pen, use_jnt, q_stride, qprof, out_tb, nullptr, nullptr, 0, 0, nullptr, nullptr);
 }
 
-int parallax_cuda_prefilter_prof(
+int parallax_cuda_prefilter_prof_ext(
     int32_t W,
     const int32_t* wq, const int32_t* wo, const int32_t* wl,
     const int64_t* qo, const uint8_t* qa, const uint8_t* q3, const float* qal, const float* qbi,
@@ -5104,7 +5275,9 @@ int parallax_cuda_prefilter_prof(
     int32_t* g_hist, int32_t* g_nfin, int32_t* g_fin_tid, float* g_fin_sc, int32_t* d_overflow,
     uint64_t* s_b1, uint32_t* s_b2, int32_t* cand_t, float* cand_s,
     const uint4* pages, int32_t page_bits, cudaStream_t stream, float* replay, int32_t replay_tiles,
-    const int8_t* qprof, int32_t max_nb_drop, float min_nb_info, int32_t nb_only
+    const int8_t* qprof, int32_t max_nb_drop, float min_nb_info, int32_t nb_only,
+    const int32_t* const* ext_l1, const int32_t* ext_m1,
+    const int32_t* const* ext_l2, const int32_t* ext_m2
 ) {
     if (W <= 0 || n_targets <= 0 || top_k_out <= 0) return 0;
     const int32_t q_step = (q_stride == 1) ? 1 : 3;
@@ -5118,6 +5291,12 @@ int parallax_cuda_prefilter_prof(
     tp.ind[3]=m6b_i; tp.pt[3]=m6b_t; tp.pp[3]=m6b_p;
     tp.ind[4]=d5_i;  tp.pt[4]=d5_t;  tp.pp[4]=d5_p;
     tp.ind[5]=d5s_i; tp.pt[5]=d5s_t; tp.pp[5]=d5s_p;
+    for (int t = 0; t < 6; ++t) {
+        tp.l1[t] = (ext_l1 != nullptr) ? ext_l1[t] : nullptr;
+        tp.m1[t] = (ext_m1 != nullptr) ? ext_m1[t] : 0;
+        tp.l2[t] = (ext_l2 != nullptr) ? ext_l2[t] : nullptr;
+        tp.m2[t] = (ext_m2 != nullptr) ? ext_m2[t] : 0;
+    }
 
     cudaMemsetAsync(d_overflow, 0, sizeof(int32_t), stream);
     uint4* condensed=nullptr;
@@ -5181,6 +5360,37 @@ int parallax_cuda_prefilter_prof(
     err = cudaStreamSynchronize(stream);
     if (err != cudaSuccess) return (int)err;
     return (h_ovf > 0) ? -h_ovf : 0;
+}
+
+int parallax_cuda_prefilter_prof(
+    int32_t W,
+    const int32_t* wq, const int32_t* wo, const int32_t* wl,
+    const int64_t* qo, const uint8_t* qa, const uint8_t* q3, const float* qal, const float* qbi,
+    const int64_t* to, const uint32_t* tp32, int32_t has_tbias, const uint8_t* aa2m11,
+    const int64_t* m6_i,  const uint32_t* m6_t,  const uint32_t* m6_p,
+    const int64_t* m6s_i, const uint32_t* m6s_t, const uint32_t* m6s_p,
+    const int64_t* m6a_i, const uint32_t* m6a_t, const uint32_t* m6a_p,
+    const int64_t* m6b_i, const uint32_t* m6b_t, const uint32_t* m6b_p,
+    const int64_t* d5_i,  const uint32_t* d5_t,  const uint32_t* d5_p,
+    const int64_t* d5s_i, const uint32_t* d5s_t, const uint32_t* d5s_p,
+    int32_t n_targets, int32_t top_k_out, int32_t max_df, float min_u_score,
+    int32_t use_aa, int32_t use_3di,
+    int32_t w_m11, int32_t n_m11, int32_t w_3di, int32_t n_3di, int32_t q_stride,
+    int32_t s_win, int32_t g_ctas, int32_t g_tk, int32_t max_tpw, int32_t max_fin,
+    void* tasks_buf, int32_t* n_tasks, int32_t* cursors,
+    int32_t* g_hist, int32_t* g_nfin, int32_t* g_fin_tid, float* g_fin_sc, int32_t* d_overflow,
+    uint64_t* s_b1, uint32_t* s_b2, int32_t* cand_t, float* cand_s,
+    const uint4* pages, int32_t page_bits, cudaStream_t stream, float* replay, int32_t replay_tiles,
+    const int8_t* qprof, int32_t max_nb_drop, float min_nb_info, int32_t nb_only
+) {
+    return parallax_cuda_prefilter_prof_ext(
+        W, wq, wo, wl, qo, qa, q3, qal, qbi, to, tp32, has_tbias, aa2m11,
+        m6_i, m6_t, m6_p, m6s_i, m6s_t, m6s_p, m6a_i, m6a_t, m6a_p, m6b_i, m6b_t, m6b_p,
+        d5_i, d5_t, d5_p, d5s_i, d5s_t, d5s_p, n_targets, top_k_out, max_df, min_u_score,
+        use_aa, use_3di, w_m11, n_m11, w_3di, n_3di, q_stride, s_win, g_ctas, g_tk, max_tpw, max_fin,
+        tasks_buf, n_tasks, cursors, g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow,
+        s_b1, s_b2, cand_t, cand_s, pages, page_bits, stream, replay, replay_tiles,
+        qprof, max_nb_drop, min_nb_info, nb_only, nullptr, nullptr, nullptr, nullptr);
 }
 
 int parallax_cuda_prefilter_cache(
@@ -5271,7 +5481,7 @@ int parallax_cuda_prefilter_unified(
         g_hist, g_nfin, g_fin_tid, g_fin_sc, d_overflow, s_b1, s_b2, cand_t, cand_s, nullptr, 0, 0);
 }
 
-int32_t parallax_native_abi_version() { return 26; }
+int32_t parallax_native_abi_version() { return 27; }
 
 } // extern "C"
 

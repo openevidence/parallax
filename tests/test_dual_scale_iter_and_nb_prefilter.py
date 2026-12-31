@@ -23,8 +23,8 @@ from parallax.tables import (
 
 def test_ka_unit_root_conservation_and_derived_shannon_neighborhood_parameters():
     """Verify LAM_3DI_KA_ROOT solves exp(lam0 * M) @ pi0 == 1 and conserves KA null expectation for arbitrary soft-c256 mixtures."""
-    assert NATIVE_ABI_VERSION == 26
-    assert ha.ARRAYS_ABI_VERSION == 12
+    assert NATIVE_ABI_VERSION == 27
+    assert ha.ARRAYS_ABI_VERSION == 13
     pi0, _, _ = dp.derive_3di_ka_equilibrium(MAT3DI_NATS)
     row_sums = EXP_KA_MAT3DI_NATS @ pi0
     np.testing.assert_allclose(row_sums, np.ones(20), rtol=0.0, atol=1e-11)

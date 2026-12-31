@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sys
+import zlib
 from pathlib import Path
 from typing import Iterable, Iterator
 
@@ -468,7 +469,7 @@ def iter_sequences_with_titles_strict(path: str | Path) -> Iterator[tuple[str, s
                 if s:
                     first_line = s
                     break
-        except (UnicodeDecodeError, OSError, EOFError, gzip.BadGzipFile) as exc:
+        except (UnicodeDecodeError, OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
             raise InputFormatError(f"Input {path} is not valid UTF-8/gzip FASTA/FASTQ: {exc}") from exc
 
         if not first_line:
@@ -493,7 +494,7 @@ def iter_sequences_with_titles_strict(path: str | Path) -> Iterator[tuple[str, s
                         buf = []
                     else:
                         buf.append(strip_sequence_whitespace(s))
-            except (UnicodeDecodeError, OSError, EOFError, gzip.BadGzipFile) as exc:
+            except (UnicodeDecodeError, OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
                 raise InputFormatError(f"Corrupt FASTA input in {path}: {exc}") from exc
             yield name, "".join(buf), title
         elif first_line.startswith("@"):
@@ -543,7 +544,7 @@ def iter_sequences_with_titles_strict(path: str | Path) -> Iterator[tuple[str, s
                     cur_hdr = nxt
             except InputFormatError:
                 raise
-            except (UnicodeDecodeError, OSError, EOFError, gzip.BadGzipFile) as exc:
+            except (UnicodeDecodeError, OSError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
                 raise InputFormatError(f"Corrupt FASTQ input in {path}: {exc}") from exc
         else:
             raise InputFormatError(
@@ -590,23 +591,45 @@ def build_protein_a3m_block(qseqid: str, qseq: str, hits: list[dict]) -> str:
         return ""
     lines = [f">{sanitize_tsv_text(qseqid)}", master]
     for h in hits:
-        qaln = str(h.get("qaln", ""))
-        taln = str(h.get("taln", ""))
-        if not qaln or len(qaln) != len(taln):
-            continue
-        qs_1b = max(1, min(qlen, int(h["qstart"])))
-        out: list[str] = ["-" * (qs_1b - 1)]
-        col = qs_1b - 1
-        for qc, tc in zip(qaln, taln):
-            if qc == "-":
-                if tc != "-":
-                    out.append(_sanitize_a3m_ins_char(tc))
-            else:
-                if col < qlen:
-                    out.append("-" if tc == "-" else _sanitize_a3m_match_char(tc))
-                    col += 1
-        if col < qlen:
-            out.append("-" * (qlen - col))
+        p_frags = h.get("_prot_frags")
+        if p_frags:
+            out: list[str] = []
+            col = 0
+            for frag_q0, qa_f, ta_f in p_frags:
+                if not qa_f or len(qa_f) != len(ta_f):
+                    continue
+                target_col = max(col, min(qlen, int(frag_q0)))
+                if target_col > col:
+                    out.append("-" * (target_col - col))
+                    col = target_col
+                for qc, tc in zip(qa_f, ta_f):
+                    if qc == "-":
+                        if tc != "-":
+                            out.append(_sanitize_a3m_ins_char(tc))
+                    else:
+                        if col < qlen:
+                            out.append("-" if tc == "-" else _sanitize_a3m_match_char(tc))
+                            col += 1
+            if col < qlen:
+                out.append("-" * (qlen - col))
+        else:
+            qaln = str(h.get("qaln", ""))
+            taln = str(h.get("taln", ""))
+            if not qaln or len(qaln) != len(taln):
+                continue
+            qs_1b = max(1, min(qlen, int(h["qstart"])))
+            out = ["-" * (qs_1b - 1)]
+            col = qs_1b - 1
+            for qc, tc in zip(qaln, taln):
+                if qc == "-":
+                    if tc != "-":
+                        out.append(_sanitize_a3m_ins_char(tc))
+                else:
+                    if col < qlen:
+                        out.append("-" if tc == "-" else _sanitize_a3m_match_char(tc))
+                        col += 1
+            if col < qlen:
+                out.append("-" * (qlen - col))
         sid = sanitize_tsv_text(str(h.get("sseqid", "")))
         ev = float(h["evalue"])
         bs = float(h["bitscore"])
@@ -706,8 +729,117 @@ def build_blastx_a3m_blocks(
         for loc_idx, (loc_lo, loc_hi, grp) in enumerate(loci):
             # Canonical phase from the strongest hit in this locus
             grp_sorted = sorted(grp, key=lambda x: (float(x[2]["evalue"]), -float(x[2]["bitscore"]), str(x[2].get("sseqid", ""))))
+            has_spliced_a3m = any(h_it[2].get("_exon_alns") for h_it in grp_sorted)
             top_s0 = grp_sorted[0][0]
             ph0 = top_s0 % 3
+            fr_signed = (ph0 + 1) if strand == 0 else -(ph0 + 1)
+            loc_tag = f"{sanitize_tsv_text(qseqid)}_f{fr_signed:+d}" if len(loci) == 1 else f"{sanitize_tsv_text(qseqid)}_f{fr_signed:+d}_loc{loc_idx + 1}"
+
+            if has_spliced_a3m:
+                # Build exon-only master strictly from coding exon intervals (NEVER translating raw introns!):
+                # 1. Collect spliced exon intervals first (carrying hit rank so top-scoring hit sets phase!).
+                # 2. Only include unspliced hit intervals that do NOT bridge across an existing spliced intron gap.
+                sp_ivs: list[tuple[int, int, int, int]] = []
+                unsp_ivs: list[tuple[int, int, int, int]] = []
+                for h_rank_i, (h_s0_i, h_s1_i, h_i) in enumerate(grp_sorted):
+                    ex_alns_i = h_i.get("_exon_alns")
+                    if ex_alns_i:
+                        for eq0, eq1, _, _, _ in ex_alns_i:
+                            if eq1 > eq0:
+                                sp_ivs.append((int(eq0), int(eq1), int(eq0) % 3, h_rank_i))
+                    else:
+                        unsp_ivs.append((int(h_s0_i), int(h_s1_i) + 1, int(h_s0_i) % 3, h_rank_i))
+                def _merge_ranked_ivs(ivs_in: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+                    ivs_s = sorted(ivs_in, key=lambda x: (x[0], x[1], x[3]))
+                    out_m: list[tuple[int, int, int, int]] = []
+                    for iv_lo, iv_hi, iv_ph, iv_rk in ivs_s:
+                        if not out_m or iv_lo > out_m[-1][1]:
+                            out_m.append((iv_lo, iv_hi, iv_ph, iv_rk))
+                        else:
+                            plo, phi, pph, prk = out_m[-1]
+                            best_ph, best_rk = (iv_ph, iv_rk) if iv_rk < prk else (pph, prk)
+                            out_m[-1] = (plo, max(phi, iv_hi), best_ph, best_rk)
+                    return out_m
+                sp_merged = _merge_ranked_ivs(sp_ivs)
+                intron_gaps = [(sp_merged[k][1], sp_merged[k + 1][0]) for k in range(len(sp_merged) - 1) if sp_merged[k + 1][0] > sp_merged[k][1]]
+                safe_unsp = [
+                    iv for iv in unsp_ivs
+                    if not any(iv[0] < g_lo and iv[1] > g_hi for g_lo, g_hi in intron_gaps)
+                ]
+                merged_ex = [(lo, hi, ph) for lo, hi, ph, _ in _merge_ranked_ivs(sp_ivs + safe_unsp)]
+                master_parts: list[str] = []
+                ex_map: list[tuple[int, int, int, int, int]] = []
+                M = 0
+                for iv_lo, iv_hi, iv_ph in merged_ex:
+                    e_lo = iv_lo - ((iv_lo - iv_ph) % 3)
+                    if e_lo < iv_ph:
+                        e_lo = iv_ph
+                    e_max = min(len(strand_aa) - 1, max(e_lo, iv_hi - 3))
+                    if e_max < e_lo:
+                        continue
+                    part_s = _sanitize_a3m_master(strand_aa[e_lo : e_max + 1 : 3])
+                    if not part_s:
+                        continue
+                    ex_map.append((e_lo, e_max + 3, iv_ph, M, len(part_s)))
+                    master_parts.append(part_s)
+                    M += len(part_s)
+                if M == 0:
+                    continue
+                master = "".join(master_parts)
+                lines = [f">{loc_tag}", master]
+                for h_s0, _h_s1, h in grp_sorted:
+                    segs = h.get("_exon_alns") or [(h_s0, _h_s1 + 1, str(h["qaln"]), str(h["taln"]), h.get("_aln_ops"))]
+                    out_chars: list[str] = []
+                    cur_col = 0
+                    prev_emitted_col = -1
+                    for seg_q0, _seg_q1, qaln, taln, ops in segs:
+                        nt_pos = int(seg_q0)
+                        seen_q = False
+                        ex_idx = 0
+                        for ei_k, (elo_k, ehi_k, _eph_k, _cs_k, _nc_k) in enumerate(ex_map):
+                            if nt_pos < ehi_k:
+                                ex_idx = ei_k
+                                break
+                        for c_i in range(len(qaln)):
+                            qc = qaln[c_i]
+                            tc = taln[c_i]
+                            op = int(ops[c_i]) if (ops is not None and c_i < len(ops)) else (4 if qc == "-" else (5 if tc == "-" else 1))
+                            if qc == "-":
+                                if tc != "-":
+                                    out_chars.append(_sanitize_a3m_ins_char(tc))
+                                continue
+                            if seen_q:
+                                nt_pos += 2 if op == 2 else (4 if op == 3 else 3)
+                            seen_q = True
+                            while ex_idx + 1 < len(ex_map) and nt_pos >= ex_map[ex_idx][1]:
+                                ex_idx += 1
+                            e_lo, _e_hi, _e_ph, col_base, n_ec = ex_map[ex_idx]
+                            rel_c = (nt_pos - e_lo) // 3
+                            if rel_c < 0:
+                                if tc != "-":
+                                    out_chars.append(_sanitize_a3m_ins_char(tc))
+                                continue
+                            col = (col_base + n_ec - 1) if rel_c >= n_ec else (col_base + rel_c)
+                            if col <= prev_emitted_col:
+                                if tc != "-":
+                                    out_chars.append(_sanitize_a3m_ins_char(tc))
+                                continue
+                            if col > cur_col:
+                                out_chars.append("-" * (col - cur_col))
+                                cur_col = col
+                            out_chars.append("-" if tc == "-" else _sanitize_a3m_match_char(tc))
+                            cur_col += 1
+                            prev_emitted_col = col
+                    if cur_col < M:
+                        out_chars.append("-" * (M - cur_col))
+                    sid = sanitize_tsv_text(str(h.get("sseqid", "")))
+                    ev = float(h["evalue"])
+                    bs = float(h["bitscore"])
+                    lines.append(f">{sid}\t{ev:.2e}\t{bs:.1f}")
+                    lines.append("".join(out_chars))
+                blocks.append((loc_tag, "\n".join(lines) + "\n"))
+                continue
+
             span_lo = loc_lo - ((loc_lo - ph0) % 3)
             if span_lo < ph0:
                 span_lo = ph0
@@ -721,8 +853,6 @@ def build_blastx_a3m_blocks(
             if M == 0:
                 continue
 
-            fr_signed = (ph0 + 1) if strand == 0 else -(ph0 + 1)
-            loc_tag = f"{sanitize_tsv_text(qseqid)}_f{fr_signed:+d}" if len(loci) == 1 else f"{sanitize_tsv_text(qseqid)}_f{fr_signed:+d}_loc{loc_idx + 1}"
             lines = [f">{loc_tag}", master]
 
             for h_s0, _h_s1, h in grp_sorted:

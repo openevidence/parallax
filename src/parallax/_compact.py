@@ -1,9 +1,11 @@
 """Columnar storage for per-window hits, with stable reference ordering."""
 from __future__ import annotations
+import math
 from typing import NamedTuple
 from ._host_arrays import target_names, target_titles
 import numpy as np
 
+from ._chaining import _LN2, chain_cross_tile_hsps, erlang_chain_evalue_bits
 from .tables import BLOSUM62_NATS, CALIBRATED_GE, CALIBRATED_GE_J, MAT3DI_NATS
 
 # Exact Gotoh positivity theorem (zero tuning constants): in any single positive-score local alignment
@@ -297,19 +299,320 @@ class Windows(NamedTuple):
     trace: np.ndarray
 
 
+def _strand_base(dna_flat: np.ndarray, dna_start: int, dna_len: int, strand: int, pos: int) -> int:
+    if pos < 0 or pos >= dna_len:
+        return 4
+    if strand == 0:
+        return int(dna_flat[dna_start + pos])
+    b = int(dna_flat[dna_start + dna_len - 1 - pos])
+    return (3 - b) if b < 4 else 4
+
+
+def _splice_dinuc_rank(dna_flat: np.ndarray, dna_start: int, dna_len: int, strand: int, donor: int, acc: int) -> int:
+    """Return 2 for canonical GT..AG, 1 for semi-canonical GC..AG, 0 otherwise."""
+    if donor < 0 or acc > dna_len or acc - donor < 4:
+        return 0
+    d0 = _strand_base(dna_flat, dna_start, dna_len, strand, donor)
+    d1 = _strand_base(dna_flat, dna_start, dna_len, strand, donor + 1)
+    a0 = _strand_base(dna_flat, dna_start, dna_len, strand, acc - 2)
+    a1 = _strand_base(dna_flat, dna_start, dna_len, strand, acc - 1)
+    if a0 == 0 and a1 == 2:  # ..AG
+        if d0 == 2 and d1 == 3:  # GT..AG
+            return 2
+        if d0 == 2 and d1 == 1:  # GC..AG
+            return 1
+    return 0
+
+
+def snap_splice_junction(
+    q1_a: int, t1_a: int, q0_b: int, t0_b: int,
+    dna_flat: np.ndarray | None, dna_start: int, dna_len: int, strand: int,
+) -> tuple[int, int, int, int, int]:
+    """Resolve exon-intron boundary (q1_a, t1_a) -> (q0_b, t0_b) across intron phases 0, 1, 2.
+
+    Snaps to canonical GT..AG (rank 2) or GC..AG (rank 1) splice junctions when present inside
+    local Gotoh boundary overshoot or short boundary gap, trimming any target AA overlap cleanly.
+    Returns (new_q1_a, new_t1_a, new_q0_b, new_t0_b, splice_rank).
+    """
+    ov_t = max(0, int(t1_a) - int(t0_b) + 1)
+    gap_t = max(0, int(t0_b) - int(t1_a) - 1)
+    has_dna = dna_flat is not None and dna_len > 0
+
+    if ov_t > 0:
+        best = None
+        for trim_l in range(ov_t + 1):
+            trim_r = ov_t - trim_l
+            for ph in (0, 1, 2):
+                shift = 0 if ph == 0 else (3 - ph)
+                d = int(q1_a) - 3 * trim_l - shift
+                a = int(q0_b) + 3 * trim_r - shift
+                if a - d < 4:
+                    continue
+                srank = _splice_dinuc_rank(dna_flat, dna_start, dna_len, strand, d, a) if has_dna else 0
+                cand = (srank, -abs(trim_l - trim_r), -ph, d, int(t1_a) - trim_l, a, int(t0_b) + trim_r)
+                if best is None or cand[:3] > best[:3]:
+                    best = cand
+        if best is not None:
+            return best[3], best[4], best[5], best[6], best[0]
+        trim_l = ov_t // 2
+        trim_r = ov_t - trim_l
+        return int(q1_a) - 3 * trim_l, int(t1_a) - trim_l, int(q0_b) + 3 * trim_r, int(t0_b) + trim_r, 0
+
+    if has_dna and gap_t <= 6:
+        best = None
+        for ph in (0, 1, 2):
+            if ph == 0:
+                for ext_l in range(gap_t + 1):
+                    ext_r = gap_t - ext_l
+                    d = int(q1_a) + 3 * ext_l
+                    a = int(q0_b) - 3 * ext_r
+                    if a - d < 4:
+                        continue
+                    srank = _splice_dinuc_rank(dna_flat, dna_start, dna_len, strand, d, a)
+                    if srank > 0:
+                        cand = (srank, -abs(ext_l - ext_r), 0, d, int(t1_a) + ext_l, a, int(t0_b) - ext_r)
+                        if best is None or cand[:3] > best[:3]:
+                            best = cand
+            elif gap_t >= 1:
+                # Split codon consumes ph nt on donor + (3 - ph) nt on acceptor = 1 full codon
+                n_whole = gap_t - 1
+                for ext_l in range(n_whole + 1):
+                    ext_r = n_whole - ext_l
+                    d = int(q1_a) + 3 * ext_l + ph
+                    a = int(q0_b) - 3 * ext_r - (3 - ph)
+                    if a - d < 4:
+                        continue
+                    srank = _splice_dinuc_rank(dna_flat, dna_start, dna_len, strand, d, a)
+                    if srank > 0:
+                        cand = (srank, -abs(ext_l - ext_r), -ph, d, int(t1_a) + ext_l, a, int(t0_b) - ext_r)
+                        if best is None or cand[:3] > best[:3]:
+                            best = cand
+            else:
+                # gap_t == 0, ov_t == 0: either Exon A or Exon B already aligned the split codon (trim 1 codon!)
+                for d, nt1_c, a, nt0_c in (
+                    (int(q1_a) - 3 + ph, int(t1_a) - 1, int(q0_b) - (3 - ph), int(t0_b)),
+                    (int(q1_a) + ph, int(t1_a), int(q0_b) + ph, int(t0_b) + 1),
+                ):
+                    if a - d < 4:
+                        continue
+                    srank = _splice_dinuc_rank(dna_flat, dna_start, dna_len, strand, d, a)
+                    if srank > 0:
+                        cand = (srank, -1, -ph, d, nt1_c, a, nt0_c)
+                        if best is None or cand[:3] > best[:3]:
+                            best = cand
+        if best is not None:
+            return best[3], best[4], best[5], best[6], best[0]
+
+    srank0 = _splice_dinuc_rank(dna_flat, dna_start, dna_len, strand, int(q1_a), int(q0_b)) if has_dna else 0
+    return int(q1_a), int(t1_a), int(q0_b), int(t0_b), srank0
+
+
 class Clusters(NamedTuple):
     winners: np.ndarray
     rank: np.ndarray
     multi: np.ndarray
     start: np.ndarray
     length: np.ndarray
+    spliced: dict[int, list[tuple[int, int, int, bool]]] | None = None
 
 
-def clusters(h, max_targets, rvq_cb=None):
+def _chain_spliced_level2(
+    h,
+    winners: np.ndarray,
+    ranks: np.ndarray,
+    multi: np.ndarray,
+    start: np.ndarray,
+    length: np.ndarray,
+    qdata: dict | None = None,
+) -> Clusters:
+    """Level-2 intron-aware spliced collinear DP chaining across Level-1 exon clusters.
+
+    Runs strictly on (rank, strand) groups with >= 2 Level-1 exon clusters (0.00 ms on
+    single-exon reads). Uses exact Karlin-Altschul logarithmic intron placement entropy
+    log2(4 * (1 + dq) * (1 + |dt|)) plus canonical GT-AG / GC-AG splice preference during
+    DP selection, verified by strictly conservative Erlang sum-statistics.
+    """
+    n_c = len(winners)
+    if n_c <= 1:
+        return Clusters(winners, ranks, multi, start, length, None)
+
+    sides = h.si[winners] & 1
+    # Fast path: if every (rank, side) occurs once, zero multi-exon candidates exist!
+    grp_keys = (ranks.astype(np.int64) << 1) | sides.astype(np.int64)
+    if len(grp_keys) <= 1:
+        return Clusters(winners, ranks, multi, start, length, None)
+    g_ord = np.argsort(grp_keys, kind='stable')
+    gk_s = grp_keys[g_ord]
+    dup_mask = gk_s[1:] == gk_s[:-1]
+    if not np.any(dup_mask):
+        return Clusters(winners, ranks, multi, start, length, None)
+
+    multi_map: dict[int, int] = {int(c_i): int(m_i) for m_i, c_i in enumerate(multi.tolist())}
+    dna_flat = qdata.get("q_dna_flat") if qdata is not None else None
+    dna_offs = qdata.get("q_dna_offsets") if qdata is not None else None
+    q_nt_lens = qdata.get("q_nt_lens") if qdata is not None else None
+
+    g_starts = _starts(gk_s[1:] != gk_s[:-1])
+    g_sizes = np.diff(np.r_[g_starts, n_c])
+
+    out_winners: list[int] = []
+    out_ranks: list[int] = []
+    out_multi: list[int] = []
+    out_start: list[int] = []
+    out_length: list[int] = []
+    spliced_map: dict[int, list[tuple[int, int, int, bool]]] = {}
+
+    for gs, gsz in zip(g_starts.tolist(), g_sizes.tolist()):
+        idxs = g_ord[gs : gs + gsz].tolist()
+        if gsz == 1:
+            ci = idxs[0]
+            new_i = len(out_winners)
+            out_winners.append(int(winners[ci]))
+            out_ranks.append(int(ranks[ci]))
+            if ci in multi_map:
+                mi = multi_map[ci]
+                out_multi.append(new_i)
+                out_start.append(int(start[mi]))
+                out_length.append(int(length[mi]))
+            continue
+
+        # Collect exon geometry for this (rank, strand) group
+        exons = []
+        for ci in idxs:
+            w = int(winners[ci])
+            is_m = ci in multi_map
+            if is_m:
+                mi = multi_map[ci]
+                ex_off = int(start[mi])
+                ex_len = int(length[mi])
+                q_lo = max(ex_off, int(h.off[w]) + int(h.trace[w, 0]))
+                q_hi = min(ex_off + ex_len, int(h.off[w]) + int(h.trace[w, 1]) + 3)
+            else:
+                ex_off = int(h.off[w])
+                ex_len = int(h.span[w])
+                q_lo = ex_off + int(h.trace[w, 0])
+                q_hi = ex_off + int(h.trace[w, 1]) + 3
+            t_lo = int(h.trace[w, 2])
+            t_hi = int(h.trace[w, 3])
+            exons.append((q_lo, q_hi, t_lo, t_hi, float(h.ev[w]), float(h.bits[w]), w, ex_off, ex_len, is_m, ci))
+        exons.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+
+        qi_val = int(h.si[exons[0][6]]) >> 1
+        strand_val = int(h.si[exons[0][6]]) & 1
+        has_dna = (dna_flat is not None and dna_offs is not None and q_nt_lens is not None and qi_val < len(q_nt_lens))
+        d_start = int(dna_offs[qi_val]) if has_dna else 0
+        d_len = int(q_nt_lens[qi_val]) if has_dna else 0
+
+        remaining = list(range(len(exons)))
+        while remaining:
+            m = len(remaining)
+            dp_sc = [exons[remaining[u]][5] for u in range(m)]
+            dp_prev = [-1] * m
+            for v in range(1, m):
+                q0_v, q1_v, t0_v, t1_v, _, b_v = exons[remaining[v]][:6]
+                lq_v = max(1, q1_v - q0_v)
+                lt_v = max(1, t1_v - t0_v + 1)
+                for u in range(v):
+                    q0_u, q1_u, t0_u, t1_u, _, _ = exons[remaining[u]][:6]
+                    if not (q0_v > q0_u and q1_v > q1_u and t0_v > t0_u and t1_v > t1_u):
+                        continue
+                    lq_u = max(1, q1_u - q0_u)
+                    lt_u = max(1, t1_u - t0_u + 1)
+                    ov_q = max(0, q1_u - q0_v)
+                    ov_t = max(0, t1_u - t0_v + 1)
+                    if ov_q >= 0.5 * min(lq_u, lq_v) or ov_t >= 0.5 * min(lt_u, lt_v):
+                        continue
+                    f_v = max(0.0, float(lt_v - ov_t)) / float(lt_v)
+                    if f_v <= 0.0:
+                        continue
+                    dq = max(0, q0_v - q1_u)
+                    dt = t0_v - t1_u - 1
+                    area_uv = 4.0 * float(1 + dq) * float(1 + abs(dt))
+                    gain = f_v * b_v - math.log2(area_uv)
+                    if gain <= 0.0:
+                        continue
+                    # Canonical splice-site tie-breaking preference in DP selection (GT..AG +4 bits,
+                    # GC..AG +2 bits; strictly conservative unbonused Erlang E-value gates final acceptance!)
+                    if has_dna:
+                        _, _, _, _, sr = snap_splice_junction(q1_u, t1_u, q0_v, t0_v, dna_flat, d_start, d_len, strand_val)
+                        if sr == 2:
+                            gain += 4.0
+                        elif sr == 1:
+                            gain += 2.0
+                    cand_sc = dp_sc[u] + gain
+                    if cand_sc > dp_sc[v]:
+                        dp_sc[v] = cand_sc
+                        dp_prev[v] = u
+
+            best_end = max(range(m), key=lambda u: dp_sc[u])
+            chain_loc = []
+            cur = best_end
+            while cur >= 0:
+                chain_loc.append(cur)
+                cur = dp_prev[cur]
+            chain_loc.reverse()
+
+            # Verify strictly conservative Erlang sum-statistics acceptance for multi-exon chains
+            accepted_chain = False
+            if len(chain_loc) >= 2:
+                ev_l, bt_l, ga_l, fr_l = [], [], [], [1.0]
+                for idx_c, loc_u in enumerate(chain_loc):
+                    ex_u = exons[remaining[loc_u]]
+                    ev_l.append(ex_u[4])
+                    bt_l.append(ex_u[5])
+                    if idx_c > 0:
+                        ex_p = exons[remaining[chain_loc[idx_c - 1]]]
+                        lt_v = max(1, ex_u[3] - ex_u[2] + 1)
+                        ov_t = max(0, ex_p[3] - ex_u[2] + 1)
+                        fr_l.append(max(0.0, float(lt_v - ov_t)) / float(lt_v))
+                        dq = max(0, ex_u[0] - ex_p[1])
+                        dt = ex_u[2] - ex_p[3] - 1
+                        ga_l.append(4.0 * float(1 + dq) * float(1 + abs(dt)))
+                _, _, improved = erlang_chain_evalue_bits(ev_l, bt_l, ga_l, fr_l)
+                accepted_chain = improved
+
+            if accepted_chain:
+                chain_exons = [exons[remaining[loc_u]] for loc_u in chain_loc]
+                # Choose best-scoring exon's window row as canonical winner handle
+                best_ex = min(chain_exons, key=lambda x: (x[4], -x[5], x[0]))
+                new_i = len(out_winners)
+                out_winners.append(best_ex[6])
+                out_ranks.append(int(ranks[best_ex[10]]))
+                spliced_map[new_i] = [(ex_u[6], ex_u[7], ex_u[8], ex_u[9]) for ex_u in chain_exons]
+                used = set(chain_loc)
+                remaining = [remaining[u] for u in range(m) if u not in used]
+            else:
+                # Emit the single best remaining exon unchanged
+                ex_u = exons[remaining[best_end]]
+                ci = ex_u[10]
+                new_i = len(out_winners)
+                out_winners.append(ex_u[6])
+                out_ranks.append(int(ranks[ci]))
+                if ci in multi_map:
+                    mi = multi_map[ci]
+                    out_multi.append(new_i)
+                    out_start.append(int(start[mi]))
+                    out_length.append(int(length[mi]))
+                remaining.pop(best_end)
+
+    return Clusters(
+        np.asarray(out_winners, dtype=np.int64),
+        np.asarray(out_ranks, dtype=np.int64),
+        np.asarray(out_multi, dtype=np.int64),
+        np.asarray(out_start, dtype=np.int32),
+        np.asarray(out_length, dtype=np.int32),
+        spliced_map if spliced_map else None,
+    )
+
+
+def clusters(h, max_targets, rvq_cb=None, qdata=None):
     from ._host_arrays import cluster_windows
-    result = cluster_windows(h, max_targets, gotoh_nt_per_target_aa(rvq_cb))
+    nt_per_aa = gotoh_nt_per_target_aa(rvq_cb)
+    result = cluster_windows(h, max_targets, nt_per_aa)
     if result is not None:
-        return Clusters(*result) if len(result[0]) else None
+        if not len(result[0]):
+            return None
+        return _chain_spliced_level2(h, *result, qdata=qdata)
     # Incoming windows are in stable ascending (query, E, -bits) order. A target's
     # first positive-length window sets its rank, including ties at the retention cut.
     valid = np.flatnonzero(h.trace[:, 4] > 0)
@@ -334,17 +637,22 @@ def clusters(h, max_targets, rvq_cb=None):
     side = h.si[r] & 1
     order = np.lexsort((hi, lo, side, rank))
     r, rank, lo, hi, side = (v[order] for v in (r, rank, lo, hi, side))
-    # The adjacency rule is unchanged. Span depends on the start of the *current*
-    # chain, so evaluate that part recurrently only within adjacent runs.
+    # Level-1 intra-exon unspliced Gotoh clustering (zero hardcoded 360-nt cap):
     dq = lo[1:] - hi[:-1]
     ds = h.trace[r[1:], 2].astype(np.int64) - h.trace[r[:-1], 3]
+    prev_aa = np.maximum(1, (hi[:-1] - lo[:-1]) // 3)
+    ds_pos = np.maximum(1, ds)
+    ov_same_exon = (dq < 0) & (ds <= prev_aa)
+    gap_same_exon = (
+        (dq >= 0) & (ds >= 0)
+        & (dq <= (nt_per_aa * ds_pos.astype(np.float64)).astype(np.int64))
+        & (np.abs(dq / 3.0 - ds.astype(np.float64)) <= ds_pos.astype(np.float64))
+    )
     join = ((rank[1:] == rank[:-1]) & (side[1:] == side[:-1]) &
             (hi[1:] > hi[:-1]) & (h.trace[r[1:], 3] >= h.trace[r[:-1], 3]) &
-            (((dq <= 360) & (ds >= -60) & (np.abs(dq / 3.0 - ds) <= 120.0)) |
-             ((dq < 0) & (ds <= 60))))
+            (ov_same_exon | gap_same_exon))
     t_lo = h.trace[r, 2].astype(np.int64)
     t_hi = h.trace[r, 3].astype(np.int64)
-    nt_per_aa = gotoh_nt_per_target_aa(rvq_cb)
     anchor = previous = -1
     t_min = 0
     for i in np.flatnonzero(join).tolist():
@@ -372,7 +680,7 @@ def clusters(h, max_targets, rvq_cb=None):
     offsets = h.off[r]
     lo_span = np.minimum.reduceat(offsets, starts)[multi]
     hi_span = np.maximum.reduceat(offsets + h.span[r], starts)[multi]
-    return Clusters(winners, rank[starts], multi, lo_span, hi_span - lo_span)
+    return _chain_spliced_level2(h, winners, rank[starts], multi, lo_span, hi_span - lo_span, qdata=qdata)
 
 
 def select_hsps(h, c, trace, offset, max_hsps, q_lengths):
@@ -413,7 +721,7 @@ def select_hsps(h, c, trace, offset, max_hsps, q_lengths):
     return order[keep]
 
 
-def rows(h, c, trace, offset, selected, qdata):
+def rows(h, c, trace, offset, selected, qdata, spliced_exons=None):
     # Re-expand only the final output for one query at a time. No rounding or
     # formatting before this step, and the standard line formatter is untouched.
     block = h.block
@@ -453,7 +761,9 @@ def rows(h, c, trace, offset, selected, qdata):
                             'n_fs': n_fs, 'frameshifts': n_fs,
                             'g_ti': block.global_t_offset + loc, 'block_id': block.block_id, 'loc_ti': loc,
                             'si': si, 'strand': strand, 'ch_j': ch, 'win_off': win_off, 'win_len': win_len,
-                            's_qstart': q0, 's_qend': q1})
+                            's_qstart': q0, 's_qend': q1,
+                            **({'_spliced_exons': spliced_exons[(block.block_id, loc, si, q0, q1)]}
+                               if (spliced_exons and (block.block_id, loc, si, q0, q1) in spliced_exons) else {})})
         yield out
 
 class Chains:
@@ -464,9 +774,10 @@ class Chains:
     and bit score. Expanding a record should not affect the choice of seeds,
     the order of a tie, or the strand used for a later locus match.
     """
-    def __init__(self, block, names, lengths, starts, rows, scores):
+    def __init__(self, block, names, lengths, starts, rows, scores, spliced_exons=None):
         self.block, self.names, self.lengths = block, names, lengths
         self.starts, self.rows, self.scores = starts, rows, scores
+        self.spliced_exons = spliced_exons
 
     def __len__(self):
         return len(self.names)
@@ -518,7 +829,9 @@ class Chains:
                         'n_fs': n_fs, 'frameshifts': n_fs,
                         'g_ti': source.global_t_offset + row, 'block_id': source.block_id, 'loc_ti': row,
                         'si': si, 'strand': strand, 'ch_j': bool(ch), 'win_off': win_off, 'win_len': win_len,
-                        's_qstart': q0, 's_qend': q1})
+                        's_qstart': q0, 's_qend': q1,
+                        **({'_spliced_exons': self.spliced_exons[(source.block_id, row, si, q0, q1)]}
+                           if (self.spliced_exons and (source.block_id, row, si, q0, q1) in self.spliced_exons) else {})})
         return out
 
     def write_default(self, path, handle, threshold, max_targets=None):
@@ -599,7 +912,7 @@ class Chains:
         return len(i)
 
 
-def chains(h, c, trace, offset, selected, block, qdata):
+def chains(h, c, trace, offset, selected, block, qdata, spliced_exons=None):
     names = qdata['q_names']
     n = len(selected)
     r = np.empty((n, 15), dtype=np.int32)
@@ -616,7 +929,7 @@ def chains(h, c, trace, offset, selected, block, qdata):
         r[:, 6:] = trace[s]
         scores[:, 0], scores[:, 1] = h.ev[i], h.bits[i]
     starts = np.searchsorted(r[:, 1] >> 1, np.arange(len(names) + 1)).astype(np.int64)
-    return Chains(block, names, qdata['q_nt_lens'], starts, r, scores)
+    return Chains(block, names, qdata['q_nt_lens'], starts, r, scores, spliced_exons=spliced_exons)
 
 
 class JoinedChains:
@@ -744,8 +1057,12 @@ def pack_final(tables, blocks):
             scores[dest] = part.scores
             src += n
             cursor += counts
+        merged_se = {}
+        for part in table.parts:
+            if getattr(part, 'spliced_exons', None):
+                merged_se.update(part.spliced_exons)
         first = table.parts[0]
-        results.append(Chains(subjects, first.names, first.lengths, starts, rows, scores))
+        results.append(Chains(subjects, first.names, first.lengths, starts, rows, scores, spliced_exons=(merged_se or None)))
     return results
 
 

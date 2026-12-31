@@ -159,14 +159,84 @@ def _keep_over_df_occ_nb(seq_h, pos, key, thr_u32):
 
 
 @njit(cache=True)
-def _build_single_table_numba(
-    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs, max_df=0,
-    global_df=np.empty(0, dtype=np.int64),
+def _ext_flank_syms_nb(aa, s3d, aa2m11, pos, length, step, tbl, w_m11, w_3di, m11_offs, t3d_offs):
+    p2 = pos - step
+    if tbl < 4:
+        p1 = pos + (int(m11_offs[tbl, w_m11 - 1]) + 1) * step
+        e1 = int(aa2m11[int(aa[p1])]) if (p1 < length and int(aa[p1]) < 20) else 11
+        e2 = int(aa2m11[int(aa[p2])]) if (p2 >= 0 and int(aa[p2]) < 20) else 11
+        return e1, e2
+    t3 = tbl - 4
+    p1 = pos + (int(t3d_offs[t3, w_3di - 1]) + 1) * step
+    s1 = (int(s3d[p1]) & 0x1F) if (p1 < length and int(aa[p1]) < 20) else 20
+    s2 = (int(s3d[p2]) & 0x1F) if (p2 >= 0 and int(aa[p2]) < 20) else 20
+    return (s1 if s1 < 20 else 20), (s2 if s2 < 20 else 20)
+
+
+@njit(cache=True)
+def _resolve_ext_key_nb(k0, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2):
+    if k0 < 0 or m1 <= 0 or l1_id.shape[0] == 0:
+        return k0
+    id1 = int(l1_id[k0])
+    if id1 < 0:
+        return k0
+    u = id1 * alpha + e1
+    if m2 > 0 and l2_id.shape[0] > 0:
+        id2 = int(l2_id[u])
+        if id2 >= 0:
+            return n_base + m1 * alpha + id2 * alpha + e2
+    return n_base + u
+
+
+@njit(cache=True)
+def _count_ext_seed_level_nb(
+    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride,
+    m11_offs, t3d_offs, l1_id, m1, l2_id, m2, level,
+):
+    alpha = 12 if tbl < 4 else 21
+    out_n = (m1 * alpha) if level == 1 else (m2 * alpha)
+    cnt = np.zeros(out_n, dtype=np.int64)
+    if out_n <= 0 or m1 <= 0:
+        return cnt
+    n_t = t_offsets.shape[0] - 1
+    st = stride if stride >= 1 else 1
+    for ti in range(n_t):
+        ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
+        aa = t_aa[ts:te]; s3 = t_3di[ts:te]
+        for pos in range(0, Lt, st):
+            k0 = (
+                _seed_key_aa_nb(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys, m11_offs)
+                if tbl < 4 else
+                _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
+            )
+            if k0 < 0:
+                continue
+            id1 = int(l1_id[k0])
+            if id1 < 0:
+                continue
+            e1, e2 = _ext_flank_syms_nb(aa, s3, aa2m11, pos, Lt, 1, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+            u = id1 * alpha + e1
+            if level == 1:
+                cnt[u] += 1
+            elif l2_id.shape[0] > 0:
+                id2 = int(l2_id[u])
+                if id2 >= 0:
+                    cnt[id2 * alpha + e2] += 1
+    return cnt
+
+
+@njit(cache=True)
+def _build_single_table_ext_numba(
+    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs, max_df,
+    global_df, l1_id, m1, l2_id, m2,
 ):
     n_t = t_offsets.shape[0] - 1
-    n_keys = n_m11_keys if tbl < 4 else n_3di_keys
+    n_base = n_m11_keys if tbl < 4 else n_3di_keys
+    alpha = 12 if tbl < 4 else 21
+    n_keys = n_base + (m1 * alpha if m1 > 0 else 0) + (m2 * alpha if m2 > 0 else 0)
     cnt = np.zeros(n_keys, dtype=np.int64)
     st = stride if stride >= 1 else 1
+    has_ext = (m1 > 0 and l1_id.shape[0] == n_base)
     for ti in range(n_t):
         ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
         aa = t_aa[ts:te]; s3 = t_3di[ts:te]
@@ -177,11 +247,19 @@ def _build_single_table_numba(
                 _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
             )
             if k >= 0:
+                if has_ext and int(l1_id[k]) >= 0:
+                    e1, e2 = _ext_flank_syms_nb(aa, s3, aa2m11, pos, Lt, 1, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                    k = _resolve_ext_key_nb(k, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2)
                 cnt[k] += 1
     has_gdf = global_df.shape[0] == n_keys
     thr = np.full(n_keys, np.uint32(0xFFFFFFFF), dtype=np.uint32)
     any_over = False
     for i in range(n_keys):
+        if has_ext:
+            if i < n_base and int(l1_id[i]) >= 0:
+                continue
+            if m2 > 0 and l2_id.shape[0] > 0 and i >= n_base and i < n_base + m1 * alpha and int(l2_id[i - n_base]) >= 0:
+                continue
         c = cnt[i]
         ce = global_df[i] if (has_gdf and global_df[i] > c) else c
         t_val = _inv_df_keep_u32_nb(ce, max_df)
@@ -206,8 +284,12 @@ def _build_single_table_numba(
                     if tbl < 4 else
                     _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
                 )
-                if k >= 0 and thr[k] != np.uint32(0xFFFFFFFF) and _keep_over_df_occ_nb(sh, pos, k, thr[k]):
-                    cnt[k] += 1
+                if k >= 0:
+                    if has_ext and int(l1_id[k]) >= 0:
+                        e1, e2 = _ext_flank_syms_nb(aa, s3, aa2m11, pos, Lt, 1, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                        k = _resolve_ext_key_nb(k, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2)
+                    if thr[k] != np.uint32(0xFFFFFFFF) and _keep_over_df_occ_nb(sh, pos, k, thr[k]):
+                        cnt[k] += 1
     ind = np.empty(n_keys + 1, dtype=np.int64)
     ind[0] = 0
     for i in range(n_keys):
@@ -226,13 +308,83 @@ def _build_single_table_numba(
                 if tbl < 4 else
                 _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
             )
-            if k >= 0 and ind[k + 1] > ind[k]:
-                if any_over and thr[k] != np.uint32(0xFFFFFFFF) and not _keep_over_df_occ_nb(sh, pos, k, thr[k]):
-                    continue
-                idx = cur[k]
-                if idx < ind[k + 1]:
-                    pt[idx] = ti; pp[idx] = pos; cur[k] = idx + 1
+            if k >= 0:
+                if has_ext and int(l1_id[k]) >= 0:
+                    e1, e2 = _ext_flank_syms_nb(aa, s3, aa2m11, pos, Lt, 1, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                    k = _resolve_ext_key_nb(k, e1, e2, n_base, alpha, l1_id, m1, l2_id, m2)
+                if ind[k + 1] > ind[k]:
+                    if any_over and thr[k] != np.uint32(0xFFFFFFFF) and not _keep_over_df_occ_nb(sh, pos, k, thr[k]):
+                        continue
+                    idx = cur[k]
+                    pt[idx] = np.uint32(ti); pp[idx] = np.uint32(pos)
+                    cur[k] = idx + 1
     return ind, pt, pp
+
+
+def _make_ext_id_map(counts: np.ndarray, max_df: int) -> tuple[np.ndarray, int]:
+    """Deterministic ascending-key ID assignment for buckets strictly exceeding max_df."""
+    if max_df <= 0 or counts.size == 0:
+        return np.empty(0, dtype=np.int32), 0
+    over = np.flatnonzero(counts > int(max_df))
+    if len(over) == 0:
+        return np.empty(0, dtype=np.int32), 0
+    id_map = np.full(len(counts), -1, dtype=np.int32)
+    id_map[over] = np.arange(len(over), dtype=np.int32)
+    return id_map, int(len(over))
+
+
+@njit(cache=True)
+def _count_base_seed_nb(t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs):
+    n_targets = t_offsets.shape[0] - 1
+    n_base = n_m11_keys if tbl < 4 else n_3di_keys
+    cnt = np.zeros(n_base, dtype=np.int64)
+    st = stride if stride >= 1 else 1
+    for ti in range(n_targets):
+        ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
+        aa = t_aa[ts:te]; s3 = t_3di[ts:te]
+        for p in range(0, Lt, st):
+            k0 = _seed_key_aa_nb(aa, aa2m11, p, Lt, 1, tbl, w_m11, n_m11_keys, m11_offs) if tbl < 4 else _seed_key_3di_nb(aa, s3, p, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
+            if k0 >= 0:
+                cnt[k0] += 1
+    return cnt
+
+
+def _build_single_table_numba(
+    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs, max_df=0,
+    global_df=np.empty(0, dtype=np.int64),
+):
+    """Exact Numba CSR builder with (w+1)/(w+2) extended spaced-seed sub-keying for over-full buckets."""
+    n_base = n_m11_keys if tbl < 4 else n_3di_keys
+    e0 = np.empty(0, dtype=np.int32)
+    if max_df <= 0:
+        return _build_single_table_ext_numba(
+            t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride,
+            m11_offs, t3d_offs, 0, global_df, e0, 0, e0, 0,
+        )
+    # Pass 0 count-only scan (zero wasted pt/pp allocation!) to discover over-full keys
+    base_c = _count_base_seed_nb(
+        t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs,
+    )
+    if global_df.shape[0] >= n_base:
+        base_c = np.maximum(base_c, global_df[:n_base])
+    l1_id, m1 = _make_ext_id_map(base_c, int(max_df))
+    if m1 == 0:
+        return _build_single_table_ext_numba(
+            t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride,
+            m11_offs, t3d_offs, int(max_df), global_df, e0, 0, e0, 0,
+        )
+    alpha = 12 if tbl < 4 else 21
+    c_l1 = _count_ext_seed_level_nb(
+        t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride,
+        m11_offs, t3d_offs, l1_id, m1, e0, 0, 1,
+    )
+    if global_df.shape[0] >= n_base + m1 * alpha:
+        c_l1 = np.maximum(c_l1, global_df[n_base : n_base + m1 * alpha])
+    l2_id, m2 = _make_ext_id_map(c_l1, int(max_df))
+    return _build_single_table_ext_numba(
+        t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride,
+        m11_offs, t3d_offs, int(max_df), global_df, l1_id, m1, l2_id, m2,
+    )
 
 
 # Backward-compatible helpers (used by legacy tests & v1 index code paths)
@@ -355,14 +507,17 @@ def _scan_list_pass1_numba(
 
 
 @njit(parallel=True, cache=True)
-def prefilter_unified_numba(
+def _prefilter_unified_numba_core(
     win_q_idx, win_q_off, win_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
     m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
     d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
     n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
-    w_m11=6, n_m11_keys=1771561, w_3di=5, n_3di_keys=3200000, q_stride=3, m11_offs=_M11_OFFS, t3d_offs=_T3D_OFFS,
+    w_m11, n_m11_keys, w_3di, n_3di_keys, q_stride, m11_offs, t3d_offs,
+    l1_0, m1_0, l2_0, m2_0, l1_1, m1_1, l2_1, m2_1,
+    l1_2, m1_2, l2_2, m2_2, l1_3, m1_3, l2_3, m2_3,
+    l1_4, m1_4, l2_4, m2_4, l1_5, m1_5, l2_5, m2_5,
 ):
     W = win_q_idx.shape[0]
     cand_t = np.full((W, top_k_out), -1, dtype=np.int32)
@@ -386,10 +541,26 @@ def prefilter_unified_numba(
                     for tbl in range(4):
                         key = _seed_key_aa_nb(q_aa_w, aa2m11, pos, q_len, qs_step, tbl, w_m11, n_m11_keys, m11_offs)
                         if key < 0: continue
-                        if tbl == 0: ls, le, pt_a, pp_a = int(m6_ind[key]), int(m6_ind[key + 1]), m6_t, m6_p
-                        elif tbl == 1: ls, le, pt_a, pp_a = int(m6s_ind[key]), int(m6s_ind[key + 1]), m6s_t, m6s_p
-                        elif tbl == 2: ls, le, pt_a, pp_a = int(m6a_ind[key]), int(m6a_ind[key + 1]), m6a_t, m6a_p
-                        else: ls, le, pt_a, pp_a = int(m6b_ind[key]), int(m6b_ind[key + 1]), m6b_t, m6b_p
+                        if tbl == 0:
+                            if m1_0 > 0 and int(l1_0[key]) >= 0:
+                                e1, e2 = _ext_flank_syms_nb(q_aa_w, q_3d_w, aa2m11, pos, q_len, qs_step, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                                key = _resolve_ext_key_nb(key, e1, e2, n_m11_keys, 12, l1_0, m1_0, l2_0, m2_0)
+                            ls, le, pt_a, pp_a = int(m6_ind[key]), int(m6_ind[key + 1]), m6_t, m6_p
+                        elif tbl == 1:
+                            if m1_1 > 0 and int(l1_1[key]) >= 0:
+                                e1, e2 = _ext_flank_syms_nb(q_aa_w, q_3d_w, aa2m11, pos, q_len, qs_step, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                                key = _resolve_ext_key_nb(key, e1, e2, n_m11_keys, 12, l1_1, m1_1, l2_1, m2_1)
+                            ls, le, pt_a, pp_a = int(m6s_ind[key]), int(m6s_ind[key + 1]), m6s_t, m6s_p
+                        elif tbl == 2:
+                            if m1_2 > 0 and int(l1_2[key]) >= 0:
+                                e1, e2 = _ext_flank_syms_nb(q_aa_w, q_3d_w, aa2m11, pos, q_len, qs_step, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                                key = _resolve_ext_key_nb(key, e1, e2, n_m11_keys, 12, l1_2, m1_2, l2_2, m2_2)
+                            ls, le, pt_a, pp_a = int(m6a_ind[key]), int(m6a_ind[key + 1]), m6a_t, m6a_p
+                        else:
+                            if m1_3 > 0 and int(l1_3[key]) >= 0:
+                                e1, e2 = _ext_flank_syms_nb(q_aa_w, q_3d_w, aa2m11, pos, q_len, qs_step, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                                key = _resolve_ext_key_nb(key, e1, e2, n_m11_keys, 12, l1_3, m1_3, l2_3, m2_3)
+                            ls, le, pt_a, pp_a = int(m6b_ind[key]), int(m6b_ind[key + 1]), m6b_t, m6b_p
                         df = le - ls
                         if df <= 0: continue
                         if pass_i == 0:
@@ -404,8 +575,16 @@ def prefilter_unified_numba(
                     for tbl in range(4, 6):
                         key = _seed_key_3di_nb(q_aa_w, q_3d_w, pos, q_len, qs_step, tbl, w_3di, n_3di_keys, t3d_offs)
                         if key < 0: continue
-                        if tbl == 4: ls, le, pt_a, pp_a = int(d5_ind[key]), int(d5_ind[key + 1]), d5_t, d5_p
-                        else: ls, le, pt_a, pp_a = int(d5s_ind[key]), int(d5s_ind[key + 1]), d5s_t, d5s_p
+                        if tbl == 4:
+                            if m1_4 > 0 and int(l1_4[key]) >= 0:
+                                e1, e2 = _ext_flank_syms_nb(q_aa_w, q_3d_w, aa2m11, pos, q_len, qs_step, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                                key = _resolve_ext_key_nb(key, e1, e2, n_3di_keys, 21, l1_4, m1_4, l2_4, m2_4)
+                            ls, le, pt_a, pp_a = int(d5_ind[key]), int(d5_ind[key + 1]), d5_t, d5_p
+                        else:
+                            if m1_5 > 0 and int(l1_5[key]) >= 0:
+                                e1, e2 = _ext_flank_syms_nb(q_aa_w, q_3d_w, aa2m11, pos, q_len, qs_step, tbl, w_m11, w_3di, m11_offs, t3d_offs)
+                                key = _resolve_ext_key_nb(key, e1, e2, n_3di_keys, 21, l1_5, m1_5, l2_5, m2_5)
+                            ls, le, pt_a, pp_a = int(d5s_ind[key]), int(d5s_ind[key + 1]), d5s_t, d5s_p
                         df = le - ls
                         if df <= 0: continue
                         if pass_i == 0:
@@ -432,6 +611,95 @@ def prefilter_unified_numba(
     return cand_t, cand_s
 
 
+_EMPTY_I32 = np.empty(0, dtype=np.int32)
+
+
+class _ExtSeedDF(np.ndarray):
+    """Base-level int64 DF ndarray carrying optional (w+1)/(w+2) global extended-seed metadata."""
+    ext_meta: tuple | None = None
+
+    def __array_finalize__(self, obj):
+        if obj is None:
+            return
+        self.ext_meta = getattr(obj, "ext_meta", None)
+
+
+def wrap_ext_seed_df(base_df: np.ndarray, ext_meta: tuple | None = None, *, readonly: bool = False) -> np.ndarray:
+    """Wrap a 1-D int64 base DF array as _ExtSeedDF so .any()/shape/array_equal stay 100% numpy-native."""
+    arr = np.ascontiguousarray(base_df, dtype=np.int64).view(_ExtSeedDF)
+    arr.ext_meta = ext_meta
+    if readonly:
+        arr.flags.writeable = False
+    return arr
+
+
+def _extract_ext_meta(bm):
+    """Extract (gdf_full, l1_id, m1, l2_id, m2) from _ExtSeedDF or legacy dict ban_masks entry, else None."""
+    meta = getattr(bm, "ext_meta", None)
+    if meta is not None:
+        return meta
+    if isinstance(bm, dict) and "gdf" in bm:
+        return (bm["gdf"], bm["l1_id"], int(bm.get("m1", 0)), bm["l2_id"], int(bm.get("m2", 0)))
+    return None
+
+
+def prefilter_unified_numba(
+    win_q_idx, win_q_off, win_q_len,
+    q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
+    m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
+    d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
+    n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+    w_m11=6, n_m11_keys=1771561, w_3di=5, n_3di_keys=3200000, q_stride=3, m11_offs=_M11_OFFS, t3d_offs=_T3D_OFFS,
+    *, ext_maps=None,
+):
+    ext_args = []
+    for t in range(6):
+        em = ext_maps[t] if (ext_maps is not None and t < len(ext_maps) and ext_maps[t] is not None) else None
+        if em is not None and int(em[1]) > 0:
+            l1, m1, l2, m2 = em
+            ext_args.extend((
+                np.ascontiguousarray(l1, dtype=np.int32), int(m1),
+                np.ascontiguousarray(l2, dtype=np.int32) if (l2 is not None and int(m2) > 0) else _EMPTY_I32, int(m2),
+            ))
+        else:
+            ext_args.extend((_EMPTY_I32, 0, _EMPTY_I32, 0))
+    return _prefilter_unified_numba_core(
+        win_q_idx, win_q_off, win_q_len,
+        q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+        t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
+        m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
+        d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
+        n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+        w_m11, n_m11_keys, w_3di, n_3di_keys, q_stride, m11_offs, t3d_offs,
+        *ext_args,
+    )
+
+
+def _prefilter_unified_numba_py_func(
+    win_q_idx, win_q_off, win_q_len,
+    q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
+    m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
+    d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
+    n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+    w_m11=6, n_m11_keys=1771561, w_3di=5, n_3di_keys=3200000, q_stride=3, m11_offs=_M11_OFFS, t3d_offs=_T3D_OFFS,
+):
+    return _prefilter_unified_numba_core.py_func(
+        win_q_idx, win_q_off, win_q_len,
+        q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+        t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
+        m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
+        d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
+        n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+        w_m11, n_m11_keys, w_3di, n_3di_keys, q_stride, m11_offs, t3d_offs,
+        *(_EMPTY_I32, 0, _EMPTY_I32, 0) * 6,
+    )
+
+
+prefilter_unified_numba.py_func = _prefilter_unified_numba_py_func
+
+
 _FAST_PREF_LIB = None
 _lib = _load_cpu_lib()
 if _lib is not None:
@@ -456,6 +724,23 @@ if _lib is not None:
             if hasattr(_lib, 'prefilter_unified_prof_cpp'):
                 _lib.prefilter_unified_prof_cpp.argtypes = _lib.prefilter_unified_cpp.argtypes + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_int32]
                 _lib.prefilter_unified_prof_cpp.restype = None
+            if hasattr(_lib, 'count_ext_seed_level_cpp'):
+                _lib.count_ext_seed_level_cpp.argtypes = [
+                    ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                    ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+                ]
+                _lib.count_ext_seed_level_cpp.restype = None
+            if hasattr(_lib, 'build_block_seed_csr_ext_cpp'):
+                _lib.build_block_seed_csr_ext_cpp.argtypes = _lib.build_block_seed_csr_cpp.argtypes + [
+                    ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32,
+                ]
+                _lib.build_block_seed_csr_ext_cpp.restype = ctypes.c_int64
+            if hasattr(_lib, 'prefilter_unified_prof_ext_cpp'):
+                _lib.prefilter_unified_prof_ext_cpp.argtypes = _lib.prefilter_unified_prof_cpp.argtypes + [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ]
+                _lib.prefilter_unified_prof_ext_cpp.restype = None
             _FAST_PREF_LIB = _lib
     except (OSError, AttributeError):
         _FAST_PREF_LIB = None
@@ -498,6 +783,11 @@ if _HAS_CUDA_CSR:
     if hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof'):
         _CUDA_LIB.parallax_cuda_prefilter_prof.argtypes = _CUDA_LIB.parallax_cuda_prefilter_paged.argtypes + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_float, ctypes.c_int32]
         _CUDA_LIB.parallax_cuda_prefilter_prof.restype = ctypes.c_int
+    if hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof_ext'):
+        _CUDA_LIB.parallax_cuda_prefilter_prof_ext.argtypes = _CUDA_LIB.parallax_cuda_prefilter_prof.argtypes + [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        _CUDA_LIB.parallax_cuda_prefilter_prof_ext.restype = ctypes.c_int
 
 
 _MARK_QUERY = getattr(_CUDA_LIB, 'parallax_cuda_mark_query_ranks', None)
@@ -516,6 +806,10 @@ if _HAS_CUDA_CSR and _MARK_QUERY is not None and _EMIT_IMAGE is not None:
 _CUDA_DIGEST64 = getattr(_CUDA_LIB, 'parallax_cuda_target_digest64', None)
 _CUDA_INV_DF_THR = getattr(_CUDA_LIB, 'parallax_cuda_inv_df_thr', None)
 _CUDA_BUILD_THINNED = getattr(_CUDA_LIB, 'parallax_cuda_build_seed_table_thinned', None)
+_CUDA_BUILD_EXT = getattr(_CUDA_LIB, 'parallax_cuda_build_seed_table_ext', None)
+_CUDA_COUNT_EXT = getattr(_CUDA_LIB, 'parallax_cuda_count_ext_seed_level', None)
+_MARK_QUERY_EXT = getattr(_CUDA_LIB, 'parallax_cuda_mark_query_ranks_ext', None)
+_MARK_QUERY_PROF_EXT = getattr(_CUDA_LIB, 'parallax_cuda_mark_query_ranks_prof_ext', None)
 if _HAS_CUDA_CSR and _CUDA_DIGEST64 is not None and _CUDA_INV_DF_THR is not None and _CUDA_BUILD_THINNED is not None:
     _CUDA_DIGEST64.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     _CUDA_DIGEST64.restype = ctypes.c_int
@@ -526,6 +820,25 @@ if _HAS_CUDA_CSR and _CUDA_DIGEST64 is not None and _CUDA_INV_DF_THR is not None
         + [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     )
     _CUDA_BUILD_THINNED.restype = ctypes.c_int
+    if _CUDA_BUILD_EXT is not None:
+        _CUDA_BUILD_EXT.argtypes = (
+            [ctypes.c_int32] + [ctypes.c_void_p] * 4 + [ctypes.c_int32] * 6 + [ctypes.c_void_p] * 4
+            + [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+            + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
+        )
+        _CUDA_BUILD_EXT.restype = ctypes.c_int
+    if _CUDA_COUNT_EXT is not None:
+        _CUDA_COUNT_EXT.argtypes = (
+            [ctypes.c_int32] + [ctypes.c_void_p] * 4 + [ctypes.c_int32] * 6
+            + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p]
+        )
+        _CUDA_COUNT_EXT.restype = ctypes.c_int
+    if _MARK_QUERY_EXT is not None and _MARK_QUERY is not None:
+        _MARK_QUERY_EXT.argtypes = _MARK_QUERY.argtypes + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32]
+        _MARK_QUERY_EXT.restype = ctypes.c_int
+    if _MARK_QUERY_PROF_EXT is not None and _MARK_QUERY_PROF is not None:
+        _MARK_QUERY_PROF_EXT.argtypes = _MARK_QUERY_PROF.argtypes + [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32]
+        _MARK_QUERY_PROF_EXT.restype = ctypes.c_int
 
 
 _RUN_HEADS = getattr(_CUDA_LIB, 'parallax_cuda_run_heads', None)
@@ -601,10 +914,22 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
     if seed_params is None:
         seed_params = choose_block_seed_params(n_aa)
     wm, nm, w3, n3, max_df = seed_params
+    if not (1 <= int(wm) <= 8 and 1 <= int(w3) <= 6):
+        raise ValueError(f"Unsupported seed weights: w_m11={wm} (must be 1..8), w_3di={w3} (must be 1..6)")
     dev = offsets.device
     xp = backend(dev)
     names = _TABLES
-    nkeys = (nm,) * 4 + (n3,) * 2
+    base_nkeys = (nm,) * 4 + (n3,) * 2
+    full_widths = []
+    for _ti, _nb in enumerate(base_nkeys):
+        _bm = ban_masks[_ti] if (ban_masks is not None and _ti < len(ban_masks)) else None
+        _em = _extract_ext_meta(_bm)
+        if _em is not None:
+            _a = 12 if _ti < 4 else 21
+            full_widths.append(_nb + int(_em[2]) * _a + int(_em[4]) * _a)
+        else:
+            full_widths.append(_nb)
+    nkeys = tuple(full_widths)
     arr_type = xp.Buffer if xp.cuda is driver else xp.Tensor
     if _images is not None and (_EMIT_IMAGE is None or len(_images) != len(nkeys) or any(
             not isinstance(x, arr_type) or x.device != dev or x.dtype != xp.int32
@@ -643,11 +968,16 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
         def _is_int_df(m):
             if m is None:
                 return False
+            if _extract_ext_meta(m) is not None:
+                return True
             if isinstance(m, arr_type):
                 return m.dtype in (xp.int32, xp.int64)
             return isinstance(m, np.ndarray) and np.issubdtype(m.dtype, np.integer)
 
         def _gdf_on_device(m):
+            _em_g = _extract_ext_meta(m)
+            if _em_g is not None:
+                m = _em_g[0]
             if xp.cuda is driver:
                 if isinstance(m, xp.Buffer) and m.device == dev and m.dtype == xp.int64 and m.is_contiguous():
                     return m
@@ -663,8 +993,21 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                 and counted[0] == tuple(seed_params) and counted[1] is ban_masks):
             ex_list = []
             gdf_list = []
-            for m in ban_masks:
-                if _is_int_df(m):
+            ext_plan = [None] * len(names)
+            widths_plan = list(base_nkeys)
+            for ti, m in enumerate(ban_masks):
+                _em_m = _extract_ext_meta(m)
+                if _em_m is not None:
+                    g_d = _gdf_on_device(_em_m[0])
+                    l1_m, m1_v, l2_m, m2_v = _em_m[1], int(_em_m[2]), _em_m[3], int(_em_m[4])
+                    if m1_v > 0:
+                        l1_d = to_device(np.ascontiguousarray(l1_m, dtype=np.int32), dev)
+                        l2_d = to_device(np.ascontiguousarray(l2_m, dtype=np.int32), dev) if m2_v > 0 else None
+                        ext_plan[ti] = (l1_d, m1_v, l2_d, m2_v)
+                    widths_plan[ti] = int(g_d.numel())
+                    gdf_list.append(m)
+                    ex_list.append(xp.zeros(g_d.numel(), dtype=xp.bool, device=dev))
+                elif _is_int_df(m):
                     g_d = _gdf_on_device(m)
                     gdf_list.append(g_d)
                     ex_list.append(xp.zeros(g_d.numel(), dtype=xp.bool, device=dev))
@@ -674,6 +1017,8 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
             return dict(shards=shards, shard_bytes=shard_bytes, stride=stride,
                         parameters=tuple(seed_params), aa2m11=aa2m11,
                         exclusions=ex_list, global_df=gdf_list,
+                        ext_maps_gpu=tuple(ext_plan) if any(x is not None for x in ext_plan) else None,
+                        widths=tuple(widths_plan),
                         w_m11=wm, n_m11_keys=nm, w_3di=w3, n_3di_keys=n3, max_df=max_df)
         pages = xp.empty((n_pages, 4), dtype=xp.int32, device=dev)
         stream = xp.cuda.current_stream(dev).cuda_stream
@@ -683,9 +1028,29 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
         }
         scratch = xp.empty(max(nkeys), dtype=xp.int32, device=dev)
 
-        def launch(tbl, ind=None, pt=None, seq_h=None, key_thr=None):
-            cursor = scratch[:nkeys[tbl]].zero_()
-            if seq_h is not None and key_thr is not None and _CUDA_BUILD_THINNED is not None:
+        def launch(tbl, ind=None, pt=None, seq_h=None, key_thr=None, ext_t=None, cur_len=None):
+            cl = int(cur_len) if cur_len is not None else int(nkeys[tbl])
+            nonlocal scratch
+            if scratch.numel() < cl:
+                scratch = xp.empty(cl, dtype=xp.int32, device=dev)
+            cursor = scratch[:cl].zero_()
+            has_ext_t = (ext_t is not None and int(ext_t[1]) > 0)
+            if (has_ext_t or (seq_h is not None and key_thr is not None)) and _CUDA_BUILD_EXT is not None:
+                l1_p = ext_t[0].data_ptr() if has_ext_t else 0
+                m1_v = int(ext_t[1]) if has_ext_t else 0
+                l2_p = ext_t[2].data_ptr() if (has_ext_t and ext_t[2] is not None and int(ext_t[3]) > 0) else 0
+                m2_v = int(ext_t[3]) if has_ext_t else 0
+                rc = _CUDA_BUILD_EXT(
+                    n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                    aa2m11.data_ptr(), tbl, wm, nm, w3, n3, max(1, int(stride)), cursor.data_ptr(),
+                    ind.data_ptr() if ind is not None else 0, pt.data_ptr() if pt is not None else 0,
+                    pages.data_ptr(), page_bits,
+                    _images[tbl].data_ptr() if _images is not None else 0,
+                    seq_h.data_ptr() if seq_h is not None else 0,
+                    key_thr.data_ptr() if key_thr is not None else 0,
+                    l1_p, m1_v, l2_p, m2_v, stream,
+                )
+            elif seq_h is not None and key_thr is not None and _CUDA_BUILD_THINNED is not None:
                 rc = _CUDA_BUILD_THINNED(
                     n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
                     aa2m11.data_ptr(), tbl, wm, nm, w3, n3, max(1, int(stride)), cursor.data_ptr(),
@@ -710,29 +1075,65 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
         if shards:
             masks = []
             gdf_list = []
+            ext_plan = [None] * len(names)
+            widths_plan = list(base_nkeys)
             for table in range(len(names)):
-                counts = launch(table)
                 bm_t = ban_masks[table] if (ban_masks is not None and ban_masks[table] is not None) else None
-                if xp.cuda is driver:
-                    c64_np = to_host(counts).astype(np.int64)
-                    if _is_int_df(bm_t):
-                        bm_np = to_host(bm_t) if isinstance(bm_t, xp.Buffer) else np.asarray(bm_t, dtype=np.int64)
-                        c64_np = np.maximum(c64_np, bm_np.astype(np.int64, copy=False))
-                        ban = xp.zeros(counts.numel(), dtype=xp.bool, device=dev)
-                    elif bm_t is not None:
-                        ban = _mask_on_device(bm_t, dev)
-                    else:
-                        ban = xp.zeros(counts.numel(), dtype=xp.bool, device=dev)
-                    c64 = to_device(np.ascontiguousarray(c64_np, dtype=np.int64), dev)
-                else:
-                    c64 = counts.to(xp.int64)
-                    if _is_int_df(bm_t):
-                        c64 = xp.maximum(c64, _gdf_on_device(bm_t))
-                        ban = xp.zeros(counts.numel(), dtype=xp.bool, device=dev)
-                    elif bm_t is not None:
-                        ban = _mask_on_device(bm_t, dev)
-                    else:
-                        ban = xp.zeros(counts.numel(), dtype=xp.bool, device=dev)
+                alpha_t = 12 if table < 4 else 21
+                _em_s = _extract_ext_meta(bm_t)
+                if _em_s is not None:
+                    g_d = _gdf_on_device(_em_s[0])
+                    l1_s, m1_v, l2_s, m2_v = _em_s[1], int(_em_s[2]), _em_s[3], int(_em_s[4])
+                    if m1_v > 0:
+                        l1_d = to_device(np.ascontiguousarray(l1_s, dtype=np.int32), dev)
+                        l2_d = to_device(np.ascontiguousarray(l2_s, dtype=np.int32), dev) if m2_v > 0 else None
+                        ext_plan[table] = (l1_d, m1_v, l2_d, m2_v)
+                    widths_plan[table] = int(g_d.numel())
+                    masks.append(xp.zeros(g_d.numel(), dtype=xp.bool, device=dev))
+                    gdf_list.append(bm_t)
+                    continue
+                counts = launch(table, cur_len=base_nkeys[table])
+                c64_np = to_host(counts).astype(np.int64)
+                if _is_int_df(bm_t):
+                    bm_np = to_host(bm_t) if isinstance(bm_t, arr_type) else np.asarray(bm_t, dtype=np.int64)
+                    c64_np = np.maximum(c64_np, bm_np[:len(c64_np)].astype(np.int64, copy=False))
+                if max_df > 0 and _CUDA_BUILD_EXT is not None and _CUDA_COUNT_EXT is not None:
+                    l1_np, m1_v = _make_ext_id_map(c64_np, int(max_df))
+                    if m1_v > 0:
+                        l1_d = to_device(l1_np, dev)
+                        c1_d = xp.zeros(m1_v * alpha_t, dtype=xp.int32, device=dev)
+                        rc_e1 = _CUDA_COUNT_EXT(
+                            n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                            aa2m11.data_ptr(), table, wm, nm, w3, n3, max(1, int(stride)),
+                            l1_d.data_ptr(), m1_v, 0, 0, 1, c1_d.data_ptr(), stream,
+                        )
+                        if rc_e1:
+                            raise RuntimeError(f"CUDA shard count_ext L1 failed: {rc_e1}")
+                        c1_np = to_host(c1_d).astype(np.int64)
+                        l2_np, m2_v = _make_ext_id_map(c1_np, int(max_df))
+                        l2_d = to_device(l2_np, dev) if m2_v > 0 else None
+                        c2_np = np.zeros(m2_v * alpha_t, dtype=np.int64)
+                        if m2_v > 0:
+                            c2_d = xp.zeros(m2_v * alpha_t, dtype=xp.int32, device=dev)
+                            rc_e2 = _CUDA_COUNT_EXT(
+                                n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                                aa2m11.data_ptr(), table, wm, nm, w3, n3, max(1, int(stride)),
+                                l1_d.data_ptr(), m1_v, l2_d.data_ptr(), m2_v, 2, c2_d.data_ptr(), stream,
+                            )
+                            if rc_e2:
+                                raise RuntimeError(f"CUDA shard count_ext L2 failed: {rc_e2}")
+                            c2_np = to_host(c2_d).astype(np.int64)
+                        ext_plan[table] = (l1_d, m1_v, l2_d, m2_v)
+                        c64_eff = c64_np.copy(); c64_eff[l1_np >= 0] = 0
+                        c1_eff = c1_np.copy()
+                        if m2_v > 0: c1_eff[l2_np >= 0] = 0
+                        gdf_all_np = np.ascontiguousarray(np.concatenate([c64_eff, c1_eff, c2_np]), dtype=np.int64)
+                        widths_plan[table] = int(len(gdf_all_np))
+                        masks.append(xp.zeros(len(gdf_all_np), dtype=xp.bool, device=dev))
+                        gdf_list.append({"gdf": gdf_all_np, "l1_id": l1_np, "m1": m1_v, "l2_id": l2_np, "m2": m2_v})
+                        continue
+                ban = xp.zeros(len(c64_np), dtype=xp.bool, device=dev) if (_is_int_df(bm_t) or bm_t is None) else _mask_on_device(bm_t, dev)
+                c64 = to_device(np.ascontiguousarray(c64_np, dtype=np.int64), dev)
                 if max_df > 0 and (_CUDA_INV_DF_THR is None or _CUDA_DIGEST64 is None):
                     ban.logical_or_(c64 > max_df)
                 masks.append(ban)
@@ -741,6 +1142,9 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
             out['shards'] = shards
             out['exclusions'] = masks
             out['global_df'] = gdf_list
+            if any(x is not None for x in ext_plan):
+                out['ext_maps_gpu'] = tuple(ext_plan)
+            out['widths'] = tuple(widths_plan)
             out['stride'] = stride
             out['shard_bytes'] = shard_bytes
             out['parameters'] = tuple(seed_params)
@@ -748,22 +1152,67 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
 
         seq_hash_dev = None
         thr_by_tbl = [None] * len(names)
+        ext_by_tbl = [None] * len(names)
         any_flag = xp.zeros(1, dtype=xp.int32, device=dev)
-        full_nkeys = (nm,) * 4 + (n3,) * 2
+        full_nkeys = [nm, nm, nm, nm, n3, n3]
+        eff_nkeys = list(nkeys)
         for table, name in enumerate(names):
             if not _channels[int(table >= 4)]:
                 if table == 0:
                     launch(0)
                 out[name + '_ind'] = xp.zeros(1, dtype=xp.int64, device=dev)
                 continue
-            counts = launch(table)
             bm_t = ban_masks[table] if (ban_masks is not None and ban_masks[table] is not None) else None
-            gdf_d = _gdf_on_device(bm_t) if _is_int_df(bm_t) else None
+            _em_b = _extract_ext_meta(bm_t)
+            alpha_t = 12 if table < 4 else 21
+            if _em_b is not None:
+                gdf_d = _gdf_on_device(_em_b[0])
+                l1_b, m1_v, l2_b, m2_v = _em_b[1], int(_em_b[2]), _em_b[3], int(_em_b[4])
+                if m1_v > 0:
+                    l1_d = to_device(np.ascontiguousarray(l1_b, dtype=np.int32), dev)
+                    l2_d = to_device(np.ascontiguousarray(l2_b, dtype=np.int32), dev) if m2_v > 0 else None
+                    ext_by_tbl[table] = (l1_d, m1_v, l2_d, m2_v)
+                    full_nkeys[table] = (nm if table < 4 else n3) + m1_v * alpha_t + m2_v * alpha_t
+                    if _images is None:
+                        eff_nkeys[table] = full_nkeys[table]
+            else:
+                gdf_d = _gdf_on_device(bm_t) if _is_int_df(bm_t) else None
+
+            counts = launch(table, ext_t=ext_by_tbl[table], cur_len=eff_nkeys[table])
             if max_df > 0 and _CUDA_INV_DF_THR is not None and _CUDA_DIGEST64 is not None and _images is None:
+                if ext_by_tbl[table] is None and _CUDA_BUILD_EXT is not None and _CUDA_COUNT_EXT is not None:
+                    base_np = to_host(counts).astype(np.int64)
+                    if gdf_d is not None:
+                        gdf_np = to_host(gdf_d)
+                        base_np = np.maximum(base_np, gdf_np[:len(base_np)])
+                    else:
+                        gdf_np = None
+                    l1_np, m1_v = _make_ext_id_map(base_np, int(max_df))
+                    if m1_v > 0:
+                        l1_d = to_device(l1_np, dev)
+                        c1_d = xp.zeros(m1_v * alpha_t, dtype=xp.int32, device=dev)
+                        rc_e1 = _CUDA_COUNT_EXT(
+                            n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                            aa2m11.data_ptr(), table, wm, nm, w3, n3, max(1, int(stride)),
+                            l1_d.data_ptr(), m1_v, 0, 0, 1, c1_d.data_ptr(), stream,
+                        )
+                        if rc_e1:
+                            raise RuntimeError(f"CUDA count_ext L1 failed: {rc_e1}")
+                        c1_np = to_host(c1_d).astype(np.int64)
+                        if gdf_np is not None and len(gdf_np) >= len(base_np) + m1_v * alpha_t:
+                            c1_np = np.maximum(c1_np, gdf_np[len(base_np) : len(base_np) + m1_v * alpha_t])
+                        l2_np, m2_v = _make_ext_id_map(c1_np, int(max_df))
+                        l2_d = to_device(l2_np, dev) if m2_v > 0 else None
+                        ext_by_tbl[table] = (l1_d, m1_v, l2_d, m2_v)
+                        full_nkeys[table] = (nm if table < 4 else n3) + m1_v * alpha_t + m2_v * alpha_t
+                        eff_nkeys[table] = full_nkeys[table]
+                        if gdf_d is not None and gdf_d.numel() != full_nkeys[table]:
+                            gdf_d = None
+                        counts = launch(table, ext_t=ext_by_tbl[table], cur_len=eff_nkeys[table])
                 thr_d = xp.empty(full_nkeys[table], dtype=xp.int32, device=dev)
                 any_flag.zero_()
                 rc = _CUDA_INV_DF_THR(
-                    full_nkeys[table], counts.data_ptr(), gdf_d.data_ptr() if gdf_d is not None else 0,
+                    full_nkeys[table], counts.data_ptr(), gdf_d.data_ptr() if (gdf_d is not None and gdf_d.numel() == full_nkeys[table]) else 0,
                     int(max_df), thr_d.data_ptr(), any_flag.data_ptr(), stream,
                 )
                 if rc:
@@ -778,18 +1227,28 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                         if rc_h:
                             raise RuntimeError(f"CUDA target_digest64 failed with error {rc_h}")
                     thr_by_tbl[table] = thr_d
-                    counts = launch(table, seq_h=seq_hash_dev, key_thr=thr_d)
+                    counts = launch(table, seq_h=seq_hash_dev, key_thr=thr_d, ext_t=ext_by_tbl[table], cur_len=eff_nkeys[table])
             elif max_df > 0 and _CUDA_INV_DF_THR is not None and _CUDA_DIGEST64 is not None and _images is not None:
                 if gdf_d is not None:
                     full_cnt_ptr, gdf_ptr = 0, gdf_d.data_ptr()
                     check_thr = True
                 elif counts.numel() > 0 and (int(to_host(counts).max()) if xp.cuda is driver else int(counts.max().item())) > max_df:
                     full_cnt = xp.zeros(full_nkeys[table], dtype=xp.int32, device=dev)
-                    rc_fc = _CUDA_LIB.parallax_cuda_build_seed_table_paged(
-                        n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
-                        aa2m11.data_ptr(), table, wm, nm, w3, n3, max(1, int(stride)), full_cnt.data_ptr(),
-                        0, 0, pages.data_ptr(), page_bits, stream,
-                    )
+                    ext_fc = ext_by_tbl[table]
+                    if ext_fc is not None and _CUDA_BUILD_EXT is not None:
+                        _l1d_fc, _m1_fc, _l2d_fc, _m2_fc = ext_fc
+                        rc_fc = _CUDA_BUILD_EXT(
+                            n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                            aa2m11.data_ptr(), table, wm, nm, w3, n3, max(1, int(stride)), full_cnt.data_ptr(),
+                            0, 0, pages.data_ptr(), page_bits, 0, 0, 0,
+                            _l1d_fc.data_ptr(), int(_m1_fc), (_l2d_fc.data_ptr() if _l2d_fc is not None else 0), int(_m2_fc), stream,
+                        )
+                    else:
+                        rc_fc = _CUDA_LIB.parallax_cuda_build_seed_table_paged(
+                            n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                            aa2m11.data_ptr(), table, wm, nm, w3, n3, max(1, int(stride)), full_cnt.data_ptr(),
+                            0, 0, pages.data_ptr(), page_bits, stream,
+                        )
                     if rc_fc:
                         raise RuntimeError(f"CUDA full count pass failed with error {rc_fc}")
                     full_cnt_ptr, gdf_ptr = full_cnt.data_ptr(), 0
@@ -814,32 +1273,35 @@ def build_block_seed_csr_cuda(t_gpu: dict, budget: int, stride: int = 1, seed_pa
                             if rc_h:
                                 raise RuntimeError(f"CUDA target_digest64 failed with error {rc_h}")
                         thr_by_tbl[table] = thr_d
-                        counts = launch(table, seq_h=seq_hash_dev, key_thr=thr_d)
+                        counts = launch(table, seq_h=seq_hash_dev, key_thr=thr_d, ext_t=ext_by_tbl[table], cur_len=eff_nkeys[table])
             elif max_df > 0:
                 counts.masked_fill_(counts > max_df, 0)
             if bm_t is not None and not _is_int_df(bm_t):
                 counts.masked_fill_(_mask_on_device(bm_t, dev), 0)
             if _exclusions is not None and _exclusions[table] is not None:
                 counts.masked_fill_(_mask_on_device(_exclusions[table], dev), 0)
-            ind = xp.empty(nkeys[table] + 1, dtype=xp.int64, device=dev)
+            ind = xp.empty(eff_nkeys[table] + 1, dtype=xp.int64, device=dev)
             ind[:1].zero_()
             xp.cumsum(counts, dim=0, dtype=xp.int64, out=ind[1:])
             out[name + "_ind"] = ind
         tails = [out[name + "_ind"][-1] for name in names]
         sizes = xp.read_limits(tails) if xp.cuda is driver else xp.stack(tails).tolist()
-        if need + sum(sizes) * 4 > budget:
+        extra_ind_b = sum(max(0, eff_nkeys[t] - nkeys[t]) * 8 for t in range(len(names)))
+        if need + extra_ind_b + sum(sizes) * 4 > budget:
             del out, pages, scratch, aa2m11
             xp.cuda.empty_cache()
             return None
         for table, (name, n) in enumerate(zip(names, sizes)):
             pt = xp.empty(n, dtype=xp.int32, device=dev)
             if n:
-                launch(table, out[name + "_ind"], pt, seq_h=seq_hash_dev, key_thr=thr_by_tbl[table])
+                launch(table, out[name + "_ind"], pt, seq_h=seq_hash_dev, key_thr=thr_by_tbl[table], ext_t=ext_by_tbl[table], cur_len=eff_nkeys[table])
             out[name + "_t"] = pt
             out[name + "_p"] = (_images[table] if _images is not None else
                                 xp.empty(0, dtype=xp.int32, device=dev))
+        if any(em is not None for em in ext_by_tbl):
+            out["ext_maps_gpu"] = tuple(ext_by_tbl)
         if _images is not None:
-            out['ranked_bytes'] = need + sum(sizes) * 4
+            out['ranked_bytes'] = need + extra_ind_b + sum(sizes) * 4
         return out
 
 
@@ -856,6 +1318,8 @@ def build_block_seed_csr(
         w_m11, n_m11_keys, w_3di, n_3di_keys, max_df = choose_block_seed_params(tot_aa)
     else:
         w_m11, n_m11_keys, w_3di, n_3di_keys, max_df = seed_params
+    if not (1 <= int(w_m11) <= 8 and 1 <= int(w_3di) <= 6):
+        raise ValueError(f"Unsupported seed weights: w_m11={w_m11} (must be 1..8), w_3di={w_3di} (must be 1..6)")
 
     to_c = np.ascontiguousarray(t_offsets, dtype=np.int64)
     ta_c = np.ascontiguousarray(t_aa, dtype=np.uint8)
@@ -867,45 +1331,117 @@ def build_block_seed_csr(
         "w_m11": w_m11, "n_m11_keys": n_m11_keys,
         "w_3di": w_3di, "n_3di_keys": n_3di_keys, "max_df": max_df,
     }
+    ext_maps: list[tuple[np.ndarray, int, np.ndarray, int] | None] = [None] * 6
+    has_cpp_ext = (_FAST_PREF_LIB is not None and hasattr(_FAST_PREF_LIB, "build_block_seed_csr_ext_cpp")
+                   and hasattr(_FAST_PREF_LIB, "count_ext_seed_level_cpp"))
     for tbl_i, nm in enumerate(names):
-        n_keys = n_m11_keys if tbl_i < 4 else n_3di_keys
+        n_base = n_m11_keys if tbl_i < 4 else n_3di_keys
+        alpha = 12 if tbl_i < 4 else 21
         bm = ban_masks[tbl_i] if (ban_masks is not None and ban_masks[tbl_i] is not None) else None
-        is_int_gdf = isinstance(bm, np.ndarray) and np.issubdtype(bm.dtype, np.integer) and bm.shape == (n_keys,)
-        gdf_c = np.ascontiguousarray(bm, dtype=np.int64) if is_int_gdf else None
-        if _FAST_PREF_LIB is not None:
-            ind = np.empty(n_keys + 1, dtype=np.int64)
-            thr_buf = np.empty(n_keys, dtype=np.uint32)
-            tot = int(_FAST_PREF_LIB.build_block_seed_csr_cpp(
+        _em_c = _extract_ext_meta(bm)
+        is_int_gdf = (_em_c is not None) or (isinstance(bm, np.ndarray) and np.issubdtype(bm.dtype, np.integer) and bm.ndim == 1 and len(bm) >= n_base)
+
+        l1_id = _EMPTY_I32
+        l2_id = _EMPTY_I32
+        m1 = m2 = 0
+        gdf_full = None
+
+        if _em_c is not None:
+            gdf_full = np.ascontiguousarray(_em_c[0], dtype=np.int64)
+            l1_id = np.ascontiguousarray(_em_c[1], dtype=np.int32) if int(_em_c[2]) > 0 else _EMPTY_I32
+            m1 = int(_em_c[2])
+            l2_id = np.ascontiguousarray(_em_c[3], dtype=np.int32) if int(_em_c[4]) > 0 else _EMPTY_I32
+            m2 = int(_em_c[4])
+        elif max_df > 0:
+            # Count exact base frequencies to promote any over-full bucket (df > max_df) to (w+1)/(w+2)
+            gdf_in = np.ascontiguousarray(bm, dtype=np.int64) if is_int_gdf else None
+            if has_cpp_ext:
+                ind0 = np.empty(n_base + 1, dtype=np.int64)
+                _FAST_PREF_LIB.build_block_seed_csr_ext_cpp(
+                    int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
+                    int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), 0, 0,
+                    ind0.ctypes.data, 0, 0, 0, 0, 0, 0, 0, 0,
+                )
+                base_c = np.diff(ind0)
+            else:
+                base_c = _count_base_seed_nb(
+                    to_c, ta_c, t3_c, m11_c, int(tbl_i), int(w_m11), int(n_m11_keys),
+                    int(w_3di), int(n_3di_keys), int(stride), _M11_OFFS, _T3D_OFFS,
+                )
+            eff_base = np.maximum(base_c, gdf_in[:n_base]) if gdf_in is not None else base_c.copy()
+            # Prevent boolean-banned base keys from promoting into L1/L2 extended buckets
+            if bm is not None and not is_int_gdf:
+                _bm_bool = np.asarray(bm, dtype=bool)
+                eff_base[: min(n_base, len(_bm_bool))][_bm_bool[: min(n_base, len(_bm_bool))]] = 0
+            l1_id, m1 = _make_ext_id_map(eff_base, int(max_df))
+            if m1 > 0:
+                if has_cpp_ext:
+                    c_l1 = np.zeros(m1 * alpha, dtype=np.int64)
+                    _FAST_PREF_LIB.count_ext_seed_level_cpp(
+                        int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
+                        int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride),
+                        l1_id.ctypes.data, int(m1), 0, 0, 1, c_l1.ctypes.data,
+                    )
+                else:
+                    c_l1 = _count_ext_seed_level_nb(
+                        to_c, ta_c, t3_c, m11_c, int(tbl_i), int(w_m11), int(n_m11_keys),
+                        int(w_3di), int(n_3di_keys), int(stride), _M11_OFFS, _T3D_OFFS,
+                        l1_id, int(m1), _EMPTY_I32, 0, 1,
+                    )
+                if gdf_in is not None and len(gdf_in) >= n_base + m1 * alpha:
+                    c_l1 = np.maximum(c_l1, gdf_in[n_base : n_base + m1 * alpha])
+                l2_id, m2 = _make_ext_id_map(c_l1, int(max_df))
+                if gdf_in is not None and len(gdf_in) == n_base + m1 * alpha + m2 * alpha:
+                    gdf_full = gdf_in
+            elif gdf_in is not None:
+                gdf_full = gdf_in[:n_base]
+        elif is_int_gdf:
+            gdf_full = np.ascontiguousarray(bm[:n_base], dtype=np.int64)
+
+        n_tot = n_base + m1 * alpha + m2 * alpha
+        if m1 > 0:
+            ext_maps[tbl_i] = (l1_id, m1, l2_id, m2)
+
+        if has_cpp_ext:
+            ind = np.empty(n_tot + 1, dtype=np.int64)
+            thr_buf = np.empty(n_tot, dtype=np.uint32)
+            gdf_ptr = gdf_full.ctypes.data if (gdf_full is not None and len(gdf_full) == n_tot) else 0
+            l1_ptr = l1_id.ctypes.data if m1 > 0 else 0
+            l2_ptr = l2_id.ctypes.data if m2 > 0 else 0
+            tot = int(_FAST_PREF_LIB.build_block_seed_csr_ext_cpp(
                 int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
                 int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), int(max_df), 0,
-                ind.ctypes.data, 0, 0, gdf_c.ctypes.data if gdf_c is not None else 0, thr_buf.ctypes.data,
+                ind.ctypes.data, 0, 0, gdf_ptr, thr_buf.ctypes.data,
+                l1_ptr, int(m1), l2_ptr, int(m2),
             ))
             pt = np.empty(tot, dtype=np.uint32)
             pp = np.empty(tot, dtype=np.uint32)
             if tot > 0:
-                _FAST_PREF_LIB.build_block_seed_csr_cpp(
+                _FAST_PREF_LIB.build_block_seed_csr_ext_cpp(
                     int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
                     int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), int(max_df), 1,
                     ind.ctypes.data, pt.ctypes.data, pp.ctypes.data,
-                    gdf_c.ctypes.data if gdf_c is not None else 0, thr_buf.ctypes.data,
+                    gdf_ptr, thr_buf.ctypes.data,
+                    l1_ptr, int(m1), l2_ptr, int(m2),
                 )
         else:
-            ind, pt, pp = _build_single_table_numba(
+            ind, pt, pp = _build_single_table_ext_numba(
                 to_c, ta_c, t3_c, m11_c, int(tbl_i), int(w_m11), int(n_m11_keys),
                 int(w_3di), int(n_3di_keys), int(stride), _M11_OFFS, _T3D_OFFS, int(max_df),
-                gdf_c if gdf_c is not None else np.empty(0, dtype=np.int64),
+                gdf_full if (gdf_full is not None and len(gdf_full) == n_tot) else np.empty(0, dtype=np.int64),
+                l1_id, int(m1), l2_id, int(m2),
             )
         if bm is not None and not is_int_gdf:
             if isinstance(bm, np.ndarray) and bm.any():
                 lens = ind[1:] - ind[:-1]
-                drop_k = np.nonzero(bm & (lens > 0))[0]
+                bm_pad = np.zeros(n_tot, dtype=bool); bm_pad[:len(bm)] = bm[:min(len(bm), n_tot)]; drop_k = np.nonzero(bm_pad & (lens > 0))[0]
                 if len(drop_k) > 0:
                     keep_e = np.ones(len(pt), dtype=bool)
                     for dk in drop_k:
                         keep_e[int(ind[dk]) : int(ind[dk + 1])] = False
                     lens = lens.copy()
                     lens[drop_k] = 0
-                    ind = np.empty(n_keys + 1, dtype=np.int64)
+                    ind = np.empty(n_tot + 1, dtype=np.int64)
                     ind[0] = 0
                     np.cumsum(lens, out=ind[1:])
                     pt = np.ascontiguousarray(pt[keep_e], dtype=np.uint32)
@@ -913,6 +1449,8 @@ def build_block_seed_csr(
         out[f"{nm}_ind"] = ind
         out[f"{nm}_t"] = pt
         out[f"{nm}_p"] = pp
+    if any(em is not None for em in ext_maps):
+        out["ext_maps"] = tuple(ext_maps)
     return out
 
 
@@ -932,7 +1470,8 @@ def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out, n
     dev = t_gpu['t_offsets'].device
     n = t_gpu['t_offsets'].numel()-1
     residues = t_gpu['t_aa'].numel()
-    widths = (nm,)*4 + (n3,)*2
+    widths = plan.get('widths', (nm,)*4 + (n3,)*2)
+    ext_plan = plan.get('ext_maps_gpu')
     nw = len(windows[0])
     marker_bytes = 4 * sum(2*((x+31)//32)+1 for x in widths)
     limit = plan['shard_bytes'] - marker_bytes - nw * (12 + 8 * top_k_out)
@@ -953,17 +1492,39 @@ def _projected_csr(windows, q_gpu, t_gpu, plan, channels, q_stride, top_k_out, n
                 excluded = plan['exclusions'][table].contiguous()
                 if excluded.dtype != xp.bool or excluded.device != dev or excluded.numel() != width:
                     raise ValueError('Wrong exclusion map for query projection')
+                em_t = ext_plan[table] if (ext_plan is not None and table < len(ext_plan)) else None
+                has_em = (em_t is not None and int(em_t[1]) > 0)
+                l1_p = int(em_t[0].data_ptr()) if has_em else 0
+                m1_v = int(em_t[1]) if has_em else 0
+                l2_p = int(em_t[2].data_ptr()) if (has_em and em_t[2] is not None and int(em_t[3]) > 0) else 0
+                m2_v = int(em_t[3]) if has_em else 0
                 if nb_only:
                     qbi_g = q_gpu.get('q_bias')
-                    rc = _MARK_QUERY_PROF(
-                        nw, *handles, table, wm, nm, w3, n3, q_stride,
-                        excluded.data_ptr(), words.data_ptr(), stream,
-                        int(_qp_g.data_ptr()), int(qbi_g.data_ptr()) if qbi_g is not None else 0,
-                        int(NB_DROP_KA_INT8), float(NB_MIN_INFO_NATS), 1,
-                    )
+                    if has_em and _MARK_QUERY_PROF_EXT is not None:
+                        rc = _MARK_QUERY_PROF_EXT(
+                            nw, *handles, table, wm, nm, w3, n3, q_stride,
+                            excluded.data_ptr(), words.data_ptr(), stream,
+                            int(_qp_g.data_ptr()), int(qbi_g.data_ptr()) if qbi_g is not None else 0,
+                            int(NB_DROP_KA_INT8), float(NB_MIN_INFO_NATS), 1,
+                            l1_p, m1_v, l2_p, m2_v,
+                        )
+                    else:
+                        rc = _MARK_QUERY_PROF(
+                            nw, *handles, table, wm, nm, w3, n3, q_stride,
+                            excluded.data_ptr(), words.data_ptr(), stream,
+                            int(_qp_g.data_ptr()), int(qbi_g.data_ptr()) if qbi_g is not None else 0,
+                            int(NB_DROP_KA_INT8), float(NB_MIN_INFO_NATS), 1,
+                        )
                 else:
-                    rc = _MARK_QUERY(nw, *handles, table, wm, nm, w3, n3, q_stride,
-                                     excluded.data_ptr(), words.data_ptr(), stream)
+                    if has_em and _MARK_QUERY_EXT is not None:
+                        rc = _MARK_QUERY_EXT(
+                            nw, *handles, table, wm, nm, w3, n3, q_stride,
+                            excluded.data_ptr(), words.data_ptr(), stream,
+                            l1_p, m1_v, l2_p, m2_v,
+                        )
+                    else:
+                        rc = _MARK_QUERY(nw, *handles, table, wm, nm, w3, n3, q_stride,
+                                         excluded.data_ptr(), words.data_ptr(), stream)
                 if rc:
                     raise RuntimeError(f'CUDA query image failed with error {rc}')
                 words[span:].cumsum_(dim=0)
@@ -1275,7 +1836,35 @@ def prefilter_unified_cuda(
         _qp_g = q_gpu.get('q_3di_prof') if use_3di else None
         if nb_only and (not is_paged or _qp_g is None or not hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof')):
             raise RuntimeError("nb_only CUDA prefilter requires paged CSR and q_3di_prof")
-        if is_paged and _qp_g is not None and hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof'):
+        _em_g = csr_gpu.get("ext_maps_gpu")
+        _has_em_g = bool(_em_g and any(em is not None and int(em[1]) > 0 for em in _em_g))
+        _gpu_ext_refs = None
+        if is_paged and (_has_em_g or _qp_g is not None) and hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof_ext'):
+            run_prefilter = _CUDA_LIB.parallax_cuda_prefilter_prof_ext
+            _md = int(NB_DROP_KA_INT8) if (nb_only and _qp_g is not None) else 0
+            if _has_em_g:
+                l1_p = (ctypes.c_void_p * 6)()
+                l2_p = (ctypes.c_void_p * 6)()
+                m1_a = (ctypes.c_int32 * 6)()
+                m2_a = (ctypes.c_int32 * 6)()
+                for _ti in range(6):
+                    _em_t = _em_g[_ti]
+                    if _em_t is not None and int(_em_t[1]) > 0:
+                        l1_p[_ti] = int(_em_t[0].data_ptr())
+                        m1_a[_ti] = int(_em_t[1])
+                        if _em_t[2] is not None and int(_em_t[3]) > 0:
+                            l2_p[_ti] = int(_em_t[2].data_ptr())
+                            m2_a[_ti] = int(_em_t[3])
+                _gpu_ext_refs = (l1_p, m1_a, l2_p, m2_a)
+                _e_args = (ctypes.addressof(l1_p), ctypes.addressof(m1_a), ctypes.addressof(l2_p), ctypes.addressof(m2_a))
+            else:
+                _e_args = (0, 0, 0, 0)
+            page_args += (
+                replay.data_ptr() if replay is not None else 0, tiles if replay is not None else 0,
+                int(_qp_g.data_ptr()) if _qp_g is not None else 0, _md, float(NB_MIN_INFO_NATS), 1 if nb_only else 0,
+                *_e_args,
+            )
+        elif is_paged and _qp_g is not None and hasattr(_CUDA_LIB, 'parallax_cuda_prefilter_prof'):
             run_prefilter = _CUDA_LIB.parallax_cuda_prefilter_prof
             _md = int(NB_DROP_KA_INT8) if nb_only else 0
             page_args += (replay.data_ptr() if replay is not None else 0, tiles if replay is not None else 0, int(_qp_g.data_ptr()), _md, float(NB_MIN_INFO_NATS), 1 if nb_only else 0)
@@ -1317,6 +1906,30 @@ def prefilter_unified_cuda(
         return cand_t_g
     return to_host(cand_t_g), to_host(cand_s_g)
 
+def _pack_ext_c_args(ext_maps):
+    """Pack optional 6-table ext_maps into ctypes pointer/count arrays (retaining numpy refs)."""
+    if not ext_maps or not any(em is not None and int(em[1]) > 0 for em in ext_maps):
+        return None
+    l1_ptrs = (ctypes.c_void_p * 6)()
+    l2_ptrs = (ctypes.c_void_p * 6)()
+    m1_arr = (ctypes.c_int32 * 6)()
+    m2_arr = (ctypes.c_int32 * 6)()
+    keep = []
+    for t in range(6):
+        em = ext_maps[t] if t < len(ext_maps) else None
+        if em is not None and int(em[1]) > 0:
+            a1 = np.ascontiguousarray(em[0], dtype=np.int32)
+            keep.append(a1)
+            l1_ptrs[t] = a1.ctypes.data
+            m1_arr[t] = int(em[1])
+            if em[2] is not None and int(em[3]) > 0:
+                a2 = np.ascontiguousarray(em[2], dtype=np.int32)
+                keep.append(a2)
+                l2_ptrs[t] = a2.ctypes.data
+                m2_arr[t] = int(em[3])
+    return l1_ptrs, m1_arr, l2_ptrs, m2_arr, keep
+
+
 def prefilter_unified_fast(
     win_q_idx, win_q_off, win_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
@@ -1329,8 +1942,9 @@ def prefilter_unified_fast(
     *,
     q_3di_prof_flat=None,
     nb_only: bool = False,
+    ext_maps=None,
 ):
-    """Unified CPU prefilter: C++ parallel backend when compiled (ABI v8), Numba fallback otherwise."""
+    """Unified CPU prefilter: C++ parallel backend when compiled, Numba fallback otherwise."""
     W = len(win_q_idx)
     if W == 0 or n_targets <= 0:
         return np.full((W, top_k_out), -1, dtype=np.int32), np.zeros((W, top_k_out), dtype=np.float32)
@@ -1349,9 +1963,17 @@ def prefilter_unified_fast(
         cand_t = np.full((W, top_k_out), -1, dtype=np.int32)
         cand_s = np.zeros((W, top_k_out), dtype=np.float32)
         tb_ptr = t_bias_flat.ctypes.data if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else 0
-        if use_3di and q_3di_prof_flat is not None and hasattr(_FAST_PREF_LIB, 'prefilter_unified_prof_cpp'):
-            qp_c = np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8)
-            _FAST_PREF_LIB.prefilter_unified_prof_cpp(
+        packed_ext = _pack_ext_c_args(ext_maps)
+        if hasattr(_FAST_PREF_LIB, 'prefilter_unified_prof_ext_cpp') and (packed_ext is not None or (use_3di and q_3di_prof_flat is not None)):
+            if nb_only and (not use_3di or q_3di_prof_flat is None):
+                return cand_t, cand_s
+            qp_c = np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8) if (use_3di and q_3di_prof_flat is not None) else None
+            e_l1, e_m1, e_l2, e_m2 = (
+                (ctypes.addressof(packed_ext[0]), ctypes.addressof(packed_ext[1]),
+                 ctypes.addressof(packed_ext[2]), ctypes.addressof(packed_ext[3]))
+                if packed_ext is not None else (0, 0, 0, 0)
+            )
+            _FAST_PREF_LIB.prefilter_unified_prof_ext_cpp(
                 int(W), wq.ctypes.data, wo.ctypes.data, wl.ctypes.data,
                 q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
                 q_alpha_flat.ctypes.data, q_bias_flat.ctypes.data,
@@ -1367,7 +1989,9 @@ def prefilter_unified_fast(
                 1 if use_aa else 0, 1 if use_3di else 0,
                 int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride),
                 cand_t.ctypes.data, cand_s.ctypes.data,
-                qp_c.ctypes.data, int(NB_DROP_KA_INT8) if nb_only else 0, float(NB_MIN_INFO_NATS), 1 if nb_only else 0,
+                qp_c.ctypes.data if qp_c is not None else 0,
+                int(NB_DROP_KA_INT8) if nb_only else 0, float(NB_MIN_INFO_NATS), 1 if nb_only else 0,
+                e_l1, e_m1, e_l2, e_m2,
             )
             return cand_t, cand_s
         if nb_only:
@@ -1401,6 +2025,7 @@ def prefilter_unified_fast(
         d5_ind, d5_t, d5_p_u32, d5s_ind, d5s_t, d5s_p_u32,
         int(n_targets), int(top_k_out), int(max_df), float(min_u_score), bool(use_aa), bool(use_3di),
         int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride), _M11_OFFS, _T3D_OFFS,
+        ext_maps=ext_maps,
     )
 
 
@@ -1440,3 +2065,102 @@ def count_block_seed_df(
     # CPU fallback using build_block_seed_csr with max_df=0 (no per-block drop!)
     csr0 = build_block_seed_csr(t_offsets, t_aa, t_3di, seed_params=(wm, nm, w3, n3, 0))
     return tuple((csr0[f"{nm_t}_ind"][1:] - csr0[f"{nm_t}_ind"][:-1]).astype(np.int64) for nm_t in ("m6", "m6s", "m6a", "m6b", "d5", "d5s"))
+
+
+def count_ext_block_seed_level(
+    t_offsets: np.ndarray, t_aa: np.ndarray, t_3di: np.ndarray,
+    seed_params: tuple[int, int, int, int, int],
+    tbl: int, l1_id: np.ndarray, m1: int, l2_id: np.ndarray, m2: int, level: int,
+    t_gpu: dict | None = None, stride: int = 1,
+) -> np.ndarray:
+    """Count exact Level-1 (w+1) or Level-2 (w+2) extended-seed frequencies for one block & table."""
+    wm, nm, w3, n3, _ = seed_params
+    alpha = 12 if tbl < 4 else 21
+    out_n = (m1 * alpha) if level == 1 else (m2 * alpha)
+    if out_n <= 0 or m1 <= 0:
+        return np.zeros(0, dtype=np.int64)
+    if t_gpu is not None and _CUDA_COUNT_EXT is not None:
+        offsets = t_gpu["t_offsets"]
+        n_targets = offsets.numel() - 1
+        n_aa = t_gpu["t_aa"].numel()
+        if n_targets > 0 and n_aa < (1 << 31) and n_targets < (1 << 31):
+            dev = offsets.device
+            xp = backend(dev)
+            with xp.cuda.device(dev):
+                stream = xp.cuda.current_stream(dev).cuda_stream
+                aa2m11 = to_device(np.ascontiguousarray(AA_TO_M11, dtype=np.uint8), dev)
+                l1_d = to_device(np.ascontiguousarray(l1_id, dtype=np.int32), dev)
+                l2_d = to_device(np.ascontiguousarray(l2_id, dtype=np.int32), dev) if (m2 > 0 and l2_id is not None and len(l2_id) > 0) else None
+                out_d = xp.zeros(out_n, dtype=xp.int32, device=dev)
+                rc = _CUDA_COUNT_EXT(
+                    n_targets, offsets.data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                    aa2m11.data_ptr(), int(tbl), int(wm), int(nm), int(w3), int(n3), max(1, int(stride)),
+                    l1_d.data_ptr(), int(m1), l2_d.data_ptr() if l2_d is not None else 0, int(m2),
+                    int(level), out_d.data_ptr(), stream,
+                )
+                if rc:
+                    raise RuntimeError(f"CUDA count_ext_seed_level failed with error {rc}")
+                return to_host(out_d).astype(np.int64)
+    to_c = np.ascontiguousarray(t_offsets, dtype=np.int64)
+    ta_c = np.ascontiguousarray(t_aa, dtype=np.uint8)
+    t3_c = np.ascontiguousarray(t_3di, dtype=np.uint8)
+    m11_c = np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)
+    l1_c = np.ascontiguousarray(l1_id, dtype=np.int32)
+    l2_c = np.ascontiguousarray(l2_id, dtype=np.int32) if (m2 > 0 and l2_id is not None and len(l2_id) > 0) else _EMPTY_I32
+    if _FAST_PREF_LIB is not None and hasattr(_FAST_PREF_LIB, "count_ext_seed_level_cpp"):
+        out_c = np.zeros(out_n, dtype=np.int64)
+        _FAST_PREF_LIB.count_ext_seed_level_cpp(
+            int(len(to_c) - 1), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
+            int(tbl), int(wm), int(nm), int(w3), int(n3), max(1, int(stride)),
+            l1_c.ctypes.data, int(m1), l2_c.ctypes.data if m2 > 0 else 0, int(m2), int(level), out_c.ctypes.data,
+        )
+        return out_c
+    return _count_ext_seed_level_nb(
+        to_c, ta_c, t3_c, m11_c, int(tbl), int(wm), int(nm), int(w3), int(n3), max(1, int(stride)),
+        _M11_OFFS, _T3D_OFFS, l1_c, int(m1), l2_c, int(m2), int(level),
+    )
+
+
+def count_global_seed_df_blocks(
+    blocks: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    seed_params: tuple[int, int, int, int, int],
+) -> tuple:
+    """Compute exact global multi-level (base + w+1 + w+2) seed DF maps across split blocks (1b == Nb == shufNb)."""
+    wm, nm, w3, n3, max_df = seed_params
+    tot_base = None
+    for bo, ba, b3 in blocks:
+        c_b = count_block_seed_df(bo, ba, b3, seed_params, t_gpu=None)
+        if tot_base is None:
+            tot_base = [c.copy() for c in c_b]
+        else:
+            for ti in range(6):
+                tot_base[ti] += c_b[ti]
+    if tot_base is None:
+        return tuple(np.zeros(nm if i < 4 else n3, dtype=np.int64) for i in range(6))
+    if max_df <= 0:
+        return tuple(np.ascontiguousarray(c, dtype=np.int64) for c in tot_base)
+
+    out_maps = []
+    for tbl in range(6):
+        c0 = np.ascontiguousarray(tot_base[tbl], dtype=np.int64)
+        l1_id, m1 = _make_ext_id_map(c0, int(max_df))
+        if m1 == 0:
+            out_maps.append(c0)
+            continue
+        alpha = 12 if tbl < 4 else 21
+        c1 = np.zeros(m1 * alpha, dtype=np.int64)
+        for bo, ba, b3 in blocks:
+            c1 += count_ext_block_seed_level(bo, ba, b3, seed_params, tbl, l1_id, m1, _EMPTY_I32, 0, 1)
+        l2_id, m2 = _make_ext_id_map(c1, int(max_df))
+        c2 = np.zeros(m2 * alpha, dtype=np.int64)
+        if m2 > 0:
+            for bo, ba, b3 in blocks:
+                c2 += count_ext_block_seed_level(bo, ba, b3, seed_params, tbl, l1_id, m1, l2_id, m2, 2)
+        c0_eff = c0.copy()
+        c0_eff[l1_id >= 0] = 0
+        c1_eff = c1.copy()
+        if m2 > 0:
+            c1_eff[l2_id >= 0] = 0
+        gdf_all = np.ascontiguousarray(np.concatenate([c0_eff, c1_eff, c2]), dtype=np.int64)
+        out_maps.append(wrap_ext_seed_df(c0, (gdf_all, l1_id, m1, l2_id, m2)))
+    return tuple(out_maps)

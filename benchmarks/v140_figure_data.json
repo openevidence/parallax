@@ -1,5 +1,5 @@
 {
-  "version": "v1.4.3",
+  "version": "v1.5.0",
   "open_empirical_constants": 0,
   "provenance": {
     "parallax_gpu": "Same-machine NVIDIA H100 80GB paired benchmark (fresh isolated OS subprocesses, -e 10, Foldseek-standard superfamily AUC1 excluding same-family hits)",
@@ -10,9 +10,9 @@
   "panel_a_open_structural_sf_auc1": [
     {
       "task": "SCOPe40\nProtein",
-      "parallax_gpu": 0.6979,
+      "parallax_gpu": 0.69804,
       "parallax_gpu_n1": 0.6797,
-      "parallax_fast": 0.2131,
+      "parallax_fast": 0.21308,
       "foldseek_prostt5_s95": 0.593,
       "foldseek_prostt5_gpu1": 0.5887,
       "foldseek_prostt5_2pass": 0.5752,
@@ -23,9 +23,9 @@
     },
     {
       "task": "CATH40\nProtein",
-      "parallax_gpu": 0.6561,
+      "parallax_gpu": 0.65798,
       "parallax_gpu_n1": 0.6378,
-      "parallax_fast": 0.2328,
+      "parallax_fast": 0.23284,
       "foldseek_prostt5_s95": 0.5421,
       "foldseek_prostt5_gpu1": 0.5362,
       "foldseek_prostt5_2pass": 0.5344,
@@ -36,8 +36,8 @@
     },
     {
       "task": "CATH40\nFull DNA",
-      "parallax_gpu": 0.65,
-      "parallax_fast": 0.2272,
+      "parallax_gpu": 0.65149,
+      "parallax_fast": 0.22718,
       "foldseek_prostt5_s95": null,
       "diamond_best": 0.2254,
       "mmseqs2": 0.1954,
@@ -45,8 +45,8 @@
     },
     {
       "task": "CATH40\n300 bp",
-      "parallax_gpu": 0.5656,
-      "parallax_fast": 0.1834,
+      "parallax_gpu": 0.56769,
+      "parallax_fast": 0.18337,
       "foldseek_prostt5_s95": null,
       "diamond_best": 0.1802,
       "mmseqs2": 0.1578,
@@ -54,8 +54,8 @@
     },
     {
       "task": "CATH40\n150 bp",
-      "parallax_gpu": 0.3485,
-      "parallax_fast": 0.0959,
+      "parallax_gpu": 0.34914,
+      "parallax_fast": 0.09592,
       "foldseek_prostt5_s95": null,
       "diamond_best": 0.0905,
       "mmseqs2": 0.0833,
@@ -63,8 +63,8 @@
     },
     {
       "task": "CATH40\n5% Frameshift",
-      "parallax_gpu": 0.6087,
-      "parallax_fast": 0.1039,
+      "parallax_gpu": 0.60907,
+      "parallax_fast": 0.10385,
       "foldseek_prostt5_s95": null,
       "diamond_best": 0.0896,
       "mmseqs2": 0.05,
@@ -74,44 +74,44 @@
   "panel_b_strict_disjoint30_sf_and_f1": [
     {
       "task": "CATH40 Protein",
-      "sf_gpu": 0.7112,
+      "sf_gpu": 0.71322,
       "f1_gpu": 0.8958,
-      "sf_fast": 0.2291,
+      "sf_fast": 0.22913,
       "dec_1e3": 1
     },
     {
       "task": "CATH40 Full DNA",
-      "sf_gpu": 0.7015,
+      "sf_gpu": 0.70118,
       "f1_gpu": 0.8958,
-      "sf_fast": 0.2247,
+      "sf_fast": 0.22473,
       "dec_1e3": 1
     },
     {
       "task": "SCOPe40 Protein",
-      "sf_gpu": 0.6774,
-      "f1_gpu": 0.8209,
-      "sf_fast": 0.152,
+      "sf_gpu": 0.67741,
+      "f1_gpu": 0.82088,
+      "sf_fast": 0.15205,
       "dec_1e3": 0
     },
     {
       "task": "CATH40 300 bp",
-      "sf_gpu": 0.5735,
-      "f1_gpu": 0.7854,
-      "sf_fast": 0.1809,
+      "sf_gpu": 0.57335,
+      "f1_gpu": 0.78543,
+      "sf_fast": 0.18094,
       "dec_1e3": 0
     },
     {
       "task": "CATH40 5% Frameshift",
-      "sf_gpu": 0.3512,
-      "f1_gpu": 0.5296,
-      "sf_fast": 0.0927,
+      "sf_gpu": 0.35049,
+      "f1_gpu": 0.52955,
+      "sf_fast": 0.09413,
       "dec_1e3": 0
     },
     {
       "task": "CATH40 150 bp",
-      "sf_gpu": 0.2501,
-      "f1_gpu": 0.3282,
-      "sf_fast": 0.0948,
+      "sf_gpu": 0.25159,
+      "f1_gpu": 0.32819,
+      "sf_fast": 0.09476,
       "dec_1e3": 0
     }
   ],
@@ -120,9 +120,9 @@
     "methods_at_1e5": [
       {
         "label": "PARALLAX (GPU)",
-        "genes": 1631,
-        "genes_1e3": 1770,
-        "pct": 70.4
+        "genes": 1637,
+        "genes_1e3": 1773,
+        "pct": 70.7
       },
       {
         "label": "DIAMOND --ultra -F 15",
@@ -196,8 +196,8 @@
       "cpu_intron_bridged": "150/150",
       "gpu_vram_scope_cath_gib": 2.05,
       "gpu_total_scope_cath_gib": 3.09,
-      "gpu_vram_558k_gib": 2.52,
-      "gpu_total_558k_gib": 6.67,
+      "gpu_vram_558k_gib": 2.71,
+      "gpu_total_558k_gib": 7.52,
       "foldseek_vram_gib": 3.22,
       "foldseek_total_gib": 4.0
     }

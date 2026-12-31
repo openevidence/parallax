@@ -883,14 +883,14 @@ def test_fast_layer3_post_dedup_and_bounded_multiwindow_reverse_dp(tmp_path, mon
     l3_pairs[0] = 0
     q_prot = tmp_path / "q_prot.faa"; q_prot.write_text(f">qp\n{strong_dom}\n")
     o_tn = tmp_path / "o_tn.tsv"
-    fc.fast_tblastn(q_prot, q_mw, out_tsv=o_tn, evalue=1e-3, quiet=True)
+    fc.fast_tblastn(q_prot, q_mw, out_tsv=o_tn, evalue=1e-3, max_hsps=1, quiet=True)
     assert len(o_tn.read_text().splitlines()) == 1
     assert l3_pairs[0] == 1, f"Expected tblastn multi-window Layer-3 pairs == 1, got {l3_pairs[0]}"
 
     l3_pairs[0] = 0
     q_short = tmp_path / "q_short.fna"; q_short.write_text(f">qs\n{to_dna(strong_dom)}\n")
     o_tx = tmp_path / "o_tx.tsv"
-    fc.fast_tblastx(q_mw, q_short, out_tsv=o_tx, evalue=1e-3, quiet=True)
+    fc.fast_tblastx(q_mw, q_short, out_tsv=o_tx, evalue=1e-3, max_hsps=1, quiet=True)
     assert len(o_tx.read_text().splitlines()) == 1
     assert l3_pairs[0] <= 6, f"Expected tblastx multi-window Layer-3 pairs <= 6 (1/frame), got {l3_pairs[0]}"
 
@@ -1634,7 +1634,10 @@ def test_fast_translated_rescoring_uses_unrounded_evalues(tmp_path):
     for cut in (rows[60], rows[180], rows[300]):
         ev = float(cut.split("\t")[10])
         assert p_rows(mixed, evalue=ev) == p_rows(alone, evalue=ev)
-    assert p_rows(mixed, max_target_seqs=100) == rows[:100]
+    top100_sids = set(list(dict.fromkeys(r.split("\t")[1] for r in rows))[:100])
+    assert p_rows(mixed, max_target_seqs=100) == [r for r in rows if r.split("\t")[1] in top100_sids]
+    rows_1 = p_rows(alone, max_hsps=1)
+    assert p_rows(mixed, max_target_seqs=100, max_hsps=1) == rows_1[:100]
 
     # tblastx: subjects must rank like the blastx search over the same six-frame index.
     q_nt = tmp_path / "q.fna"; q_nt.write_text(f">q\n{nt}\n")
@@ -1643,9 +1646,12 @@ def test_fast_translated_rescoring_uses_unrounded_evalues(tmp_path):
     fc.fast_search(q_nt, db, bx, mode="blastx", max_target_seqs=3000, quiet=True)
     frame_meta = json.loads((db / "tblastx_frame_meta.json").read_text())
     want = list(dict.fromkeys(frame_meta[ln.split("\t")[1]][0] for ln in bx.read_text().splitlines()))
-    got = [ln.split("\t")[1] for ln in tx.read_text().splitlines()]
+    got = list(dict.fromkeys(ln.split("\t")[1] for ln in tx.read_text().splitlines()))
     assert len(got) > 300
     assert got == want
+    tx1 = tmp_path / "tx1.tsv"
+    fc.fast_tblastx(q_nt, subj, tx1, subject_db=db, max_hsps=1, quiet=True)
+    assert [ln.split("\t")[1] for ln in tx1.read_text().splitlines()] == want
 
 
 def test_pr27_fast_tblastn_unrounded_bitscore_tiebreak(monkeypatch, tmp_path):

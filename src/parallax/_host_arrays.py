@@ -9,7 +9,7 @@ import numpy as np
 from . import tables as t, dp as d, evalue as e
 
 _I, _L, _D, _P = C.c_int32, C.c_int64, C.c_double, C.c_void_p
-ARRAYS_ABI_VERSION = 12
+ARRAYS_ABI_VERSION = 13
 _EXT = ".dylib" if sys.platform == "darwin" else ".so"
 
 

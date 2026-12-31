@@ -439,7 +439,7 @@ def test_issue2_symmetric_stop_penalty_across_all_kernels():
     for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
         if lib is not None:
             fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
-            assert int(fn()) == 26
+            assert int(fn()) == 27
     # Also verify CUDA DP stop-codon symmetry when GPU is available
     import torch
     if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
@@ -474,7 +474,7 @@ def test_native_loader_search_order_and_abi_guard():
     assert package.name == "parallax"
     assert folders[1] == package / "_native"
     assert folders[2:] == [_native_cache_dir(create=False)]
-    assert NATIVE_ABI_VERSION == 26
+    assert NATIVE_ABI_VERSION == 27
     lib = load_native_cpu_lib()
     if lib is not None:
         assert loaded_cpu_lib_path() in paths

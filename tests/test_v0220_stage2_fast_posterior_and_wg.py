@@ -126,12 +126,25 @@ def test_fast_tblastx_35kb_revcomp_invariant_and_zero_tile_self_donation(tmp_pat
     r_ov = [ln.split("\t") for ln in o_ov.read_text().splitlines() if ln.strip()]
     r_rc = [ln.split("\t") for ln in o_rc.read_text().splitlines() if ln.strip()]
     r_in = [ln.split("\t") for ln in o_in.read_text().splitlines() if ln.strip()]
-    assert len(r_ov) == 1 and len(r_rc) == 1 and len(r_in) == 1
-    assert r_ov[0][10] == r_rc[0][10] and r_ov[0][11] == r_rc[0][11]
-    assert int(r_rc[0][8]) == len(chr_ov) + 1 - int(r_ov[0][8])
-    assert int(r_rc[0][9]) == len(chr_ov) + 1 - int(r_ov[0][9])
+    # Exact revcomp invariance across ALL emitted HSPs, zero tile self-donation on the real gene (E <= 1e-3),
+    # and strict single-hit behavior under max_hsps=1!
+    assert len(r_ov) == len(r_rc) >= 1 and len(r_in) >= 1
+    assert len([r for r in r_ov if float(r[10]) <= 1e-3]) == 1
+    assert len([r for r in r_rc if float(r[10]) <= 1e-3]) == 1
+    assert len([r for r in r_in if float(r[10]) <= 1e-3]) == 1
+    for ho, hr in zip(r_ov, r_rc):
+        assert ho[10] == hr[10] and ho[11] == hr[11]
+        assert int(hr[8]) == len(chr_ov) + 1 - int(ho[8])
+        assert int(hr[9]) == len(chr_ov) + 1 - int(ho[9])
     ev_ov, ev_in = float(r_ov[0][10]), float(r_in[0][10])
     assert ev_ov / max(1e-300, ev_in) >= 0.5 and ev_in / max(1e-300, ev_ov) >= 0.5
+    o_ov1, o_rc1, o_in1 = tmp_path / "ov1.tsv", tmp_path / "rc1.tsv", tmp_path / "in1.tsv"
+    fc.fast_tblastx(q_fna, s_ov,    out_tsv=o_ov1, evalue=10.0, max_hsps=1, quiet=True)
+    fc.fast_tblastx(q_fna, s_ov_rc, out_tsv=o_rc1, evalue=10.0, max_hsps=1, quiet=True)
+    fc.fast_tblastx(q_fna, s_in,    out_tsv=o_in1, evalue=10.0, max_hsps=1, quiet=True)
+    assert len([ln for ln in o_ov1.read_text().splitlines() if ln.strip()]) == 1
+    assert len([ln for ln in o_rc1.read_text().splitlines() if ln.strip()]) == 1
+    assert len([ln for ln in o_in1.read_text().splitlines() if ln.strip()]) == 1
 
 
 def test_correlated_paralog_famdb_null_zero_strict_fps(tmp_path):

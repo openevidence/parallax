@@ -5,7 +5,7 @@ from typing import NamedTuple
 from ._host_arrays import target_names, target_titles
 import numpy as np
 
-from ._chaining import _LN2, chain_cross_tile_hsps, erlang_chain_evalue_bits
+from ._chaining import _LN2, ReportedSegments, background_excess, chain_cross_tile_hsps, crowded_areas, gap_choices, log2_closer_gaps, log2_rank, erlang_chain_evalue_bits
 from .tables import BLOSUM62_NATS, CALIBRATED_GE, CALIBRATED_GE_J, MAT3DI_NATS
 
 # Exact Gotoh positivity theorem (zero tuning constants): in any single positive-score local alignment
@@ -413,7 +413,7 @@ class Clusters(NamedTuple):
     multi: np.ndarray
     start: np.ndarray
     length: np.ndarray
-    spliced: dict[int, list[tuple[int, int, int, bool]]] | None = None
+    spliced: dict[int, list[tuple]] | None = None  # exons: window row, offset, length, multi-window, excess bits
 
 
 def _chain_spliced_level2(
@@ -429,8 +429,9 @@ def _chain_spliced_level2(
 
     Runs strictly on (rank, strand) groups with >= 2 Level-1 exon clusters (0.00 ms on
     single-exon reads). Uses exact Karlin-Altschul logarithmic intron placement entropy
-    log2(4 * (1 + dq) * (1 + |dt|)) plus canonical GT-AG / GC-AG splice preference during
-    DP selection, verified by strictly conservative Erlang sum-statistics.
+    log2(choices * (1 + dq) * (1 + dt)) (`gap_choices`) plus canonical GT-AG / GC-AG splice preference during
+    DP selection, verified by strictly conservative Erlang sum-statistics. The gap must also be
+    shorter than chance explains, given the other hits of this pair (`log2_rank`).
     """
     n_c = len(winners)
     if n_c <= 1:
@@ -463,7 +464,7 @@ def _chain_spliced_level2(
     out_winners: list[int] = []
     out_ranks: list[int] = []
     out_multi: list[tuple[int, int]] = []
-    spliced_map: dict[int, list[tuple[int, int, int, bool]]] = {}
+    spliced_map: dict[int, list[tuple]] = {}
 
     grouped = g_sizes > 1
     for gs, gsz in zip(g_starts[grouped].tolist(), g_sizes[grouped].tolist()):
@@ -495,11 +496,20 @@ def _chain_spliced_level2(
         has_dna = (dna_flat is not None and dna_offs is not None and q_nt_lens is not None and qi_val < len(q_nt_lens))
         d_start = int(dna_offs[qi_val]) if has_dna else 0
         d_len = int(q_nt_lens[qi_val]) if has_dna else 0
+        ti_val = int(h.target[exons[0][6]])
+        q_len = int(q_nt_lens[qi_val]) if q_nt_lens is not None else max(x[1] for x in exons)
+        t_len = int(h.block.t_offsets[ti_val + 1] - h.block.t_offsets[ti_val])
+        log2_space = math.log2(max(1.0, float(q_len) * float(t_len)))
+        choices = gap_choices(q_len, t_len)
+        ex_bits = [x[5] for x in exons]
+        rank = log2_rank(ex_bits, [x[0] for x in exons], [x[1] - 1 for x in exons], [x[2] for x in exons], [x[3] for x in exons])
+        excess = background_excess(ex_bits, rank, log2_space).tolist()
+        rank = rank.tolist()
 
         remaining = list(range(len(exons)))
         while remaining:
             m = len(remaining)
-            dp_sc = [exons[remaining[u]][5] for u in range(m)]
+            dp_sc = [exons[k][5] - excess[k] for k in remaining]
             dp_prev = [-1] * m
             for v in range(1, m):
                 q0_v, q1_v, t0_v, t1_v, _, b_v = exons[remaining[v]][:6]
@@ -519,10 +529,14 @@ def _chain_spliced_level2(
                     if f_v <= 0.0:
                         continue
                     dq = max(0, q0_v - q1_u)
-                    dt = t0_v - t1_u - 1
-                    area_uv = 4.0 * float(1 + dq) * float(1 + abs(dt))
-                    gain = f_v * b_v - math.log2(area_uv)
+                    # An alignment that runs on past its splice site gives up the score of the overlap
+                    # (``f_v``). That costs more than the choice of its length, so it is no gap as well.
+                    dt = max(0, t0_v - t1_u - 1)
+                    gap = float(1 + dq) * float(1 + dt)
+                    gain = f_v * b_v - excess[remaining[v]] - math.log2(choices * gap)
                     if gain <= 0.0:
+                        continue
+                    if log2_space - rank[remaining[u]] - rank[remaining[v]] <= log2_closer_gaps(gap, q_len, t_len):
                         continue
                     # Canonical splice-site tie-breaking preference in DP selection (GT..AG +4 bits,
                     # GC..AG +2 bits; strictly conservative unbonused Erlang E-value gates final acceptance!)
@@ -559,9 +573,9 @@ def _chain_spliced_level2(
                         ov_t = max(0, ex_p[3] - ex_u[2] + 1)
                         fr_l.append(max(0.0, float(lt_v - ov_t)) / float(lt_v))
                         dq = max(0, ex_u[0] - ex_p[1])
-                        dt = ex_u[2] - ex_p[3] - 1
-                        ga_l.append(4.0 * float(1 + dq) * float(1 + abs(dt)))
-                _, _, improved = erlang_chain_evalue_bits(ev_l, bt_l, ga_l, fr_l)
+                        dt = max(0, ex_u[2] - ex_p[3] - 1)
+                        ga_l.append(choices * float(1 + dq) * float(1 + dt))
+                _, _, improved = erlang_chain_evalue_bits(ev_l, bt_l, crowded_areas(ga_l, [excess[remaining[u]] for u in chain_loc]), fr_l)
                 accepted_chain = improved
 
             if accepted_chain:
@@ -571,9 +585,18 @@ def _chain_spliced_level2(
                 new_i = len(out_winners)
                 out_winners.append(best_ex[6])
                 out_ranks.append(int(ranks[best_ex[10]]))
-                spliced_map[new_i] = [(ex_u[6], ex_u[7], ex_u[8], ex_u[9]) for ex_u in chain_exons]
-                used = set(chain_loc)
-                remaining = [remaining[u] for u in range(m) if u not in used]
+                spliced_map[new_i] = [
+                    (ex_u[6], ex_u[7], ex_u[8], ex_u[9], excess[remaining[loc_u]]) for ex_u, loc_u in zip(chain_exons, chain_loc)
+                ]
+                # Overlapping windows hold second copies of the same exons. Left behind, they would
+                # form a second, incomplete chain over the same gene.
+                used = ReportedSegments()
+                used.add([(x[0], x[1] - 1, x[2], x[3]) for x in chain_exons])
+                taken = set(chain_loc)
+                remaining = [
+                    k for u, k in enumerate(remaining)
+                    if u not in taken and not used.same_as([(exons[k][0], exons[k][1] - 1, exons[k][2], exons[k][3])])
+                ]
             else:
                 # Emit the single best remaining exon unchanged
                 ex_u = exons[remaining[best_end]]
@@ -607,6 +630,16 @@ def _chain_spliced_level2(
     )
 
 
+def _chain_exons(h, winners, ranks, multi, start, length, qdata=None) -> Clusters:
+    nao = None if qdata is None else qdata.get("_nuc_area_override")
+    if nao is not None and nao[0] == "tblastx":
+        # Both sides are DNA here. A skipped stretch of the translated target is an intron or the
+        # next gene, not a deletion, so exons are chained once, in genome coordinates, by
+        # `chain_cross_tile_hsps`.
+        return Clusters(winners, ranks, multi, start, length, None)
+    return _chain_spliced_level2(h, winners, ranks, multi, start, length, qdata=qdata)
+
+
 def clusters(h, max_targets, rvq_cb=None, qdata=None):
     from ._host_arrays import cluster_windows
     nt_per_aa = gotoh_nt_per_target_aa(rvq_cb)
@@ -614,7 +647,7 @@ def clusters(h, max_targets, rvq_cb=None, qdata=None):
     if result is not None:
         if not len(result[0]):
             return None
-        return _chain_spliced_level2(h, *result, qdata=qdata)
+        return _chain_exons(h, *result, qdata=qdata)
     # Incoming windows are in stable ascending (query, E, -bits) order. A target's
     # first positive-length window sets its rank, including ties at the retention cut.
     valid = np.flatnonzero(h.trace[:, 4] > 0)
@@ -682,12 +715,45 @@ def clusters(h, max_targets, rvq_cb=None, qdata=None):
     offsets = h.off[r]
     lo_span = np.minimum.reduceat(offsets, starts)[multi]
     hi_span = np.maximum.reduceat(offsets + h.span[r], starts)[multi]
-    return _chain_spliced_level2(h, winners, rank[starts], multi, lo_span, hi_span - lo_span, qdata=qdata)
+    return _chain_exons(h, winners, rank[starts], multi, lo_span, hi_span - lo_span, qdata=qdata)
 
 
-def select_hsps(h, c, trace, offset, max_hsps, q_lengths):
+def _select_around_exons(h, c, trace, offset, max_hsps, q_lengths, exons):
+    """`select_hsps` where ``exons[cluster]`` lists the exons of a chained hit: another hit of the
+    target overlaps it only on those exons, not in between."""
+    chained = np.isin(c.rank, c.rank[np.fromiter(exons, np.int64, len(exons))])
+    plain = np.flatnonzero(~chained)
+    kept = plain[select_hsps(h, c._replace(winners=c.winners[plain], rank=c.rank[plain]), trace[plain],
+                             offset[plain], max_hsps, q_lengths)] if len(plain) else plain
+    todo = np.flatnonzero(chained)
+    i = c.winners[todo]
+    todo = todo[np.lexsort((-h.bits[i], h.ev[i], c.rank[todo]))]
+    picked, rank, reported = [], -1, None
+    for k in todo.tolist():
+        if c.rank[k] != rank:
+            rank, reported = c.rank[k], ReportedSegments()
+        if len(reported.size) >= max_hsps:
+            continue
+        si = int(h.si[c.winners[k]])
+        spans = [(q0, q1) for _, _, q0, q1, _, _ in exons[k]] if k in exons else [
+            (int(offset[k]) + int(trace[k, 0]), int(offset[k]) + int(trace[k, 1]) + 3)]
+        if si & 1:
+            n = int(q_lengths[si >> 1])
+            spans = [(n - q1, n - q0) for q0, q1 in spans]
+        boxes = [(0, 0, q0 + 1, q1) for q0, q1 in spans]
+        if not reported.same_as(boxes, subject_only=True):
+            reported.add(boxes)
+            picked.append(k)
+    kept = np.r_[kept, np.asarray(picked, dtype=np.int64)]
+    # Both parts are in reporting order, and no target is in both.
+    return kept[np.argsort(c.rank[kept], kind="stable")]
+
+
+def select_hsps(h, c, trace, offset, max_hsps, q_lengths, exons=None):
     # Ordered by target rank, then initial window E/bit score. Traceback changes
     # coordinates and length, not the score. Stable ties keep strand/cluster order.
+    if exons and max_hsps > 1:
+        return _select_around_exons(h, c, trace, offset, max_hsps, q_lengths, exons)
     i = c.winners
     from ._host_arrays import segment_order
     order = segment_order(c.rank, hits=h, source=i, path=(trace, offset, max_hsps, q_lengths))
@@ -764,8 +830,8 @@ def rows(h, c, trace, offset, selected, qdata, spliced_exons=None):
                             'g_ti': block.global_t_offset + loc, 'block_id': block.block_id, 'loc_ti': loc,
                             'si': si, 'strand': strand, 'ch_j': ch, 'win_off': win_off, 'win_len': win_len,
                             's_qstart': q0, 's_qend': q1,
-                            **({'_spliced_exons': spliced_exons[(block.block_id, loc, si, q0, q1)]}
-                               if (spliced_exons and (block.block_id, loc, si, q0, q1) in spliced_exons) else {})})
+                            **({'_spliced_exons': spliced_exons[(block.block_id, loc, si, q0, q1, t0, t1, alen)]}
+                               if (spliced_exons and (block.block_id, loc, si, q0, q1, t0, t1, alen) in spliced_exons) else {})})
         yield out
 
 class Chains:
@@ -832,8 +898,8 @@ class Chains:
                         'g_ti': source.global_t_offset + row, 'block_id': source.block_id, 'loc_ti': row,
                         'si': si, 'strand': strand, 'ch_j': bool(ch), 'win_off': win_off, 'win_len': win_len,
                         's_qstart': q0, 's_qend': q1,
-                        **({'_spliced_exons': self.spliced_exons[(source.block_id, row, si, q0, q1)]}
-                           if (self.spliced_exons and (source.block_id, row, si, q0, q1) in self.spliced_exons) else {})})
+                        **({'_spliced_exons': self.spliced_exons[(source.block_id, row, si, q0, q1, t0, t1, alen)]}
+                           if (self.spliced_exons and (source.block_id, row, si, q0, q1, t0, t1, alen) in self.spliced_exons) else {})})
         return out
 
     def write_default(self, path, handle, threshold, max_targets=None):

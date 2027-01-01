@@ -41,7 +41,7 @@ def _read_tsv_rows(path: Path) -> list[dict]:
 def test_derived_fano_and_unseeded_band_quantities():
     """Verify exact derived PG(2, 2) and Karlin-Altschul affine unseeded-flank band values."""
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == 14
+    assert int(lib.parallax_seqcpu_abi_version()) == 15
     assert fc.FAST_N_SHAPES == 2 * 2 + 2 + 1 == 7
     b_min = int(np.min(np.rint(BLOSUM62_NATS.astype(float) / fc.HALFBIT_TO_NAT)))
     assert fc.FAST_XDROP == (-b_min) * ((fc.FAST_N_SHAPES + 1) - 4) == 16
@@ -173,7 +173,7 @@ def test_arm64_no_avx2_compile_and_500_pair_bit_exact_parity(tmp_path: Path):
     ])
     lib_avx = fc._load_seqcpu_lib()
     lib_arm = ctypes.CDLL(str(so_noavx))
-    assert int(lib_arm.parallax_seqcpu_abi_version()) == 14
+    assert int(lib_arm.parallax_seqcpu_abi_version()) == 15
     assert int(lib_arm.parallax_seqcpu_has_avx2()) == 0
 
     f_arm = lib_arm.fast_cpu_local_alignment

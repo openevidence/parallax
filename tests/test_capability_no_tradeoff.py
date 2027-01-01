@@ -14,6 +14,8 @@ for eliminating all 3 CAPABILITY_TRADEOFF_HIGH findings:
 """
 from __future__ import annotations
 
+import ctypes
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2085,3 +2087,187 @@ def test_v152_spliced_search_traces_all_hits_in_one_batch(tmp_path, monkeypatch)
     for r in rows:
         assert int(r[9]) - int(r[8]) + 1 >= 530 and 530 <= int(r[3]) <= 560, r
     assert calls["one_by_one"] + calls["batched"] <= 2, calls  # at most one launch per scoring channel
+
+
+def _hit(q0, q1, s0, s1, bits, space_bits, *, qlen, slen, nuc=True, pid=90.0):
+    length = (q1 - q0 + 1) // (3 if nuc else 1)
+    return {"qseqid": "q", "sseqid": "s", "pident": pid, "length": length, "mismatch": 0, "gapopen": 0,
+            "qstart": q0, "qend": q1, "sstart": s0, "send": s1, "evalue": 2.0 ** (space_bits - bits), "bitscore": bits,
+            "qlen": qlen, "slen": slen}
+
+
+def test_v153_chaining_chance_hits_makes_no_significant_hit():
+    """200 chance hits per protein with E between 1 and 10 (the density measured on reversed genomes) must not
+    add up to significance. v1.5.2 chained them into rows with E far below 1e-3."""
+    from parallax._chaining import chain_cross_tile_hsps
+
+    qlen, slen, log2_space = 300, 100_000, math.log2(300 * 100_000)
+    small = {1e-3: 0, 1.0: 0}
+    for seed in range(20):
+        rng, hits = np.random.default_rng(seed), []
+        for _ in range(200):
+            n = int(rng.integers(20, 60))
+            q0, s0 = int(rng.integers(1, qlen - n)), int(rng.integers(1, slen - 3 * n))
+            # The score law is steeper than the E-value says: 200 hits at E <= 10, not 10.
+            hits.append(_hit(q0, q0 + n - 1, s0, s0 + 3 * n - 1, log2_space - math.log2(10) * rng.beta(4, 1), log2_space,
+                             qlen=qlen, slen=slen, nuc=False))
+        ev = [h["evalue"] for h in chain_cross_tile_hsps(hits)]
+        for e in small:
+            small[e] += sum(x <= e for x in ev)
+    assert small[1e-3] == 0 and small[1.0] <= 40, small
+
+
+def test_v153_chain_keeps_gene_copies_in_its_gaps_and_strong_neighbours_apart():
+    """A chain covers its exons, not its introns: a second copy of the middle exon inside the chain's span stays
+    a hit of its own. Two strong hits are one gene only if chance cannot place them as close."""
+    from parallax._chaining import chain_cross_tile_hsps
+
+    L = 100_000
+
+    def hit(q0, s0, n, bits):
+        return _hit(q0, q0 + n - 1, s0, s0 + n - 1, bits, 2 * math.log2(L), qlen=L, slen=L)
+
+    gene = [hit(20_001, 50_001, 600, 250.0), hit(21_000, 51_000, 600, 240.0), hit(22_000, 54_000, 600, 260.0)]
+    copy = hit(21_010, 52_500, 560, 130.0)
+    rows = sorted(chain_cross_tile_hsps([dict(h) for h in gene + [copy]], q_is_nuc=True), key=lambda h: h["evalue"])
+    assert len(rows) == 2, rows
+    assert rows[0]["qstart"] == 20_001 and rows[0]["qend"] == 22_599 and rows[0]["length"] == 600
+    assert (rows[1]["qstart"], rows[1]["sstart"], rows[1]["bitscore"]) == (copy["qstart"], copy["sstart"], copy["bitscore"])
+
+    genes = [hit(1_000 + 14_000 * k, 3_000 + 15_500 * k, 900, 300.0) for k in range(6)]
+    rows = chain_cross_tile_hsps([dict(h) for h in genes], q_is_nuc=True)
+    assert len(rows) == 6, [(h["qstart"], h["qend"], h["evalue"]) for h in rows]
+
+
+def test_v153_gap_and_rank_counts_match_enumeration():
+    from parallax._chaining import gap_choices, log2_closer_gaps, log2_rank
+
+    for q_len, t_len in ((1, 1), (7, 50), (300, 20_000)):
+        count = (1.0 / np.arange(1, q_len + 1)).sum() * (1.0 / np.arange(1, t_len + 1)).sum()
+        assert abs(gap_choices(q_len, t_len) / count - 1.0) < 0.02, (q_len, t_len)
+    for q_len, t_len in ((7, 50), (300, 2_000)):
+        gaps = np.outer(np.arange(1, q_len + 1), np.arange(1, t_len + 1))
+        for area in (1, 9, 120, q_len * t_len // 2, q_len * t_len):
+            exact = np.log2((gaps <= area).sum())
+            assert abs(float(log2_closer_gaps(area, q_len, t_len)) - exact) < 0.35, (q_len, t_len, area, exact)
+
+    # Two windows report the strongest hit; it counts once.
+    rank = log2_rank([90.0, 88.0, 50.0, 40.0], [0, 5, 500, 900], [99, 99, 560, 950], [0, 2, 300, 700], [33, 33, 320, 717])
+    assert np.allclose(rank, np.log2([1, 1, 2, 3])), rank
+
+
+def test_v153_tblastn_alignment_strings_hold_every_reported_exon(tmp_path):
+    """Overlapping windows used to leave a second, incomplete chain with the same ends, whose exon list replaced
+    the full one: ``qseq``/``sseq`` then showed gaps where ``length`` and ``pident`` counted aligned exons."""
+    rng = np.random.default_rng(27)
+    aa20 = np.array(list(tables.AA_ALPHABET[:20]))
+    p_bg = tables.AA_BG_PROBS.astype(np.float64)
+    lengths = [int(x) for x in rng.integers(35, 90, size=7)]
+    lengths[int(rng.integers(1, 6))] = int(rng.integers(150, 260))  # one exon longer than half a window
+    cuts = np.cumsum([0] + lengths).tolist()
+    prot = "".join(rng.choice(aa20, size=cuts[-1], p=p_bg / p_bg.sum()))
+    introns = [int(x) for x in rng.integers(300, 1100, size=6)] + [0]
+    dna = _random_noncoding_dna(900, rng)
+    for a, b, intron in zip(cuts, cuts[1:], introns):
+        dna += _back_translate_aa(_mutate_aa(prot[a:b], 0.05, rng), rng)
+        dna += _random_intron_gt_ag(intron, rng) if intron else _random_noncoding_dna(900, rng)
+    q_fa, s_fa, out = tmp_path / "p.faa", tmp_path / "s.fna", tmp_path / "o.tsv"
+    q_fa.write_text(f">p\n{prot}\n")
+    s_fa.write_text(f">s\n{dna}\n")
+    modes.tblastn(q_fa, s_fa, out_tsv=out, models=_make_zero_torch_models(seed=153), evalue=1e-3, quiet=True,
+                  outfmt="6 qstart qend length pident evalue qseq sseq")
+    best = min((ln.split("\t") for ln in out.read_text().splitlines()), key=lambda r: float(r[4]))
+    same = sum(a == b != "-" for a, b in zip(best[5], best[6]))
+    assert int(best[1]) - int(best[0]) + 1 == len(prot) and same >= 0.9 * len(prot), (best[:5], same)
+    assert abs(same - int(best[2]) * float(best[3]) / 100) <= 1.5, (best[:5], same)
+
+
+def test_v153_fast_tblastx_long_by_long_searches_only_windows_with_evidence(tmp_path, monkeypatch):
+    """Two 120 kb sequences that share three genes: further HSPs are scored in the few windows with evidence, not
+    in every window that holds a chance seed match, and all genes come back."""
+    rng = np.random.default_rng(1531)
+    aa20 = np.array(list(tables.AA_ALPHABET[:20]))
+    p_bg = tables.AA_BG_PROBS.astype(np.float64)
+    a, b, spans = "", "", []
+    for k in range(3):
+        prot = "".join(rng.choice(aa20, size=300, p=p_bg / p_bg.sum()))
+        a += _random_noncoding_dna(30_000, rng)
+        b += _random_noncoding_dna(26_000 + 3_000 * k, rng)
+        spans.append((len(a) + 1, len(b) + 1))
+        a += _back_translate_aa(prot, rng)
+        b += _back_translate_aa(_mutate_aa(prot, 0.15, rng), rng)
+    a += _random_noncoding_dna(120_000 - len(a), rng)
+    b += _random_noncoding_dna(120_000 - len(b), rng)
+    q_fa, s_fa, out = tmp_path / "a.fna", tmp_path / "b.fna", tmp_path / "o.tsv"
+    q_fa.write_text(f">a\n{a}\n")
+    s_fa.write_text(f">b\n{b}\n")
+    lib, scored = fast_cpu._load_seqcpu_lib(), []
+
+    class Counting:
+        def __getattr__(self, name):
+            fn = getattr(lib, name)
+            if name not in ("fast_cpu_sw_b62_batch", "fast_cpu_sw_b62_masked_batch"):
+                return fn
+            return lambda *args: (scored.append(int(args[0])), fn(*args))[1]
+
+    monkeypatch.setattr(fast_cpu, "_SEQCPU_LIB", Counting())
+    fast_cpu.fast_tblastx(q_fa, s_fa, out_tsv=out, evalue=1e-3, quiet=True)
+    rows = [ln.split("\t") for ln in out.read_text().splitlines()]
+    for q0, s0 in spans:
+        boxes = [(*sorted(map(int, r[6:8])), *sorted(map(int, r[8:10]))) for r in rows]
+        assert any(a < q0 + 60 and b > q0 + 840 and c < s0 + 60 and d > s0 + 840 for a, b, c, d in boxes), (q0, s0, rows)
+    # Per gene: its own and both adjacent query tiles on two strands, against up to four subject tiles and frames.
+    assert 0 < sum(scored) <= 3 * 3 * 2 * 4, f"{sum(scored)} windows of 12 kb by 4,000 codons scored for 3 genes"
+
+
+def test_v153_masked_batch_scores_equal_the_traceback_kernel():
+    """The bulk scorer (8-bit, 16-bit or portable lanes) equals the masked traceback for any boxes, window size
+    and score, on any number of threads; the traceback itself is checked against `_reference_masked_hsp`."""
+    rng, ptr = np.random.default_rng(1532), lambda x: x.ctypes.data_as(ctypes.c_void_p)
+    lib = fast_cpu._load_seqcpu_lib()
+    dp_tables = tuple(np.ascontiguousarray(x, dtype=np.float64) for x in (
+        fast_cpu.BLOSUM62_NATS, fast_cpu.AA_BG_PROBS, fast_cpu._LAM_GRID_EVO))
+    for stride in (1, 3):
+        qs, ts, boxes, want = [], [], [], []
+        for k in range(120):
+            Lq, Lt = (int(rng.integers(7000, 12000)), int(rng.integers(700, 1500))) if k % 12 == 0 else (int(rng.integers(3, 1500)), int(rng.integers(1, 300)))
+            q, t = (rng.integers(0, 22, size=n, dtype=np.uint8) for n in (Lq, Lt))
+            for _ in range(int(rng.integers(0, 4))):
+                n, at, j = int(rng.integers(1, Lt + 1)), int(rng.integers(0, Lq)), 0
+                while j < n and at < Lq:
+                    q[at] = t[j]
+                    at += stride if rng.random() < 0.95 else int(rng.choice([2, 4]) if stride == 3 else 2)
+                    j += 1
+            box = [(a, a + int(rng.integers(0, 1 + Lq // 4)), c, c + int(rng.integers(0, 1 + Lt // 3)))
+                   for a, c in zip(rng.integers(0, Lq, size=k % 7).tolist(), rng.integers(0, Lt, size=k % 7).tolist())]
+            hit = fast_cpu._masked_hsp(lib, q, t, stride, box, False, dp_tables)
+            qs.append(q), ts.append(t), boxes.append(box), want.append(0 if hit is None else hit[0])
+        off = [np.cumsum([0] + [len(x) for x in part], dtype=np.int64) for part in (qs, ts, boxes)]
+        flat = np.asarray([x for box in boxes for x in box], dtype=np.int32).reshape(-1, 4)
+        idx, got = np.arange(len(qs), dtype=np.int32), np.empty(len(qs), dtype=np.int32)
+        q_all, t_all = np.concatenate(qs), np.concatenate(ts)
+        lib.fast_cpu_sw_b62_masked_batch(
+            len(qs), ptr(idx), ptr(idx), ptr(off[0]), ptr(q_all), stride, ptr(off[1]), ptr(t_all),
+            fast_cpu.FAST_GO, fast_cpu.FAST_GE, fast_cpu.FAST_FS, fast_cpu.FAST_STOP_PEN, ptr(off[2]), ptr(flat), ptr(got))
+        assert got.tolist() == want and max(want) > 255, [(k, a, b) for k, (a, b) in enumerate(zip(got.tolist(), want)) if a != b][:5]
+
+
+def test_v153_dropped_chain_gives_its_other_members_back():
+    """A chain is dropped as a repeat of a better hit. Its second member is reported by nothing else, so it
+    must come back as a hit of its own, unchanged."""
+    from parallax._chaining import chain_cross_tile_hsps, keep_distinct
+
+    L = 100_000
+
+    def hit(q0, s0, n, bits):
+        return _hit(q0, q0 + n - 1, s0, s0 + n - 1, bits, 2 * math.log2(L), qlen=L, slen=L)
+
+    long, copy = hit(1_000, 1_000, 9_000, 900.0), hit(10_200, 10_200, 900, 120.0)
+    chain = chain_cross_tile_hsps([dict(long), dict(copy)], q_is_nuc=True)
+    assert len(chain) == 1 and (chain[0]["qstart"], chain[0]["qend"]) == (1_000, 11_099), chain
+    better = hit(1_000, 1_000, 9_000, 2_000.0)
+    rows = keep_distinct([better, *chain])
+    assert [(h["qstart"], h["qend"], h["evalue"]) for h in rows] == [
+        (1_000, 9_999, better["evalue"]), (10_200, 11_099, copy["evalue"])], rows
+    alone = keep_distinct(chain_cross_tile_hsps([dict(long), dict(copy)], q_is_nuc=True))
+    assert len(alone) == 1 and not any(k == "_members" for k in alone[0])

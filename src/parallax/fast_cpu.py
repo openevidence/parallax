@@ -59,7 +59,7 @@ from ._outfmt import (
 )
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 14
+SEQCPU_ABI_VERSION = 15
 FAST_CAL_METHOD = "sequence_b62_joint_renewal"
 FAST_GO = 11
 FAST_GE = 1
@@ -373,6 +373,11 @@ def _load_seqcpu_lib():
             _P, _P, _P, ctypes.c_int32, _D, _P, _P,
         ]
         lib.fast_cpu_sw_b62_masked_hsp_one.restype = ctypes.c_int32
+        lib.fast_cpu_sw_b62_masked_batch.argtypes = [
+            ctypes.c_int64, _P, _P, _P, _P, ctypes.c_int32, _P, _P,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, _P, _P, _P,
+        ]
+        lib.fast_cpu_sw_b62_masked_batch.restype = None
         _SEQCPU_LIB = lib
         return lib
     raise RuntimeError(
@@ -1393,8 +1398,11 @@ def _rank_evidence(
     repeats=None,
     allow_peer_transfer: bool = True,
     mgf_path: np.ndarray | None = None,
+    every: bool = False,
 ):
     """Rank placements by direct and leave-target-out evidence.
+
+    Returns the best placement of each query and target, or ``every`` one that passes ``evalue``.
 
     The backward controls are fitted on unselected pairs. They are not the
     fitted K and lambda of the final reported scores. In translated search the
@@ -1525,13 +1533,13 @@ def _rank_evidence(
         return eligible, np.empty(0), np.empty(0), 0
     # Multiple placements of one target compete after, not before, both
     # reverse correction and the profile. Advance in upper-bound order.
-    if not unique:
+    if not unique and not every:
         ue, ub = score(eligible, upper[eligible])
         ii = np.lexsort((-ub, ue, pt[eligible], qi[eligible]))
         order = eligible[ii]
         groups = np.r_[True, (np.diff(qi[order]) != 0) | (np.diff(pt[order]) != 0)]
         unique = groups.all()
-    if unique:
+    if unique or every:
         ev, bs = evaluate(eligible, np.full(len(eligible), evalue))
         use = ev <= evalue
         return eligible[use], ev[use], bs[use], int(np.sum(use))
@@ -2147,6 +2155,21 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
     del memo
     if not len(f_k):
         return empty()
+    nominated = np.arange(len(pq))
+    if 1 < int(max_hsps) and not chain_exons_only:
+        # A chance seed match is no reason to search a whole window for further HSPs. Its own seeded
+        # alignment has to pass the cutoff, or an accepted hit has to touch it (`_record_hit`).
+        pair = (strand_to_q[pq].astype(np.int64) << 32) | pt
+        nominated = np.flatnonzero(np.isin(pair, pair[f_k]))
+        r = nominated
+        nominated = r[_rank_evidence(
+            lib, pq[r], pt[r], pqp[r], ptp[r], p_qoff[r], p_qlen[r], q_offsets, q_aa_flat, t_offsets, t_aa,
+            q_stride, strand_to_q, q_lens_aa, tl_full[r], sc_fwd[r], p_areas[r], lam0, K0, lam_rev, K_rev,
+            evalue, not allow_multi_target_per_window, tau[r], local_off[r], local_len[r],
+            aligned=aligned[r], length_bank=_catalog(idx, lib)[-3:], query=query, allow_peer_transfer=False,
+            mgf_path=None if mgf_path is None else mgf_path[r], every=True,
+        )[0]]
+        del pair, r
     tb0 = time.perf_counter()
     if copies is not None:
         targets, heads, widths = copies
@@ -2325,21 +2348,26 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
 
     # 2. Unified native Waterman-Eggert secondary HSPs (max_hsps > 1), calibrated via EXACT `_rank_evidence`!
     if max_hsps_i > 1 and primary_by_q_t:
-        # Search only the tiles nominated by the exact seed scan and the tiles that touch an
-        # accepted hit. The cost follows the hits, not the length of the chromosome.
-        nom_q, nom_t = (pq, pt) if copies is None else (np.repeat(pq, copies[2]), copies[0])
+        # Search only the nominated tiles and the tiles that touch an accepted hit. The cost follows
+        # the hits, not the length of the chromosome.
+        widths = np.zeros(len(pq), dtype=np.int64)
+        widths[nominated] = 1 if copies is None else copies[2][nominated]
+        nom_q = np.repeat(pq, widths)
+        nom_t = pt[nominated] if copies is None else copies[0][np.repeat(widths > 0, copies[2])]
         nom_key = (strand_to_q[nom_q].astype(np.int64) << 32) | nom_t
         reported = np.fromiter(((q << 32) | t for q, t in primary_by_q_t), np.int64, len(primary_by_q_t))
         nom = np.flatnonzero(np.isin(nom_key, reported))
         for q, t, tile in zip(strand_to_q[nom_q[nom]].tolist(), nom_t[nom].tolist(), (nom_q[nom] // n_orient).tolist()):
             new_tiles[q, t].add(tile)
-        del nom_q, nom_t, nom_key, nom
+        del nom_q, nom_t, nom_key, nom, nominated
         seen_tiles: dict[tuple[int, int], set[int]] = {key_qt: set() for key_qt in primary_by_q_t}
-        # Per pair: the best possible score of each window, those scores as a heap, the windows that
-        # a new hit may have masked since their last alignment, and the last alignments themselves.
+        # Per pair: the last score of each window outside the hits known then, those scores as a heap,
+        # and the windows that a new hit may have masked since.
         bounds: dict[tuple[int, int], dict[int, int]] = {key_qt: {} for key_qt in primary_by_q_t}
         queues: dict[tuple[int, int], list[tuple[int, int]]] = {key_qt: [] for key_qt in primary_by_q_t}
         stale: dict[tuple[int, int], set[int]] = {key_qt: set() for key_qt in primary_by_q_t}
+        # By (pair, window): how many boxes the last score and the last alignment took into account.
+        scored: dict[tuple[tuple[int, int], int], int] = {}
         found: dict[tuple[tuple[int, int], int], tuple] = {}
 
         def _boxes_at(key_qt, w_si: int):
@@ -2376,7 +2404,7 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
             least = dict(zip(active_keys, np.maximum(1, np.floor(nats / HALFBIT_TO_NAT)).astype(np.int64).tolist()))
 
         def _leading(key_qt):
-            """The leading window of a pair if it must be aligned (again), else None.
+            """The leading window of a pair if it must be scored again, else None.
 
             Masks only lower a score, so an old score stays an upper bound. When the leader is
             current, no other window of the pair can beat it.
@@ -2388,23 +2416,47 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
                     if w_si not in stale_q:
                         return None
                     boxes = _boxes_at(key_qt, w_si)
+                    if boxes is not None and len(boxes) != scored[key_qt, w_si]:
+                        return w_si
+                    stale_q.discard(w_si)
                     if boxes is not None:
-                        if (key_qt, w_si) not in found or found[key_qt, w_si][0] != len(boxes):
-                            return w_si
-                        stale_q.discard(w_si)
                         continue
                     del bound_q[w_si]
-                    stale_q.discard(w_si)
                 heapq.heappop(queue)
             queue.clear()
             return None
 
+        def _score(tasks) -> None:
+            """Exact scores of ``(pair, window)`` tasks outside the known hits, on all threads."""
+            boxes = [_boxes_at(*task) for task in tasks]
+            tasks = [task for task, b in zip(tasks, boxes) if b is not None]
+            boxes = [b for b in boxes if b is not None]
+            if not tasks:
+                return
+            w = np.asarray([w_si for _, w_si in tasks], dtype=np.int32)
+            t = np.asarray([ti for (_, ti), _ in tasks], dtype=np.int32)
+            starts = np.cumsum([0] + [len(b) for b in boxes], dtype=np.int64)
+            flat = np.asarray([x for b in boxes for x in b], dtype=np.int32).reshape(-1, 4)
+            out = np.empty(len(tasks), dtype=np.int32)
+            lib.fast_cpu_sw_b62_masked_batch(
+                len(tasks), _ptr(w), _ptr(t), _ptr(q_offsets), _ptr(q_aa_flat), q_stride, _ptr(t_offsets), _ptr(t_aa),
+                FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN, _ptr(starts), _ptr(flat), _ptr(out),
+            )
+            for (key_qt, w_si), b, sc_w in zip(tasks, boxes, out.tolist()):
+                stale[key_qt].discard(w_si)
+                if sc_w < least[key_qt]:
+                    bounds[key_qt].pop(w_si, None)
+                    continue
+                scored[key_qt, w_si] = len(b)
+                bounds[key_qt][w_si] = sc_w
+                heapq.heappush(queues[key_qt], (-sc_w, w_si))
+
         def _align(task):
             key_qt, w_si = task
-            boxes, ti = _boxes_at(key_qt, w_si), key_qt[1]
-            return len(boxes), _masked_hsp(
+            ti = key_qt[1]
+            return scored[task], _masked_hsp(
                 lib, q_aa_flat[int(q_offsets[w_si]) : int(q_offsets[w_si + 1])],
-                t_aa[int(t_offsets[ti]) : int(t_offsets[ti + 1])], q_stride, boxes, want_aln, dp_tables,
+                t_aa[int(t_offsets[ti]) : int(t_offsets[ti + 1])], q_stride, _boxes_at(key_qt, w_si), want_aln, dp_tables,
             )
 
         # The native alignment releases the interpreter lock, so the leading windows of different pairs
@@ -2422,44 +2474,25 @@ def _score_page(recs, idx, lib, query, proposed, evalue, max_target_seqs, cols, 
             c_mgf = []
             c_tau = []
             c_aln = []
-            # An unmasked score bounds every later masked score of the same window. Compute it for
-            # all newly admitted windows in one parallel vectorized pass.
             add = []
             for key_qt in active_keys:
                 seen = seen_tiles[key_qt]
                 fresh = new_tiles.pop(key_qt, set()) - seen
                 seen |= fresh
-                for w_si in (n * n_orient + o for n in sorted(fresh) for o in range(n_orient)):
-                    if q_offsets[w_si + 1] - q_offsets[w_si] >= q_stride and _boxes_at(key_qt, w_si) is not None:
-                        add.append((key_qt, w_si))
-            if add:
-                add_q = np.asarray([w for _, w in add], dtype=np.int32)
-                add_t = np.asarray([k[1] for k, _ in add], dtype=np.int32)
-                add_off = np.zeros(len(add), dtype=np.int32)
-                add_len = (q_offsets[add_q + 1] - q_offsets[add_q]).astype(np.int32)
-                bound = np.empty(len(add), dtype=np.float32)
-                lib.fast_cpu_sw_b62_batch(
-                    len(add), _ptr(add_q), _ptr(add_t), _ptr(add_off), _ptr(add_len),
-                    _ptr(q_offsets), _ptr(q_aa_flat), q_stride, _ptr(t_offsets), _ptr(t_aa), 0,
-                    FAST_GO, FAST_GE, FAST_FS, FAST_STOP_PEN, 0, _ptr(bound),
-                )
-                for (key_qt, w_si), sc_w in zip(add, np.rint(bound / HALFBIT_TO_NAT).astype(np.int64).tolist()):
-                    if sc_w >= least[key_qt]:
-                        bounds[key_qt][w_si] = sc_w
-                        stale[key_qt].add(w_si)
-                        heapq.heappush(queues[key_qt], (-sc_w, w_si))
+                add += [
+                    (key_qt, w_si) for w_si in (n * n_orient + o for n in sorted(fresh) for o in range(n_orient))
+                    if q_offsets[w_si + 1] - q_offsets[w_si] >= q_stride
+                ]
+            _score(add)
             pending = active_keys
             while pending:
                 tasks = [(key_qt, w_si) for key_qt in pending if (w_si := _leading(key_qt)) is not None]
                 pending = [key_qt for key_qt, _ in tasks]
-                for (key_qt, w_si), (n_boxes, cand) in zip(tasks, map(_align, tasks) if pool is None else pool.map(_align, tasks)):
-                    stale[key_qt].discard(w_si)
-                    if cand is None:
-                        del bounds[key_qt][w_si]
-                        continue
-                    found[key_qt, w_si] = (n_boxes, cand)
-                    bounds[key_qt][w_si] = cand[0]
-                    heapq.heappush(queues[key_qt], (-cand[0], w_si))
+                _score(tasks)
+            # Only the best window of each pair is aligned.
+            tasks = [(key_qt, queues[key_qt][0][1]) for key_qt in active_keys if queues[key_qt]]
+            tasks = [task for task in tasks if task not in found or found[task][0] != scored[task]]
+            found.update(zip(tasks, map(_align, tasks) if pool is None else pool.map(_align, tasks)))
             for key_qt in active_keys:
                 if not queues[key_qt]:
                     continue
@@ -2930,7 +2963,7 @@ def fast_tblastn(
                     attach_alignment_fields(rd, c[20], c[19])
                 by_qi[qi_g].append(rd)
 
-        from ._chaining import chain_cross_tile_hsps
+        from ._chaining import chain_cross_tile_hsps, keep_distinct
         def _cap_distinct_s(hs_sorted: list[dict], max_t: int) -> list[dict]:
             if max_t <= 0:
                 return hs_sorted
@@ -2962,18 +2995,10 @@ def fast_tblastn(
                         -(abs(int(x["send"]) - int(x["sstart"])) + 1),
                         min(int(x["sstart"]), int(x["send"])), min(int(x["qstart"]), int(x["qend"])),
                     ))
-                    _kept_iv: list[tuple[int, int]] = []
-                    _s_out: list[dict] = []
-                    for _h in _ch:
-                        _slo = min(int(_h["sstart"]), int(_h["send"]))
-                        _shi = max(int(_h["sstart"]), int(_h["send"]))
-                        _shl = max(1, _shi - _slo + 1)
-                        if any(max(0, min(_shi, _bs) - max(_slo, _as) + 1) >= 0.5 * min(_shl, max(1, _bs - _as + 1)) for _as, _bs in _kept_iv):
-                            continue
-                        _kept_iv.append((_slo, _shi))
-                        if "_bs_fmt" in _h and len(_ch) < len(_hlist):
+                    _s_out = keep_distinct(_ch, subject_only=True)
+                    if len(_ch) < len(_hlist):
+                        for _h in _s_out:
                             _h.pop("_bs_fmt", None)
-                        _s_out.append(_h)
                     if max_hsps_tn > 0:
                         chained.extend(_s_out[:max_hsps_tn])
                     else:
@@ -3122,7 +3147,7 @@ def fast_tblastx(
             _emit_aln_ops=want_a3m,
             _chain_exons_only=chain_only_tx,
         )
-        from ._chaining import chain_cross_tile_hsps
+        from ._chaining import chain_cross_tile_hsps, keep_distinct
         per_pair_tx: dict[tuple[int, str], list[dict]] = {}
         with open(raw_tsv, "rt") as _raw_fh:
             for ln in _raw_fh:
@@ -3189,20 +3214,7 @@ def fast_tblastx(
                 -(abs(int(x["qend"]) - int(x["qstart"])) + 1),
                 min(int(x["qstart"]), int(x["qend"])), min(int(x["sstart"]), int(x["send"])),
             ))
-            kept_iv: list[tuple[int, int, int, int]] = []
-            s_clean: list[dict] = []
-            for h in ch:
-                qlo, qhi = min(int(h["qstart"]), int(h["qend"])), max(int(h["qstart"]), int(h["qend"]))
-                slo, shi = min(int(h["sstart"]), int(h["send"])), max(int(h["sstart"]), int(h["send"]))
-                qhl = max(1, qhi - qlo + 1); shl = max(1, shi - slo + 1)
-                if any(
-                    max(0, min(qhi, bq) - max(qlo, aq) + 1) >= 0.5 * min(qhl, max(1, bq - aq + 1))
-                    and max(0, min(shi, bs_) - max(slo, as_) + 1) >= 0.5 * min(shl, max(1, bs_ - as_ + 1))
-                    for aq, bq, as_, bs_ in kept_iv
-                ):
-                    continue
-                kept_iv.append((qlo, qhi, slo, shi))
-                s_clean.append(h)
+            s_clean = keep_distinct(ch)
             if s_clean:
                 by_qi[qi_g].extend(s_clean[:max_hsps_tx] if max_hsps_tx > 0 else s_clean)
 

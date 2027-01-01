@@ -5,7 +5,7 @@
 
 Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
 
-&nbsp; Python 3.10+ · [Release v1.5.2](https://github.com/openevidence/parallax/releases/tag/v1.5.2) · [Changelog](CHANGELOG.md)
+&nbsp; Python 3.10+ · [Release v1.5.3](https://github.com/openevidence/parallax/releases/tag/v1.5.3) · [Changelog](CHANGELOG.md)
 
 **PARALLAX** finds remote evolutionary and structural homologs directly from protein or raw DNA sequences—including short reads and frameshifted long reads—with zero dataset-specific tuning. One default covers `blastp`, `blastx`, `tblastn`, and `tblastx` with standard BLAST tabular (`--outfmt 6`) and `--outfmt a3m` output, alongside a pure-CPU `--fast` mode that needs no GPU or neural runtime.
 
@@ -102,7 +102,7 @@ In default mode, PARALLAX uses the frozen [Rostlab/ProstT5](https://huggingface.
   author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {1.5.2},
+  version = {1.5.3},
   url     = {https://github.com/openevidence/parallax},
   note    = {Corresponding author: OpenEvidence}
 }

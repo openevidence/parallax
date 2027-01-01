@@ -2470,6 +2470,15 @@ def _stitch_spliced_exons(
     return "".join(q_parts), "".join(t_parts), op_parts, exon_alns, first_q0, last_q1, first_t0, last_t1
 
 
+def _exon_column(h: dict) -> str:
+    """Exon blocks of a spliced hit in output coordinates, ``q_lo,q_hi,s_lo,s_hi;...``, or empty."""
+    n, minus = int(h["qlen"]), int(h["qstart"]) > int(h["qend"])
+    return ";".join(
+        "%d,%d,%d,%d" % (*((n - q1 + 1, n - q0) if minus else (q0 + 1, q1)), t0 + 1, t1 + 1)
+        for _, _, q0, q1, t0, t1 in h.get("_spliced_exons") or ()
+    )
+
+
 def _spliced_path_totals(exons, boxes, columns):
     """Length, identities, mismatches, gap openings and ends of one spliced alignment.
 
@@ -2635,7 +2644,7 @@ def _chain_and_emit_chunk(
     spliced_multi_reqs: list[tuple[int, int, int, int, int]] = []  # (c_idx, ex_pos, win_row, ex_off, ex_len)
     if has_spliced:
         for c_idx, ex_specs in c.spliced.items():
-            for ex_pos, (w_row, ex_off, ex_len, is_m) in enumerate(ex_specs):
+            for ex_pos, (w_row, ex_off, ex_len, is_m, *_) in enumerate(ex_specs):
                 if is_m:
                     spliced_multi_reqs.append((c_idx, ex_pos, w_row, ex_off, ex_len))
 
@@ -2731,7 +2740,8 @@ def _chain_and_emit_chunk(
             return columns
 
     h_eff = h if off_new is None else h._replace(off=off_new, span=span_new)
-    spliced_exons_map: dict[tuple[int, int, int, int, int], list[tuple[int, int, int, int, int, int]]] | None = None
+    spliced_exons_map: dict[tuple[int, ...], list[tuple[int, int, int, int, int, int]]] | None = None
+    exons_of: dict[int, list[tuple[int, int, int, int, int, int]]] = {}
     if has_spliced:
         ev_new = h_eff.ev.copy()
         bits_new = h_eff.bits.copy()
@@ -2751,9 +2761,9 @@ def _chain_and_emit_chunk(
             d_s = int(dna_offs[qi_v]) if has_dna else 0
             d_l = int(q_nt_lens[qi_v]) if has_dna else 0
 
-            # Per-exon records: [q0, q1, t0, t1, alen, nid, nmm, ngo, nfs, ev, bits, ex_off, ex_len, channel]
+            # Per-exon records: [q0, q1, t0, t1, alen, nid, nmm, ngo, nfs, ev, bits, ex_off, ex_len, channel, excess]
             ex_recs = []
-            for ex_pos, (w_row, ex_off, ex_len, is_m) in enumerate(ex_specs):
+            for ex_pos, (w_row, ex_off, ex_len, is_m, *excess) in enumerate(ex_specs):
                 if (c_idx, ex_pos) in spliced_ex_traces:
                     tb_e, base_e, len_e = spliced_ex_traces[(c_idx, ex_pos)]
                 else:
@@ -2766,7 +2776,7 @@ def _chain_and_emit_chunk(
                     q0_e, q1_e, int(tb_e[2]), int(tb_e[3]),
                     int(tb_e[4]), int(tb_e[5]), int(tb_e[6]), int(tb_e[7]), int(tb_e[8]),
                     float(h.ev[w_row]), float(h.bits[w_row]),
-                    int(base_e), int(len_e), bool(h.joint[w_row]),
+                    int(base_e), int(len_e), bool(h.joint[w_row]), float(excess[0]) if excess else 0.0,
                 ])
             if len(ex_recs) < 2:
                 if len(ex_recs) == 1:
@@ -2785,6 +2795,11 @@ def _chain_and_emit_chunk(
             orig_lt = [max(1, r[3] - r[2] + 1) for r in ex_recs]
 
             # Snap each adjacent intron boundary to canonical GT..AG / GC..AG splice junctions & trim overshoot
+            ti_v = int(h.target[w_win])
+            choices = _compact.gap_choices(
+                float(q_nt_lens[qi_v]) if q_nt_lens is not None else float(ex_recs[-1][1]),
+                float(h.block.t_offsets[ti_v + 1] - h.block.t_offsets[ti_v]),
+            )
             gap_areas = []
             for k in range(len(ex_recs) - 1):
                 ea, eb = ex_recs[k], ex_recs[k + 1]
@@ -2812,8 +2827,8 @@ def _chain_and_emit_chunk(
                 elif sr_k > 0 and nq0_b != eb[0] and eb[1] > nq0_b + 3 and eb[3] >= nt0_b:
                     eb[0], eb[2] = nq0_b, nt0_b
                 dq_k = max(0, eb[0] - ea[1])
-                dt_k = eb[2] - ea[3] - 1
-                gap_areas.append(4.0 * float(1 + dq_k) * float(1 + abs(dt_k)))
+                dt_k = max(0, eb[2] - ea[3] - 1)
+                gap_areas.append(choices * float(1 + dq_k) * float(1 + dt_k))
 
             # Exact post-trim non-overlapping fraction on EVERY exon (deducts BOTH left & right trims!)
             non_ov_fracs: list[float] = []
@@ -2825,7 +2840,8 @@ def _chain_and_emit_chunk(
                 non_ov_fracs.append(min(1.0, float(kept_lt_e) / float(orig_lt[idx_e])))
 
             ev_c, bt_c, imp = _compact.erlang_chain_evalue_bits(
-                [r[9] for r in ex_recs], [r[10] for r in ex_recs], gap_areas, non_ov_fracs,
+                [r[9] for r in ex_recs], [r[10] for r in ex_recs],
+                _compact.crowded_areas(gap_areas, [r[14] for r in ex_recs]), non_ov_fracs,
             )
             if imp:
                 q0_all = ex_recs[0][0]
@@ -2881,13 +2897,13 @@ def _chain_and_emit_chunk(
         for (c_idx, task, _, n_fs), (alen, n_id, n_mm, n_go, q0_all, q1_all, t0_all, t1_all) in zip(traced_hits, totals):
             offset[c_idx] = q0_all
             trace[c_idx] = np.array([0, max(0, q1_all - q0_all - 3), t0_all, t1_all, alen, n_id, n_mm, n_go, n_fs], dtype=np.int32)
-            spliced_exons_map[(h.block.block_id, task[1], task[0], q0_all, q1_all)] = task[3]
+            spliced_exons_map[(h.block.block_id, task[1], task[0], q0_all, q1_all, t0_all, t1_all, alen)] = exons_of[c_idx] = task[3]
         h_eff = h_eff._replace(ev=ev_new, bits=bits_new, off=off_new, span=span_new)
     if need_tb_targets and len(idx.blocks) > 1 and release_multi_block:
         h.block.release_transient()
 
     if keep is None:
-        keep = _compact.select_hsps(h_eff, c, trace, offset, max_hsps, qdata["q_nt_lens"])
+        keep = _compact.select_hsps(h_eff, c, trace, offset, max_hsps, qdata["q_nt_lens"], exons=exons_of)
         # Final -k-prefix-invariant target truncation (after spliced chain E-value/bitscore update!)
         if can_truncate and len(keep) > 0:
             kw = c.winners[keep]
@@ -3917,6 +3933,7 @@ def search(
     return_stats: bool = False,
     _nuc_area_override: tuple | None = None,
     _emit_aln_ops: bool = False,
+    _emit_exons: bool = False,
 ):
     """Streaming, block-sharded PARALLAX blastx search (zero tuning knobs, bounded RAM for 100M+ reads & nr!)."""
     if isinstance(num_iterations, bool) or not isinstance(num_iterations, (int, np.integer)) or int(num_iterations) not in (1, 2):
@@ -4657,6 +4674,8 @@ def search(
                         _ops_a = h.get("_aln_ops")
                         _ops_s = "".join(str(int(v)) for v in _ops_a) if _ops_a is not None else ""
                         line = line + "\t" + _ops_s
+                    if _emit_exons:
+                        line = line + "\t" + _exon_column(h)
                     n_hits_written += 1
                     if out_fh is not None:
                         out_fh.write(line + "\n")

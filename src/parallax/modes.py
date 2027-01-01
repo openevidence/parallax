@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from . import _stream, _compact
+from ._chaining import keep_distinct
 import numpy as np
 
 from ._execution import selected_arrays
@@ -2822,42 +2823,10 @@ def _dedup_nonoverlapping_subject_hsps(hits: list[dict], max_keep: int | None = 
             min(int(x["qstart"]), int(x["qend"])), max(int(x["qstart"]), int(x["qend"])),
         ),
     )
-    by_s: dict[tuple[str, bool], list[tuple[int, int, int]]] = {}
-    kept: list[dict] = []
+    by_s: dict[tuple[str, bool], list[dict]] = {}
     for h in hits_ordered:
-        sid = str(h["sseqid"])
-        s_fwd = int(h["sstart"]) <= int(h["send"])
-        slo, shi = min(int(h["sstart"]), int(h["send"])), max(int(h["sstart"]), int(h["send"]))
-        slen_h = max(1, shi - slo + 1)
-        h_cut = bool(h.get("_tile_cut", False))
-        h_ev_mass = float(h["bitscore"]) * float(slen_h)
-        ivs = by_s.setdefault((sid, s_fwd), [])
-        ov_pos: list[int] = []
-        blocked = False
-        for pos, (a_s, b_s, k_idx) in enumerate(ivs):
-            k_len = max(1, b_s - a_s + 1)
-            ov_s = max(0, min(shi, b_s) - max(slo, a_s) + 1)
-            if ov_s >= 0.5 * min(slen_h, k_len):
-                k_hit = kept[k_idx]
-                if (
-                    not h_cut
-                    and bool(k_hit.get("_tile_cut", False))
-                    and slen_h > k_len
-                    and h_ev_mass >= float(k_hit["bitscore"]) * float(k_len)
-                ):
-                    ov_pos.append(pos)
-                else:
-                    blocked = True
-                    break
-        if blocked:
-            continue
-        if ov_pos:
-            for pos in reversed(ov_pos):
-                _, _, k_idx = ivs.pop(pos)
-                kept[k_idx] = None
-        ivs.append((slo, shi, len(kept)))
-        kept.append(h)
-    kept = [h for h in kept if h is not None]
+        by_s.setdefault((str(h["sseqid"]), int(h["sstart"]) <= int(h["send"])), []).append(h)
+    kept = [h for grp in by_s.values() for h in keep_distinct(grp, subject_only=True)]
     kept.sort(
         key=lambda x: (
             x["evalue"], -x["bitscore"], str(x["sseqid"]),
@@ -2923,6 +2892,7 @@ def tblastn(
         + (" score" if want_score else "")
         + (" qaln taln" if want_aln else "")
     )
+    n_inner = len(inner_cols.split())
 
     def _run_with_qidx(q_idx: ParallaxIndex, s_fasta_use: str | Path):
         inner_max_t = min(max(int(max_target_seqs), int(q_idx.n_targets)), max(int(max_target_seqs) * 8, 4096))
@@ -2932,6 +2902,7 @@ def tblastn(
             outfmt=inner_cols, threads=threads,
             keep_nonoverlapping_hsps=True, num_iterations=1, quiet=True,
             _nuc_area_override=("swapped_tblastn", space, int(max_target_seqs), s_tile_to_rec),
+            _emit_exons=True,
         )
         per_qi: list[list[dict]] = [[] for _ in q_recs]
         for line in raw_lines:
@@ -2972,6 +2943,12 @@ def tblastn(
                 }
                 if raw_sc is not None:
                     hd["score"] = raw_sc
+                if len(c) > n_inner and c[n_inner]:
+                    hd["_segments"] = []
+                    for exon in c[n_inner].split(";"):
+                        d0, d1, p0, p1 = map(int, exon.split(","))
+                        ends = _map_tile_coords_to_orig(d0, d1, left_0b, sl, rc_first)
+                        hd["_segments"].append((p0, p1, min(ends), max(ends)))
                 if want_aln and len(c) >= idx_c + 2:
                     # Swap inner (subject_dna -> query_protein) to outer (query_protein -> subject_dna)
                     attach_alignment_fields(hd, c[idx_c + 1], c[idx_c])
@@ -3345,44 +3322,7 @@ def tblastx(
                         min(x["sstart"], x["send"]), max(x["sstart"], x["send"]),
                     ),
                 )
-                kept_iv: list[tuple[int, int, int, int, int]] = []
-                s_kept: list[dict | None] = []
-                for h in h_list:
-                    qlo, qhi = min(h["qstart"], h["qend"]), max(h["qstart"], h["qend"])
-                    slo, shi = min(h["sstart"], h["send"]), max(h["sstart"], h["send"])
-                    qhl = max(1, qhi - qlo + 1)
-                    shl = max(1, shi - slo + 1)
-                    h_cut = bool(h.get("_tile_cut", False))
-                    ov_pos: list[int] = []
-                    blocked = False
-                    for pos, (aq, bq, as_, bs, k_idx) in enumerate(kept_iv):
-                        kql = max(1, bq - aq + 1)
-                        ksl = max(1, bs - as_ + 1)
-                        if (
-                            (max(0, min(qhi, bq) - max(qlo, aq) + 1) >= 0.5 * min(qhl, kql))
-                            and (max(0, min(shi, bs) - max(slo, as_) + 1) >= 0.5 * min(shl, ksl))
-                        ):
-                            k_hit = s_kept[k_idx]
-                            if (
-                                not h_cut
-                                and bool(k_hit.get("_tile_cut", False))
-                                and (qhl > kql or shl > ksl)
-                                and float(h["bitscore"]) * float(qhl) >= float(k_hit["bitscore"]) * float(kql)
-                                and float(h["bitscore"]) * float(shl) >= float(k_hit["bitscore"]) * float(ksl)
-                            ):
-                                ov_pos.append(pos)
-                            else:
-                                blocked = True
-                                break
-                    if blocked:
-                        continue
-                    if ov_pos:
-                        for pos in reversed(ov_pos):
-                            _, _, _, _, k_idx = kept_iv.pop(pos)
-                            s_kept[k_idx] = None
-                    kept_iv.append((qlo, qhi, slo, shi, len(s_kept)))
-                    s_kept.append(h)
-                s_clean = [h for h in s_kept if h is not None]
+                s_clean = keep_distinct(h_list)
                 if s_clean:
                     s_clean.sort(key=lambda x: (x["evalue"], -x["bitscore"], min(x["qstart"], x["qend"]), min(x["sstart"], x["send"])))
                     kept_by_s[si_g] = s_clean

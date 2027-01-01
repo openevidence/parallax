@@ -2,6 +2,22 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [1.5.3] - 2027-01-01
+
+### Real Hits No Longer Lost in Long Translated Searches
+- **Chained hits no longer hide other genes:** since 1.5.0, `tblastx` and `tblastn` could join unrelated matches far apart on a sequence into one hit, and drop real matches that lay in the gaps between its parts. A link now needs the two parts to be closer than chance explains, given how many equally good matches the pair has. Only aligned blocks count as covered, never the gaps, and when a chained hit is dropped as a repeat its other parts are kept.
+- **Much better calibrated `tblastn` and `tblastx` E-values for chained hits:** chaining could turn many chance matches into a hit with an E-value below 1e-3. Seven `tblastn` searches of reversed or shuffled sequences of 70 to 100 kb, 20 proteins each, now report none; 1.5.2 reported between 6 and 61 in each.
+- **Complete alignment strings:** `qseq` and `sseq` of a hit with several exons could leave out whole exons that its coordinates and identity count included. In `blastx` of 117 human gene regions this affected 30 genes in 1.5.2 and none now. In `tblastn` and `tblastx` much smaller differences remain where exons overlap: across 269 `tblastn` hits, 69 identical residues are missing from the strings instead of 8,401.
+
+### Fast `tblastx` Between Two Long Sequences
+- **`tblastx --fast` is 4 to 7 times faster when both sequences are long:** 1.1 s instead of 4.5 s for 100 kb against 100 kb and 29 s instead of 195 s for 1 Mb against 1 Mb on 16 cores. Further hits are searched only in windows with significant evidence of their own or next to a hit. Windows are scored in bulk outside the known hits, and only the best one is aligned.
+- **The alignment kernel gives the same results, cell for cell,** on every CPU and number of threads. The native CPU interface is now version 15.
+
+### What Changes in Results
+- Searches list more separate rows. At loose cutoffs such as `-e 10` that includes chance hits, about as many as the E-value promises; 1.5.2 hid many of them inside chains.
+- **Slightly less of some genes in one hit:** a distant or repetitive end exon is now sometimes left out of a hit. For 117 human gene regions against their own proteins, `blastx` hits span 96.8% of the protein on average instead of 97.6%, with 0.8% fewer identities. `tblastn` is level with 1.5.2 on two further sets of 117 genes, and `tblastx` is up to half a percentage point lower on 30 genes of each.
+- **Known limitation:** `tblastn` on a long gene can still leave out a short exon that 1.4.5 reported as a separate hit (5 of 1,919 strong hits in three sets of human genes; 1.5.2 left out 4). `tblastx` can still join distant copies of a gene family into one hit with low identity.
+
 ## [1.5.2] - 2027-01-01
 
 ### Fast Spliced Search on GPUs

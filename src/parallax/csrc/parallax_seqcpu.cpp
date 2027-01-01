@@ -213,7 +213,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 14; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 15; }
 extern "C" void fast_cpu_set_num_threads(int32_t n) {
 #ifdef _OPENMP
     if (n > 0) omp_set_num_threads((int)n);
@@ -4707,6 +4707,37 @@ extern "C" int32_t fast_cpu_trace_banded_strings_one(
     return alen;
 }
 
+// Boxes of a window that earlier hits occupy, as the covered columns of a row.
+struct MaskCover {
+    int n, rows;
+    const i32 *q0, *q1, *t0, *t1;
+    std::vector<std::pair<int, int>> columns{};  // sorted, disjoint, clipped to [0, width)
+    int from = 0, to = 0, width = -1;            // rows [from, to) have these columns
+
+    // True if the columns differ from those of the previous call.
+    bool move_to(int i, int cur_lt) {
+        if (cur_lt == width && i >= from && i < to) return false;
+        columns.clear();
+        width = cur_lt;
+        from = i;
+        to = rows;
+        for (int m = 0; m < n; ++m) {
+            if (t0[m] > t1[m] || i > q1[m]) continue;
+            to = std::min(to, i < q0[m] ? (int)q0[m] : (int)q1[m] + 1);
+            const int lo = std::max(0, (int)t0[m]), hi = std::min(cur_lt - 1, (int)t1[m]);
+            if (i >= q0[m] && lo <= hi) columns.emplace_back(lo, hi);
+        }
+        std::sort(columns.begin(), columns.end());
+        size_t k = 0;
+        for (const auto& c : columns) {
+            if (k && c.first <= columns[k - 1].second + 1) columns[k - 1].second = std::max(columns[k - 1].second, c.second);
+            else columns[k++] = c;
+        }
+        columns.resize(k);
+        return true;
+    }
+};
+
 // One row of the masked frameshift aligner over the unmasked columns [a, b), split into loops without a
 // carried dependency (compilers vectorize them) and the horizontal-gap recurrence. Rows are padded by one
 // zero column on the left. Same maxima and tie order as the cell-by-cell recurrence:
@@ -4722,7 +4753,7 @@ static inline __attribute__((always_inline)) i32 masked_row_impl(const MaskedRow
     const i32 *__restrict h3 = r.h3, *__restrict h2 = r.h2, *__restrict h4 = r.h4, *__restrict f3 = r.f3, *__restrict sub = r.sub;
     i32 *__restrict h = r.h, *__restrict f = r.f, *__restrict e = r.e, *__restrict top = r.top;
     const i32 go = r.go, ge = r.ge, fs = r.fs;
-    for (int j = a; j < b; ++j) {
+    for (i64 j = a; j < b; ++j) {
         const i32 d3 = h3[j - 1], d2 = h2[j - 1] - fs, d4 = h4[j - 1] - fs;
         const i32 m = d2 > d3 ? d2 : d3;
         const i32 d = (d4 > m ? d4 : m) + sub[j];
@@ -4733,16 +4764,16 @@ static inline __attribute__((always_inline)) i32 masked_row_impl(const MaskedRow
     // e[j] = max over k < j of max(top, f)[k] - go - ge * (j - 1 - k): a running maximum once each
     // column is shifted by ge * j. Opening from a cell that itself ends in E never wins (go >= ge).
     const i32 shift = go - ge;
-    for (int j = a; j < b; ++j) e[j] = (top[j] > f[j] ? top[j] : f[j]) - shift + ge * (j - a);
+    for (i64 j = a; j < b; ++j) e[j] = (top[j] > f[j] ? top[j] : f[j]) - shift + ge * (i32)(j - a);
     i32 run = r.neg;
-    for (int j = a; j < b; ++j) {
+    for (i64 j = a; j < b; ++j) {
         const i32 x = e[j];
         e[j] = run;
         run = x > run ? x : run;
     }
-    for (int j = a; j < b; ++j) e[j] -= ge * (j - a);
+    for (i64 j = a; j < b; ++j) e[j] -= ge * (i32)(j - a);
     i32 best = 0;
-    for (int j = a; j < b; ++j) {
+    for (i64 j = a; j < b; ++j) {
         const i32 x = top[j] > e[j] ? top[j] : e[j];
         const i32 v = f[j] > x ? f[j] : x;
         h[j] = v;
@@ -4750,7 +4781,7 @@ static inline __attribute__((always_inline)) i32 masked_row_impl(const MaskedRow
     }
     if (r.trace) {
         u8* __restrict out = r.trace;
-        for (int j = a; j < b; ++j) {
+        for (i64 j = a; j < b; ++j) {
             const i32 d3 = h3[j - 1], d2 = h2[j - 1] - fs, d4 = h4[j - 1] - fs;
             const i32 x = top[j] > e[j] ? top[j] : e[j];
             i32 c = d4 > (d2 > d3 ? d2 : d3) ? 3 : (d2 > d3 ? 2 : 1);
@@ -4769,6 +4800,235 @@ static inline __attribute__((always_inline)) i32 masked_row_impl(const MaskedRow
 __attribute__((target("avx2"))) static i32 masked_row_avx2(const MaskedRow& r, int a, int b) { return masked_row_impl(r, a, b); }
 #endif
 static i32 masked_row_base(const MaskedRow& r, int a, int b) { return masked_row_impl(r, a, b); }
+
+// The same recurrence by score alone in 16-bit lanes, for the one pass that covers the whole window.
+// Column indices are 64-bit: Python builds extensions with -fwrapv, under which a 32-bit `j - 1` may
+// wrap, and that keeps these loops scalar.
+#if defined(__clang__)
+#define PARALLAX_DISTINCT_ROWS _Pragma("clang loop vectorize(assume_safety)")
+#elif defined(__GNUC__)
+#define PARALLAX_DISTINCT_ROWS _Pragma("GCC ivdep")
+#else
+#define PARALLAX_DISTINCT_ROWS
+#endif
+struct ScoreRow {
+    const i16 *h3, *h2, *h4, *f3, *sub;
+    i16 *h, *f, *gap, *next;
+    i16 go, ge, fs;
+};
+static i16 score_row(const ScoreRow& r, i64 a, i64 b) {
+    const i16 *__restrict h3 = r.h3, *__restrict h2 = r.h2, *__restrict h4 = r.h4, *__restrict f3 = r.f3, *__restrict sub = r.sub;
+    i16 *__restrict h = r.h, *__restrict f = r.f, *__restrict gap = r.gap, *__restrict next = r.next;
+    const i16 go = r.go, ge = r.ge, fs = r.fs;
+    i16 best = 0;
+    PARALLAX_DISTINCT_ROWS
+    for (i64 j = a; j < b; ++j) {
+        const i16 d3 = h3[j - 1], d2 = (i16)(h2[j - 1] - fs), d4 = (i16)(h4[j - 1] - fs);
+        const i16 m = d2 > d3 ? d2 : d3;
+        const i16 d = (i16)((d4 > m ? d4 : m) + sub[j]);
+        const i16 fo = (i16)(h3[j] - go), fe = (i16)(f3[j] - ge);
+        const i16 fv = fe > fo ? fe : fo;
+        const i16 v = d > fv ? d : fv;
+        const i16 w = v > 0 ? v : (i16)0;
+        f[j] = fv;
+        h[j] = w;
+        gap[j] = (i16)(w - go);
+        best = w > best ? w : best;
+    }
+    // gap[j - 1]: best gap along the target that ends in column j, by doubling the distance to its
+    // opening cell. Opened at score s, a gap is above zero for fewer than (s - go) / ge + 1 columns.
+    for (i64 d = 1; d < b - a && (d - 1) * ge < best - go; d *= 2) {
+        const i16 cost = (i16)(d * ge);
+        std::memcpy(next + a, gap + a, (size_t)d * sizeof(i16));
+        PARALLAX_DISTINCT_ROWS
+        for (i64 j = a + d; j < b; ++j) {
+            const i16 near = gap[j], far = (i16)(gap[j - d] - cost);
+            next[j] = far > near ? far : near;
+        }
+        std::swap(gap, next);
+    }
+    if (best > go) {
+        PARALLAX_DISTINCT_ROWS
+        for (i64 j = a + 1; j < b; ++j) h[j] = gap[j - 1] > h[j] ? gap[j - 1] : h[j];
+    }
+    return best;
+}
+
+// Scores of residues 0..19, stop (20) and unknown (21) against every target column, one zero column first.
+template <class T> static std::vector<T> target_profile(const u8* t, int Lt, int stop_pen) {
+    const size_t w = (size_t)Lt + 1;
+    std::vector<T> out(22 * w, 0);
+    for (int a = 0; a < 22; ++a)
+        for (int j = 0; j < Lt; ++j)
+            out[(size_t)a * w + 1 + (size_t)j] = (T)((a < 20 && t[j] < 20) ? (int)B62_I8[a][t[j]] : ((a == 20 || t[j] == 20) ? stop_pen : -1));
+    return out;
+}
+
+static int max_substitution() { return *std::max_element(&B62_I8[0][0], &B62_I8[0][0] + 400); }
+
+// A masked window by score alone: the best score and its first cell in reading order, and the five H and
+// five F rows before every ``every``-th row, from which the traceback refills one stretch at a time.
+struct WindowScore {
+    i32 best = 0;
+    int row = 0, column = 0;
+    int every = 0, stripes = 0;  // stripes > 0: columns are stored in striped order
+    std::vector<i16> rows{};
+
+    void save(const i16* ring, size_t n, int i) { if (every && i % every == 0) rows.insert(rows.end(), ring, ring + n); }
+    // H and F rows before row ``k * every``, each with one zero column first. F at or below zero never matters.
+    void restore(int k, int Lt, i32* ring) const {
+        const size_t w = rows.empty() ? 0 : (size_t)(stripes ? (Lt + stripes - 1) / stripes * stripes : Lt + 1);
+        const int seg = stripes ? (int)(w / (size_t)stripes) : 0;
+        for (int r = 0; r < 10; ++r) {
+            const i16* from = rows.data() + ((size_t)k * 10 + (size_t)r) * w;
+            i32* to = ring + (size_t)r * ((size_t)Lt + 1);
+            to[0] = 0;
+            for (int j = 0; j < Lt; ++j) to[j + 1] = stripes ? from[(size_t)(j % seg) * (size_t)stripes + (size_t)(j / seg)] : from[j + 1];
+        }
+    }
+};
+
+// False if 16 bits cannot hold the scores.
+static bool score_window16(const u8* q, int Lq, int step, const u8* t, int Lt, int go, int ge, int fs, int stop_pen,
+                           MaskCover& masks, WindowScore& out) {
+    constexpr int MAX16 = std::numeric_limits<i16>::max();
+    if (ge < 0 || go < ge || fs < 0 || std::max({go, fs, std::abs(stop_pen)}) > MAX16 / 4) return false;
+    const size_t w = (size_t)Lt + 1;
+    const i16 NEG = (i16)(-MAX16 / 2);
+    const int top_gain = max_substitution();
+    const std::vector<i16> profile = target_profile<i16>(t, Lt, stop_pen), no_h(w, 0), no_f(w, NEG);
+    std::vector<i16> ring(10 * w, 0), scratch(2 * w, 0);
+    std::fill(ring.begin() + 5 * w, ring.end(), NEG);
+    for (int i = 0; i < Lq; ++i) {
+        out.save(ring.data(), ring.size(), i);
+        const auto row = [&](size_t base, int back) { return ring.data() + (base + (size_t)((i - back) % 5)) * w + 1; };
+        const bool nt = (step == 3);
+        const ScoreRow r{
+            i >= step ? row(0, step) : no_h.data() + 1, nt && i >= 2 ? row(0, 2) : no_h.data() + 1,
+            nt && i >= 4 ? row(0, 4) : no_h.data() + 1, i >= step ? row(5, step) : no_f.data() + 1,
+            profile.data() + (size_t)std::min<int>(q[i], 21) * w + 1,
+            row(0, 0), row(5, 0), scratch.data() + 1, scratch.data() + w + 1, (i16)go, (i16)ge, (i16)fs,
+        };
+        masks.move_to(i, Lt);
+        i16 top = 0;
+        int from = 0;
+        for (const auto& [lo, hi] : masks.columns) {
+            if (lo > from) top = std::max(top, score_row(r, from, lo));
+            std::fill(r.h + lo, r.h + hi + 1, (i16)0);
+            std::fill(r.f + lo, r.f + hi + 1, NEG);
+            from = hi + 1;
+        }
+        if (Lt > from) top = std::max(top, score_row(r, from, Lt));
+        if (top > out.best) {
+            out.best = top;
+            out.row = i;
+            out.column = (int)(std::find(r.h, r.h + Lt, top) - r.h);
+            if (top > MAX16 - top_gain) return false;
+        }
+    }
+    return true;
+}
+
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+// The same in striped (Farrar 2007) unsigned lanes of 8 or 16 bits. Scores below zero never matter: a path that reaches zero starts again.
+#define PARALLAX_AVX2_OP __attribute__((target("avx2"))) static inline __m256i
+struct Lanes8 {
+    using T = u8;
+    PARALLAX_AVX2_OP all(int v) { return _mm256_set1_epi8((char)v); }
+    PARALLAX_AVX2_OP add(__m256i a, __m256i b) { return _mm256_adds_epu8(a, b); }
+    PARALLAX_AVX2_OP sub(__m256i a, __m256i b) { return _mm256_subs_epu8(a, b); }
+    PARALLAX_AVX2_OP max(__m256i a, __m256i b) { return _mm256_max_epu8(a, b); }
+    PARALLAX_AVX2_OP next(__m256i a) { return _mm256_alignr_epi8(a, _mm256_permute2x128_si256(a, a, 0x08), 15); }
+};
+struct Lanes16 {
+    using T = std::uint16_t;
+    PARALLAX_AVX2_OP all(int v) { return _mm256_set1_epi16((short)v); }
+    PARALLAX_AVX2_OP add(__m256i a, __m256i b) { return _mm256_adds_epu16(a, b); }
+    PARALLAX_AVX2_OP sub(__m256i a, __m256i b) { return _mm256_subs_epu16(a, b); }
+    PARALLAX_AVX2_OP max(__m256i a, __m256i b) { return _mm256_max_epu16(a, b); }
+    PARALLAX_AVX2_OP next(__m256i a) { return _mm256_alignr_epi8(a, _mm256_permute2x128_si256(a, a, 0x08), 14); }
+};
+template <class T> PARALLAX_AVX2_OP stripe(const T* p, int s) { return _mm256_loadu_si256((const __m256i*)p + s); }
+template <class T> __attribute__((target("avx2"))) static inline void put_stripe(T* p, int s, __m256i v) { _mm256_storeu_si256((__m256i*)p + s, v); }
+#undef PARALLAX_AVX2_OP
+
+template <class T> struct Stripes { std::vector<T> profile, rows, open; };
+template <class V> __attribute__((target("avx2"))) static bool score_window_avx2(
+    const u8* q, int Lq, int step, const u8* t, int Lt, int go, int ge, int fs, int stop_pen, MaskCover& masks,
+    Stripes<typename V::T>& mem, WindowScore& out
+) {
+    using T = typename V::T;
+    constexpr int LANES = 32 / (int)sizeof(T), LIMIT = sizeof(T) == 1 ? 255 : std::numeric_limits<i16>::max();
+    int bias = -std::min(stop_pen, -1);
+    for (const auto& b : B62_I8) for (const int8_t s : b) bias = std::max(bias, -(int)s);
+    const int top_gain = max_substitution() + bias;
+    if (ge < 0 || go < ge || fs < 0 || bias + top_gain >= LIMIT || std::max({go, ge, fs}) > LIMIT) return false;
+    const int seg = (Lt + LANES - 1) / LANES;
+    const size_t w = (size_t)seg * LANES;
+    const auto lane_of = [&](int j) { return (size_t)(j % seg) * LANES + (size_t)(j / seg); };
+    mem.profile.assign(22 * w, 0);
+    for (int a = 0; a < 22; ++a)
+        for (int j = 0; j < Lt; ++j)
+            mem.profile[(size_t)a * w + lane_of(j)] = (T)(bias + ((a < 20 && t[j] < 20) ? (int)B62_I8[a][t[j]] : ((a == 20 || t[j] == 20) ? stop_pen : -1)));
+    mem.rows.assign(11 * w, 0);  // five H rows, five F rows, one row of zeros
+    mem.open.assign(w, std::numeric_limits<T>::max());
+    out = WindowScore{0, 0, 0, out.every, LANES};
+    const __m256i zero = _mm256_setzero_si256(), v_go = V::all(go), v_ge = V::all(ge), v_fs = V::all(fs), v_bias = V::all(bias);
+    const T* none = mem.rows.data() + 10 * w;
+    __m256i v_best = zero;  // the best score so far in every lane
+    for (int i = 0; i < Lq; ++i) {
+        if constexpr (sizeof(T) == 2) out.save((const i16*)mem.rows.data(), 10 * w, i);
+        const auto row = [&](int base, int back) { return mem.rows.data() + (size_t)(base + (i - back) % 5) * w; };
+        const T *h3 = i >= step ? row(0, step) : none, *f3 = i >= step ? row(5, step) : none;
+        const T *h2 = step == 3 && i >= 2 ? row(0, 2) : none, *h4 = step == 3 && i >= 4 ? row(0, 4) : none;
+        const T *sub = mem.profile.data() + (size_t)std::min<int>(q[i], 21) * w, *open = mem.open.data();
+        T *h = row(0, 0), *f = row(5, 0);
+        if (masks.move_to(i, Lt)) {
+            std::fill(mem.open.begin(), mem.open.end(), std::numeric_limits<T>::max());
+            for (const auto& [lo, hi] : masks.columns) for (int j = lo; j <= hi; ++j) mem.open[lane_of(j)] = 0;
+        }
+        __m256i p3 = V::next(stripe(h3, seg - 1)), p2 = V::next(stripe(h2, seg - 1)), p4 = V::next(stripe(h4, seg - 1)), e = zero, top = zero;
+        for (int s = 0; s < seg; ++s) {
+            const __m256i keep = stripe(open, s), up = stripe(h3, s);
+            const __m256i from = V::max(p3, V::sub(V::max(p2, p4), v_fs));
+            const __m256i d = V::sub(V::add(from, stripe(sub, s)), v_bias);
+            const __m256i fv = _mm256_and_si256(keep, V::max(V::sub(up, v_go), V::sub(stripe(f3, s), v_ge)));
+            const __m256i v = _mm256_and_si256(keep, V::max(d, V::max(e, fv)));
+            put_stripe(f, s, fv);
+            put_stripe(h, s, v);
+            top = V::max(top, v);
+            e = _mm256_and_si256(keep, V::max(V::sub(v, v_go), V::sub(e, v_ge)));
+            p3 = up;
+            p2 = stripe(h2, s);
+            p4 = stripe(h4, s);
+        }
+        // Gaps that cross from one stripe into the next, until no lane gains anything.
+        for (int lap = 0; lap < LANES; ++lap) {
+            e = V::next(e);
+            int s = 0;
+            for (; s < seg; ++s) {
+                const __m256i v = stripe(h, s), gain = V::sub(e, V::sub(v, v_go));
+                if (_mm256_testz_si256(gain, gain)) break;
+                e = _mm256_and_si256(e, stripe(open, s));
+                put_stripe(h, s, V::max(v, e));
+                e = V::sub(e, v_ge);
+            }
+            if (s < seg) break;
+        }
+        const __m256i gain = V::sub(top, v_best);
+        if (_mm256_testz_si256(gain, gain)) continue;
+        alignas(32) T lanes[LANES];
+        _mm256_store_si256((__m256i*)lanes, top);
+        out.best = *std::max_element(lanes, lanes + LANES);
+        if (out.best >= LIMIT - top_gain) return false;
+        v_best = V::all(out.best);
+        out.row = i;
+        out.column = 0;
+        while (h[lane_of(out.column)] != (T)out.best) ++out.column;
+    }
+    return true;
+}
+#endif
 
 // =============================================================================
 // Griewank-checkpointed Waterman-Eggert box-masked Gotoh (+ frameshift) HSP
@@ -4805,7 +5065,7 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
     const bool use_mask = (n_masks > 0 && mask_q0 && mask_q1 && mask_t0 && mask_t1);
 
     constexpr int TB_STRIP = 128;
-    constexpr int TB_SUPER = 4096;
+    constexpr int TB_SUPER = 512;
     const bool single = ((size_t)Lq * stride <= (size_t(4) << 20));
     const int strip_rows = single ? (int)Lq : TB_STRIP;
 
@@ -4814,25 +5074,20 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
 
     std::vector<u8> bt_strip((size_t)strip_rows * stride, 0);
     std::vector<i32> outer_ckpt, inner_ckpt;
-    if (!single) {
-        const size_t n_outer = (size_t)(((int)Lq + TB_SUPER - 1) / TB_SUPER);
-        outer_ckpt.resize(n_outer * ring_words);
-    }
+    WindowScore whole;
+    const size_t n_outer = single ? 0 : (size_t)(((int)Lq + TB_SUPER - 1) / TB_SUPER);
 
-    // Scores of residues 0..19, stop (20) and unknown (21) against every target column.
-    std::vector<i32> profile(22 * row_words, 0);
-    for (int a = 0; a < 22; ++a)
-        for (int j = 0; j < (int)Lt; ++j)
-            profile[(size_t)a * row_words + 1 + (size_t)j] = (a < 20 && t[j] < 20) ? (i32)B62_I8[a][t[j]] : ((a == 20 || t[j] == 20) ? stop_pen : -1);
+    const std::vector<i32> profile = target_profile<i32>(t, (int)Lt, stop_pen);
     // Rows before the first one: nothing to extend, and a gap cannot beat a fresh start.
     const std::vector<i32> no_h(row_words, 0), no_f(row_words, NEG);
     std::vector<i32> e_row(row_words, NEG), top_row(row_words, 0);
-    std::vector<std::pair<int, int>> covered;
 #if defined(PARALLAX_X86_RUNTIME_AVX2)
     const auto fill_row = cpu_supports_avx2_runtime() ? masked_row_avx2 : masked_row_base;
 #else
     const auto fill_row = masked_row_base;
 #endif
+
+    MaskCover masks{use_mask ? (int)n_masks : 0, (int)Lq, mask_q0, mask_q1, mask_t0, mask_t1};
 
     auto run_range = [&](int i_begin, int i_end, int cur_lt, u8* bt_out,
                          int ck_stride, i32* ck_buf,
@@ -4848,13 +5103,7 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
                 const size_t slot = (size_t)((i - i_begin) / ck_stride);
                 std::memcpy(ck_buf + slot * ring_words, ring.data(), ring_words * sizeof(i32));
             }
-            covered.clear();
-            if (use_mask) {
-                for (int mm = 0; mm < n_masks; ++mm)
-                    if (i >= mask_q0[mm] && i <= mask_q1[mm] && mask_t0[mm] <= mask_t1[mm])
-                        covered.emplace_back(std::max(0, (int)mask_t0[mm]), std::min(cur_lt - 1, (int)mask_t1[mm]));
-                std::sort(covered.begin(), covered.end());
-            }
+            masks.move_to(i, cur_lt);
             const auto row = [&](i32* base, int back) { return base + (size_t)((i - back) % 5) * row_words + 1; };
             const bool nt = (step == 3);
             MaskedRow r{
@@ -4870,17 +5119,14 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
             // Fill the open columns between the masked intervals; masked cells restart at zero.
             i32 top = 0;
             int from = 0;
-            for (size_t k = 0; k <= covered.size(); ++k) {
-                const int to = k < covered.size() ? std::min(covered[k].first, cur_lt) : cur_lt;
-                if (to > from) top = std::max(top, fill_row(r, from, to));
-                if (k == covered.size()) break;
-                for (int j = std::max(from, to); j <= covered[k].second; ++j) {
-                    r.h[j] = 0;
-                    r.f[j] = NEG;
-                    if (r.trace) r.trace[j] = 0;
-                }
-                from = std::max(from, covered[k].second + 1);
+            for (const auto& [lo, hi] : masks.columns) {
+                if (lo > from) top = std::max(top, fill_row(r, from, lo));
+                std::fill(r.h + lo, r.h + hi + 1, 0);
+                std::fill(r.f + lo, r.f + hi + 1, NEG);
+                if (r.trace) std::fill(r.trace + lo, r.trace + hi + 1, (u8)0);
+                from = hi + 1;
             }
+            if (cur_lt > from) top = std::max(top, fill_row(r, from, cur_lt));
             if (best_io && top > best) {
                 best = top;
                 bi = i;
@@ -4894,7 +5140,22 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
     if (single) {
         run_range(0, (int)Lq, (int)Lt, bt_strip.data(), 0, nullptr, &best, &bi, &bj);
     } else {
-        run_range(0, (int)Lq, (int)Lt, nullptr, TB_SUPER, outer_ckpt.data(), &best, &bi, &bj);
+        whole.every = TB_SUPER;
+        whole.rows.reserve(n_outer * ring_words);
+        bool done = false;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+        if (cpu_supports_avx2_runtime()) {
+            Stripes<std::uint16_t> mem;
+            done = score_window_avx2<Lanes16>(q, (int)Lq, step, t, (int)Lt, go, ge, fs, stop_pen, masks, mem, whole);
+        } else
+#endif
+        done = score_window16(q, (int)Lq, step, t, (int)Lt, go, ge, fs, stop_pen, masks, whole);
+        if (done) {
+            best = whole.best; bi = whole.row; bj = whole.column;
+        } else {
+            outer_ckpt.resize(n_outer * ring_words);
+            run_range(0, (int)Lq, (int)Lt, nullptr, TB_SUPER, outer_ckpt.data(), &best, &bi, &bj);
+        }
     }
     if (best <= 0) return 0;
 
@@ -4923,7 +5184,8 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
                 const int sup_i1 = std::min(bi + 1, sup_i0 + TB_SUPER);
                 const size_t n_in = (size_t)((sup_i1 - sup_i0 + TB_STRIP - 1) / TB_STRIP);
                 if (inner_ckpt.size() < n_in * ring_words) inner_ckpt.resize(n_in * ring_words);
-                std::memcpy(ring.data(), outer_ckpt.data() + (size_t)sup * ring_words, ring_words * sizeof(i32));
+                if (outer_ckpt.empty()) whole.restore(sup, (int)Lt, ring.data());
+                else std::copy_n(outer_ckpt.begin() + (size_t)sup * ring_words, ring_words, ring.begin());
                 run_range(sup_i0, sup_i1, cj + 1, nullptr, TB_STRIP, inner_ckpt.data(), nullptr, nullptr, nullptr);
                 loaded_super = sup;
                 loaded_strip = -1;
@@ -5033,4 +5295,54 @@ extern "C" int32_t fast_cpu_sw_b62_masked_hsp_one(
         }
     }
     return alen;
+}
+
+// Exact best score of each window outside its boxes ``masks[mask_offsets[k] .. mask_offsets[k + 1])``,
+// each ``(q_lo, q_hi, t_lo, t_hi)``, inclusive, in window coordinates.
+extern "C" void fast_cpu_sw_b62_masked_batch(
+    i64 P, const i32* pair_q, const i32* pair_t,
+    const i64* q_offsets, const u8* q_aa_flat, int q_stride,
+    const i64* t_offsets, const u8* t_aa_flat,
+    int go, int ge, int fs, int stop_pen,
+    const i64* mask_offsets, const i32* masks, i32* out_scores
+) {
+    if (P <= 0) return;
+    #ifdef _OPENMP
+    #pragma omp parallel
+    #endif
+    {
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+        const bool wide = cpu_supports_avx2_runtime();
+        Stripes<u8> mem8;
+        Stripes<std::uint16_t> mem16;
+#endif
+        std::vector<i32> box;
+        #ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+        #endif
+        for (i64 k = 0; k < P; ++k) {
+            const u8 *q = q_aa_flat + q_offsets[pair_q[k]], *t = t_aa_flat + t_offsets[pair_t[k]];
+            const int Lq = (int)(q_offsets[pair_q[k] + 1] - q_offsets[pair_q[k]]), Lt = (int)(t_offsets[pair_t[k] + 1] - t_offsets[pair_t[k]]);
+            out_scores[k] = 0;
+            if (Lq <= 0 || Lt <= 0) continue;
+            const int n = (int)(mask_offsets[k + 1] - mask_offsets[k]);
+            box.resize((size_t)n * 4);
+            for (int m = 0; m < n; ++m) for (int c = 0; c < 4; ++c) box[(size_t)(c * n + m)] = masks[(mask_offsets[k] + m) * 4 + c];
+            const auto cover = [&] { return MaskCover{n, Lq, box.data(), box.data() + n, box.data() + 2 * n, box.data() + 3 * n}; };
+            WindowScore found;
+            bool done = false;
+#if defined(PARALLAX_X86_RUNTIME_AVX2)
+            if (wide) { auto m = cover(); done = score_window_avx2<Lanes8>(q, Lq, q_stride, t, Lt, go, ge, fs, stop_pen, m, mem8, found); }
+            if (wide && !done) { auto m = cover(); done = score_window_avx2<Lanes16>(q, Lq, q_stride, t, Lt, go, ge, fs, stop_pen, m, mem16, found); }
+#endif
+            if (!done) { auto m = cover(); found = {}; done = score_window16(q, Lq, q_stride, t, Lt, go, ge, fs, stop_pen, m, found); }
+            if (!done) {
+                i32 tb[10];
+                fast_cpu_sw_b62_masked_hsp_one(q, Lq, q_stride, t, Lt, go, ge, fs, stop_pen, n, box.data(), box.data() + n, box.data() + 2 * n, box.data() + 3 * n,
+                                               tb, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, 0, 0.0, nullptr, nullptr);
+                found.best = tb[9];
+            }
+            out_scores[k] = found.best;
+        }
+    }
 }

@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 
 # On macOS, importing torch loads PyTorch's bundled libomp.dylib; Numba's default OpenMP
 # threading layer can then load a second libomp and abort with OMP Error #15 (SIGABRT).
-if sys.platform == "darwin":
-    os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
+if sys.platform == "darwin" and not os.environ.get("NUMBA_THREADING_LAYER"):
+    os.environ["NUMBA_THREADING_LAYER"] = "workqueue"
 
 __version__ = "1.5.2"
 

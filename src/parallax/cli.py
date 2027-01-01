@@ -76,17 +76,6 @@ def _find_shared_libgomp(cxx_path: str) -> str | None:
     return None
 
 
-def _find_macos_libomp() -> tuple[str, str] | None:
-    if sys.platform != "darwin":
-        return None
-    for base in (Path("/opt/homebrew/opt/libomp"), Path("/usr/local/opt/libomp")):
-        inc = base / "include"
-        lib = base / "lib"
-        if (inc / "omp.h").exists() and (lib / "libomp.dylib").exists():
-            return str(inc), str(lib)
-    return None
-
-
 def _is_dir_writable(d: Path) -> bool:
     if not d.is_dir() or not os.access(d, os.W_OK | os.X_OK):
         return False
@@ -129,8 +118,6 @@ def build_native(
         try:
             is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
             arch_flags = ["-mcpu=native"] if (sys.platform == "darwin" and is_arm64) else ["-march=native"]
-            mac_omp = _find_macos_libomp() if sys.platform == "darwin" else None
-            ver_out = subprocess.run([cxx_bin, "--version"], capture_output=True, text=True).stdout.lower() if sys.platform == "darwin" else ""
             libgomp = _find_shared_libgomp(cxx_bin) if sys.platform != "darwin" else None
 
             def _compile_cpp(src_file: Path, stem: str, extra_cflags: list[str]):
@@ -138,14 +125,11 @@ def build_native(
                 out_so = out_dir / f"{stem}{ext}"
                 try:
                     if sys.platform == "darwin":
-                        if mac_omp is not None:
-                            omp_inc, omp_lib = mac_omp
-                            omp_flags = ["-Xpreprocessor", "-fopenmp"] if "clang" in ver_out else ["-fopenmp"]
-                            c_cmd = [cxx_bin, "-O3", "-std=c++17", *extra_cflags, *arch_flags, *omp_flags, f"-I{omp_inc}", "-fPIC", "-c", str(src_file), "-o", str(obj)]
-                            l_cmd = [cxx_bin, "-shared", str(obj), f"-L{omp_lib}", "-lomp", f"-Wl,-rpath,{omp_lib}", "-o", str(out_so)]
-                        else:
-                            c_cmd = [cxx_bin, "-O3", "-std=c++17", *extra_cflags, *arch_flags, "-fPIC", "-c", str(src_file), "-o", str(obj)]
-                            l_cmd = [cxx_bin, "-shared", str(obj), "-o", str(out_so)]
+                        # Do not link OpenMP / Homebrew libomp on macOS: PyTorch bundles libomp.dylib,
+                        # so linking a second libomp triggers OMP: Error #15 (SIGABRT, exit 134) when
+                        # torch and build-native dylibs run in the same process (matching setup.py).
+                        c_cmd = [cxx_bin, "-O3", "-std=c++17", *extra_cflags, *arch_flags, "-fPIC", "-c", str(src_file), "-o", str(obj)]
+                        l_cmd = [cxx_bin, "-shared", str(obj), "-o", str(out_so)]
                     else:
                         c_cmd = [cxx_bin, "-O3", "-std=c++17", *extra_cflags, *arch_flags, "-fopenmp", "-fPIC", "-c", str(src_file), "-o", str(obj)]
                         if libgomp:

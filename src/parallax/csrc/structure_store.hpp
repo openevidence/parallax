@@ -37,11 +37,12 @@ inline void drop_cache(int fd, i64 off, i64 n) {
 }
 
 // Record layout: L | background mean, sd | reading[4] | frame, origin f64 | ca[L*3] f32 | side chain[L*3] | aa[L] | cut[L] | desc[L*ND] | bias[L] f32
-inline size_t rec_bytes(int L) { return 124 + (size_t)L * (12 + 3 + 2 + ND + 4); }
+// | core axis[L*3] f32 | its weight[L] f32
+inline size_t rec_bytes(int L) { return 124 + (size_t)L * (12 + 3 + 2 + ND + 4 + 12 + 4); }
 inline void pack(const Chain& c, std::vector<char>& b) {
   b.resize(rec_bytes(c.L)); char* p = b.data(); i32 L = c.L;
   auto cp = [&](const void* s, size_t n) { if (n) std::memcpy(p, s, n); p += n; };
-  cp(&L, 4); cp(&c.bg_mean, 4); cp(&c.bg_sd, 4); cp(c.reading, 16); cp(c.frame, 72); cp(c.origin, 24); cp(c.ca.data(), (size_t)L * 12); cp(c.cba.data(), (size_t)L * 3); cp(c.aa.data(), L); cp(c.cut.data(), L); cp(c.desc.data(), (size_t)L * ND); cp(c.bias.data(), (size_t)L * 4);
+  cp(&L, 4); cp(&c.bg_mean, 4); cp(&c.bg_sd, 4); cp(c.reading, 16); cp(c.frame, 72); cp(c.origin, 24); cp(c.ca.data(), (size_t)L * 12); cp(c.cba.data(), (size_t)L * 3); cp(c.aa.data(), L); cp(c.cut.data(), L); cp(c.desc.data(), (size_t)L * ND); cp(c.bias.data(), (size_t)L * 4); cp(c.n.data(), (size_t)L * 12); cp(c.nw.data(), (size_t)L * 4);
 }
 inline void unpack(const char* p, Chain& c) {
   i32 L; std::memcpy(&L, p, 4); std::memcpy(&c.bg_mean, p + 4, 4); std::memcpy(&c.bg_sd, p + 8, 4); std::memcpy(c.reading, p + 12, 16); std::memcpy(c.frame, p + 28, 72); std::memcpy(c.origin, p + 100, 24); p += 124; c.L = L;
@@ -50,8 +51,11 @@ inline void unpack(const char* p, Chain& c) {
   for (auto& a : c.aa) a = std::min<u8>(a, 20);
   for (auto& v : c.ca) if (!(std::fabs(v.x) < 1e10f && std::fabs(v.y) < 1e10f && std::fabs(v.z) < 1e10f)) throw std::runtime_error("corrupt record");
   cp(c.desc, (size_t)L * ND); cp(c.bias, L);
+  cp(c.n, L); cp(c.nw, L);
+  for (auto& v : c.n) if (!(std::fabs(v.x) <= 2 && std::fabs(v.y) <= 2 && std::fabs(v.z) <= 2)) throw std::runtime_error("corrupt record");
+  for (float v : c.nw) if (!(v >= 0 && v <= 1)) throw std::runtime_error("corrupt record");
 }
-inline size_t chain_bytes(const Chain& c) { return (size_t)c.L * (12 * 4 + 4 * 8 + 8 + ND + 4 + 12) + c.nb.capacity() * 8 + (size_t)c.L * 16 + 512; }
+inline size_t chain_bytes(const Chain& c) { return (size_t)c.L * (12 * 5 + 4 + 2 + ND + 4) + (c.blk.col.size() + c.blk.box.size() + c.blk.idx.size()) * 4 + sizeof(Chain) + 256; }
 
 static_assert(sizeof(V3) == 12, "V3 layout");
 

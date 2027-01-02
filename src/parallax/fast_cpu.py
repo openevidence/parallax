@@ -27,6 +27,7 @@ import struct
 import sys
 import tempfile
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -59,7 +60,7 @@ from ._outfmt import (
 )
 from .tables import AA_BG_PROBS, BLOSUM62_NATS, get_codon_table
 
-SEQCPU_ABI_VERSION = 15
+SEQCPU_ABI_VERSION = 16
 FAST_CAL_METHOD = "sequence_b62_joint_renewal"
 FAST_GO = 11
 FAST_GE = 1
@@ -378,6 +379,9 @@ def _load_seqcpu_lib():
             ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, _P, _P, _P,
         ]
         lib.fast_cpu_sw_b62_masked_batch.restype = None
+        if hasattr(lib, "fast_cpu_translate_windows"):
+            lib.fast_cpu_translate_windows.argtypes = [_L, _P, _P, _P, _P, _P]
+            lib.fast_cpu_translate_windows.restype = None
         _SEQCPU_LIB = lib
         return lib
     raise RuntimeError(
@@ -427,8 +431,41 @@ def iter_sequences_fast(path: str | Path) -> Iterator[tuple[str, str]]:
     yield from iter_sequences_strict(path)
 
 
+# Bytes that the strict reader keeps unchanged wherever they stand in a sequence line.
+_PLAIN_SEQUENCE = bytes(b for b in range(0x21, 0x7F) if b != ord(">"))
+
+
+def _read_all_sequences(path: str | Path) -> list[tuple[str, str, str]]:
+    """All records of a file. Ordinary FASTA is split in bulk; anything else goes through the strict reader."""
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                zipped = fh.read(2) == b"\x1f\x8b"
+                fh.seek(0)
+                raw = gzip.GzipFile(fileobj=fh, mode="rb").read() if zipped else fh.read()
+            if b"\r" in raw:
+                raw = raw.replace(b"\r\n", b"\n")
+            if raw[:1] == b">" and b"\r" not in raw:
+                out = []
+                for idx, rec in enumerate(raw[1:].split(b"\n>")):
+                    head, _, body = rec.partition(b"\n")
+                    seq = body.replace(b"\n", b"")
+                    if seq and not seq.isalpha() and seq.translate(None, _PLAIN_SEQUENCE):
+                        break
+                    hdr = head.decode("utf-8").strip()
+                    if hdr:
+                        out.append((hdr.split()[0], seq.decode("ascii"), sanitize_tsv_text(hdr)))
+                    else:
+                        out.append((f"seq_{idx}", seq.decode("ascii"), f"seq_{idx}"))
+                else:
+                    return out
+    except (OSError, EOFError, ValueError, zlib.error):
+        pass
+    return list(iter_sequences_with_titles_fast(path))
+
+
 def _iter_query_chunks(
-    path: str | Path, max_chars: int, slots: int = 0, translated: bool = False
+    path: str | Path, max_chars: int, slots: int = 0, translated: bool = False, records=None
 ) -> Iterator[list[tuple[str, str]]]:
     """Limit both input symbols and candidate slots with the same tile size.
 
@@ -440,7 +477,7 @@ def _iter_query_chunks(
     seen: set[str] = set()
     symbols = nominated = 0
     limit = max(1, int(max_chars))
-    for nm, seq in iter_sequences_fast(path):
+    for nm, seq in (iter_sequences_fast(path) if records is None else records):
         needed = slots
         if translated:
             extra = max(0, len(seq) - FAST_WIN_NT)
@@ -1667,11 +1704,19 @@ def _query_columns(recs, mode, genetic_code) -> _QueryColumns:
         # last two positions of every window, including empty/short queries.
         np.cumsum(np.maximum(0, sizes - 2), out=q_offsets[1:])
         symbols = b''.join(seg for seg in strand_seqs if len(seg) >= 3)
-        ends = np.cumsum(sizes[sizes >= 3])
-        keep = np.ones(len(symbols), dtype=bool)
-        keep[ends - 1] = False
-        keep[ends - 2] = False
-        q_aa_flat = _dna_to_3frame_interleaved(symbols, codon_lut)[keep[:-2]]
+        # A library built before this entry point existed carries the same interface version.
+        translate = getattr(_load_seqcpu_lib(), "fast_cpu_translate_windows", None)
+        if translate is not None and symbols:
+            q_aa_flat = np.empty(int(q_offsets[-1]), dtype=np.uint8)
+            ends = np.r_[0, np.cumsum(sizes[sizes >= 3] - 2)].astype(np.int64)
+            table, dna = np.ascontiguousarray(codon_lut, dtype=np.uint8), np.frombuffer(symbols, np.uint8)
+            translate(len(ends) - 1, _ptr(ends), _ptr(dna), _ptr(_BASE_LUT), _ptr(table), _ptr(q_aa_flat))
+        else:
+            ends = np.cumsum(sizes[sizes >= 3])
+            keep = np.ones(len(symbols), dtype=bool)
+            keep[ends - 1] = False
+            keep[ends - 2] = False
+            q_aa_flat = _dna_to_3frame_interleaved(symbols, codon_lut)[keep[:-2]]
 
     survival = 1.0 if is_prot else float(np.sum(codon_lut <= 20) / np.sum(codon_lut < 20))
     return _QueryColumns(
@@ -2633,6 +2678,7 @@ def fast_search(
     _allow_peer_transfer: bool = True,
     _emit_aln_ops: bool = False,
     _chain_exons_only: bool = False,
+    _query_records: list[tuple[str, str]] | None = None,
 ) -> dict:
     """Search translated DNA or protein against a protein index in chunks.
 
@@ -2675,7 +2721,7 @@ def fast_search(
     slots = min(idx.total_targets, max(0, eff_top_k, int(max_target_seqs))) if _subject_lengths is not None else min(idx.total_targets, max(0, eff_top_k))
 
     def batches():
-        for chunk in _iter_query_chunks(query_fasta, csize, slots, not is_prot):
+        for chunk in _iter_query_chunks(query_fasta, csize, slots, not is_prot, _query_records):
             pending = [chunk]
             while pending:
                 recs = pending.pop()
@@ -2841,9 +2887,10 @@ def fast_tblastn(
         q_path = _materialize_if_stdin(query_protein, td_p, "query_stdin.faa")
         s_path = _materialize_if_stdin(subject_nuc, td_p, "subj_stdin.fna")
         q_recs_full = list(iter_sequences_with_titles_fast(q_path))
-        s_recs_full = list(iter_sequences_with_titles_fast(s_path))
+        s_recs_full = _read_all_sequences(s_path)
         q_recs = [(nm, sq) for nm, sq, _ in q_recs_full]
         s_recs = [(nm, sq) for nm, sq, _ in s_recs_full]
+        s_read = s_recs if os.path.isfile(s_path) else None
         s_title_map = {nm: ti for nm, _, ti in s_recs_full}
         n_q_prot = max(1, len(q_recs))
         s_lens_arr = [max(1, len(seq)) for _, seq in s_recs]
@@ -2888,6 +2935,7 @@ def fast_tblastn(
                 _subject_lengths=s_lens_np,
                 _exact_prefix=True,
                 _chain_exons_only=chain_only_tn,
+                _query_records=s_read,
             )
         else:
             res = {"n_queries": len(q_recs), "n_targets": len(s_recs), "n_dp_pairs": 0, "n_hits": 0}
@@ -2917,6 +2965,7 @@ def fast_tblastn(
                         _subject_lengths=s_lens_np,
                         _exact_prefix=True,
                         _chain_exons_only=chain_only_tn,
+                        _query_records=s_read,
                     )
                     res["n_dp_pairs"] += int(r_b.get("n_dp_pairs", 0))
                     with open(b_tsv, "rt") as _bi:

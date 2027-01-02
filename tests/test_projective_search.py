@@ -222,9 +222,9 @@ def test_composition_uses_exact_reachable_band_rows(stride):
 
 def test_legacy_cal_dict_rejected_and_joint_abi(tmp_path):
     """Fix 4 regression: legacy v0.18.0 cal dict without method tag MUST raise ValueError; ABI == 10."""
-    assert fc.SEQCPU_ABI_VERSION == 15
+    assert fc.SEQCPU_ABI_VERSION == 16
     lib = fc._load_seqcpu_lib()
-    assert int(lib.parallax_seqcpu_abi_version()) == 15
+    assert int(lib.parallax_seqcpu_abi_version()) == 16
     bundled = fc.load_bundled_fast_cal()
     assert bundled.get("method") == fc.FAST_CAL_METHOD
     legacy_cal = {
@@ -626,3 +626,63 @@ def test_partial_family_is_local_to_a_query_not_a_batch():
     np.testing.assert_array_equal(fit[1], rows[first])
     np.testing.assert_array_equal(np.repeat(fit[0], width), pq)
     np.testing.assert_array_equal(rows, pt)
+
+
+def test_few_targets_find_the_same_seeds_as_many():
+    """Seeds are built only where targets can reach them when targets are few. Adding targets that share no
+    seed, so that every seed is built, leaves the candidates of the others unchanged."""
+    rng = np.random.default_rng(11)
+    lib = fc._load_seqcpu_lib()
+    targets = [rng.integers(0, 16, 150).astype(np.uint8) for _ in range(4)]
+
+    def candidates(stride, first, last, queries, extra):
+        qo, qa = _pack(queries)
+        to, ta = _pack(targets + extra)
+        longest = max(len(q) for q in queries) // stride + 1
+        sizes = np.bincount(np.minimum([150] * 4, longest + 1), minlength=longest + 2)
+        eligible = np.cumsum(sizes[::-1], dtype=np.float64)[::-1].copy()
+        rem = np.zeros(longest + 1)
+        rem[1] = 600.0
+        rem[2:] = rem[1] - np.cumsum(eligible[1:longest])
+        tie = np.arange(len(to) - 1, dtype=np.uint32)
+        cap = len(queries) * 4
+        out = [np.zeros(cap, t) for t in (np.int32, np.int16, np.int32, np.int32)]
+        counts, lo, hi = np.zeros(len(queries), np.int32), np.zeros(cap, np.int32), np.zeros(cap, np.int32)
+        ptr = lambda a: a.ctypes.data
+        n = lib.fast_cpu_prefilter_evidence(
+            len(queries), ptr(qo), ptr(qa), stride, len(tie), ptr(to), ptr(ta), first, last, 25, 16, 4,
+            ptr(tie), ptr(rem), ptr(eligible), fc._UNGAPPED_LAMBDA, None, 64 / 61,
+            *map(ptr, out), ptr(counts), 0.0, None, cap, None, None, ptr(lo), ptr(hi))
+        assert 0 < n <= cap
+        return [counts.tolist()] + [a[:n].tolist() for a in out + [lo, hi]]
+
+    filler = [np.full(1000, 19, np.uint8)] * 170
+    for stride in (1, 3):
+        queries = []
+        for k in range(120):
+            q = rng.integers(0, 16, 3000).astype(np.uint8)
+            if stride == 3:
+                q[rng.random(3000) < 0.04] = 20
+            t = targets[k % 4].copy()
+            t[rng.random(150) < 0.3] = rng.integers(0, 16)
+            q[300:300 + 150 * stride:stride] = t
+            queries.append(q)
+        for first, last in ((0, 1), (1, 7), (-1, 7)):
+            assert candidates(stride, first, last, queries, []) == candidates(stride, first, last, queries, filler)
+
+
+def test_bulk_fasta_reading_matches_the_strict_reader(tmp_path):
+    import gzip
+    from parallax._outfmt import InputFormatError, iter_sequences_with_titles_strict
+
+    plain = b">one first  title\nACGT\nacgt\n\n>\nMKV*\n> three\n>four\nGG-CC"
+    cases = [plain, plain.replace(b"\n", b"\r\n"), gzip.compress(plain), b"\n" + plain, plain + b" A C \n",
+             plain.replace(b"\n", b"\r"), b">caf\xc3\xa9 x\nACGT\n", b"", b"@r\nACGT\n+\nIIII\n"]
+    path = tmp_path / "in.fa"
+    for case in cases:
+        path.write_bytes(case)
+        assert fc._read_all_sequences(path) == list(iter_sequences_with_titles_strict(path))
+    for case in (b"nonsense\n", b">\xff\nACGT\n", gzip.compress(plain)[:-9]):
+        path.write_bytes(case)
+        with pytest.raises(InputFormatError):
+            fc._read_all_sequences(path)

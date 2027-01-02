@@ -5,7 +5,7 @@
 
 Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's open-source computational biology stack.
 
-&nbsp; Python 3.10+ · [Release v2.1.1](https://github.com/openevidence/parallax/releases/tag/v2.1.1) · [Changelog](CHANGELOG.md)
+&nbsp; Python 3.10+ · [Release v2.2.0](https://github.com/openevidence/parallax/releases/tag/v2.2.0) · [Changelog](CHANGELOG.md)
 
 **PARALLAX** finds remote evolutionary and structural homologs directly from protein or raw DNA sequences—including short reads and frameshifted long reads—with zero dataset-specific tuning. One default covers `blastp`, `blastx`, `tblastn`, and `tblastx` with standard BLAST tabular (`--outfmt 6`) and `--outfmt a3m` output, alongside a pure-CPU `--fast` mode that needs no GPU or neural runtime. Given PDB or mmCIF files, it also searches and aligns protein structures on the CPU.
 
@@ -19,7 +19,7 @@ Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's 
 - **Translated DNA and frameshifts:** On CATH40 5%-frameshifted DNA, PARALLAX leads `DIAMOND --ultra-sensitive -F 15` by 6.8× (0.609 vs. 0.090; 60× over default DIAMOND) and leads all sequence aligners on full-length DNA, 300-bp reads, and 150-bp reads.
 - **Strict low-identity generalization:** Across six family-disjoint benchmarks restricted to at most 30% sequence identity, PARALLAX averages 0.545 superfamily AUC1 (0.709 top-hit F1) with two decoy hits across six thousand queries.
 - **Real genome annotation:** Searching 2,317 archaeal *Sulfolobus* coding sequences against 558,661 Swiss-Prot proteins finds 1,637 annotated genes at strict significance (+224 over DIAMOND ultra-sensitive frameshift mode) in 2.3 minutes on one H100.
-- **Pure-CPU option (`--fast`):** Runs in portable C++ with zero GPU or PyTorch import. On the six open SCOPe40/CATH40 tasks it wins 6/6 over MMseqs2 `-s 7.5` and takes 3 wins and 3 ties against DIAMOND `--ultra-sensitive` (better of with and without `-F 15`), with zero decoys. DIAMOND `-F 15` matches more *Sulfolobus* genes (1,413 vs. 1,378), and MMseqs2 matches more genome queries on CPU (42.5% vs. 37.8%).
+- **Pure-CPU option (`--fast`):** Runs in portable C++ with zero GPU or PyTorch import. On the six open SCOPe40/CATH40 tasks it wins 6/6 over MMseqs2 `-s 7.5` and takes 3 wins and 3 ties against DIAMOND `--ultra-sensitive` (better of with and without `-F 15`), with zero decoys. DIAMOND `-F 15` matches more *Sulfolobus* genes (1,413 vs. 1,378), and MMseqs2 matches more genome queries on CPU (42.5% vs. 37.8%); on human chromosome 21 (46.7 Mb), `tblastn --fast` searches 8 proteins in 2.5 s and 1.1 GiB.
 
 | Benchmark | PARALLAX GPU (`-n 2`) | PARALLAX `--fast` (CPU) | Strongest Incumbent |
 |---|---:|---:|---:|
@@ -40,11 +40,11 @@ Part of [Panbiota](https://github.com/openevidence/panbiota) — OpenEvidence's 
 
 AUC1 is the share of a query's relatives ranked above its first wrong fold. "Full list" means loose limits such as `-e 1000 -k 5000`; the default is `-e 10 -k 500`.
 
-- **Against via-align:** accuracy is level on SCOPe40 and CATH40. PARALLAX finds more distant relatives on the ECOD set when some errors are allowed (71% against 64% at half a percent false positives). via-align is ahead at stricter levels, at default cutoffs, and among 100,000 structures.
-- **Against Foldseek:** PARALLAX finds clearly more relatives on all four sets. Foldseek is faster and builds its database in seconds.
-- **Memory and speed:** at the default cutoff, searching 100,000 structures with 16 threads runs about 24 queries per second in 2.1 GiB of memory. Full lists run about 17 per second in 2.7 GiB. via-align returns up to 500 hits per query at about 44 per second with 30 GiB, or in 9 GiB with 4 threads at about 20 per second. Building the database takes PARALLAX 18 minutes, against 5 for via-align.
-- **False matches:** none of 1,400 reversed, mirrored, scrambled or artificial structures reached E ≤ 0.1 on SCOPe40 or the ECOD set, and one did among 100,000 structures.
-- **Stability:** repeated searches give identical results. Refitting the built-in constants on another random sample changes the superfamily of the top hit for about 7% of ECOD queries and 1% of SCOPe40 queries, almost always where that hit was weak. Among hits with E ≤ 0.01 it changes for at most 0.25%.
+- **Against via-align:** with full hit lists, PARALLAX is slightly ahead on SCOPe40 (0.832 against 0.824) and among 100,000 structures (0.840 against 0.835), and finds more distant relatives on the ECOD set at half a percent false positives (72% against 64%). via-align is slightly ahead on CATH40 (0.721 against 0.713), and ahead on ECOD AUC1, at 0.1% false positives, and at default cutoffs.
+- **Against Foldseek:** PARALLAX finds clearly more relatives on all four sets. Foldseek is slightly faster at 78 queries per second and builds its database in 6 seconds.
+- **Memory and speed:** at the default cutoff, searching 100,000 structures with 16 threads runs about 70 queries per second in 1.0 GiB of memory; full lists run about 57 per second in 1.0 GiB, and building the database takes 3.5 minutes in 1.2 GiB. via-align builds in 4.5 minutes and runs about 44 queries per second with 30 GiB (up to 500 hits each), or about 20 per second in 9 GiB with 4 threads.
+- **False matches:** none of 1,400 reversed, mirrored, scrambled or artificial structures reached E ≤ 0.1 on SCOPe40, the ECOD set, or 100,000 full-backbone structures (one did when targets held only C-alpha atoms).
+- **Stability:** repeated searches give identical results. Refitting the built-in constants on another random sample changes the superfamily of the top hit for about 7% of ECOD queries and 2% of SCOPe40 queries, almost always where that hit was weak; among hits with E ≤ 0.01 it changes for at most 0.37%.
 
 ---
 
@@ -115,7 +115,7 @@ Structure search summarizes each chain as short geometric descriptors, scans the
 - **Runtime & memory:** On Ada/Hopper (`sm_89`/`sm_90`) Linux GPUs, default structural mode runs natively via `libcuda` with zero PyTorch imported at runtime, using 2.1 GiB GPU VRAM (3.1 GiB total Host+VRAM) on SCOPe40/CATH40 proteins, 2.7 GiB VRAM (7.5 GiB total) for 10,000 proteins vs. 558,661 Swiss-Prot targets in 108–112 s (`-n 2`, `-e 10`, `-k 500`), and 2.8 GiB VRAM (8.2 GiB total) for 2,317 *Sulfolobus* CDS in 137 s (2.3 minutes) on one H100. Older CUDA GPUs (`sm_75`/`sm_80`/`sm_86`) and CPU default mode run through PyTorch (the optional `[torch]` extra).
 - **Pretrained encoder overlap:** ProstT5 was pretrained on UniRef50 and AlphaFoldDB, the same open structural corpus used by Foldseek-ProstT5.
 - **Benchmark protocol:** Half of each SCOPe40/CATH40 database is reversed decoys; ignoring them, the leads over Foldseek `-s 9.5` are +8.7 and +9.5 points. The speedups start from raw sequence: with queries already encoded, Foldseek `--gpu 1` searches both sets in 9.3 s, less than the 13.1 s PARALLAX needs for encoding and both passes.
-- **Structure search:** Its constants were fitted without labels on SCOPe40 structures, and its design was chosen while watching accuracy on SCOPe40 and the ECOD set; CATH40 was scored once, afterwards. The default cutoff hides many true relatives in large databases. On real SCOPe40 queries, 1.6% have a match from a different fold at E ≤ 0.01. Files that hold only C-alpha atoms can be searched but not checked for reversed or mirrored chains, and fewer of their relatives pass the default cutoff.
+- **Structure search:** Its constants were fitted without labels on SCOPe40 structures, and its design was chosen while watching accuracy on SCOPe40 and the ECOD set; CATH40 was scored once, afterwards. The default cutoff hides many true relatives in large databases. On real SCOPe40 queries, 37% list another fold at the loose default cutoff (E ≤ 10). Files that hold only C-alpha atoms can be searched but not checked for reversed or mirrored chains, and fewer of their relatives pass the default cutoff. Structure databases (`.pxdb`) built by 2.1.x must be rebuilt with `parallax makedb`.
 - **Small databases:** With only about 100 targets, default mode at the loose `-e 10` reports most targets even for random queries. In random-protein tests at that size, E ≤ 0.1 gave fewer than 0.1 false hits per query and E ≤ 1e-3 gave none, so use a stricter cutoff there.
 - **Platform notes:** `--fast` uses OpenMP multi-threading on Linux and runs single-threaded on macOS; DNA windows over 12 kb tile with 3 kb overlap.
 
@@ -130,7 +130,7 @@ Structure search summarizes each chain as short geometric descriptors, scans the
   author  = {Tarashansky, Alexander and {OpenEvidence}},
   title   = {PARALLAX: Zero-Tuning Structural-Evolutionary Sequence Alignment},
   year    = {2026},
-  version = {2.1.1},
+  version = {2.2.0},
   url     = {https://github.com/openevidence/parallax},
   note    = {Corresponding author: OpenEvidence}
 }

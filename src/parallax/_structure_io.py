@@ -525,7 +525,7 @@ def parse_structure_file(
 class _Source(NamedTuple):
     key: str                  # sorts the sources
     name: str                 # file name the chains are named after
-    data: bytes | Path        # contents, or the file to read them from
+    data: bytes | str | Path  # contents, or the file to read them from
 
 
 def _is_structure_name(name: str, head: bytes) -> bool:
@@ -534,16 +534,24 @@ def _is_structure_name(name: str, head: bytes) -> bool:
 
 def _sources(path: Path) -> Iterator[_Source]:
     if path.is_dir():
-        for root, dirs, files in os.walk(path):
+        top = os.fspath(path)
+        for root, dirs, files in os.walk(top):
             dirs.sort()
+            sub = os.path.relpath(root, top)
+            sub = "" if sub == os.curdir else sub.replace(os.sep, "/") + "/"
             for fn in sorted(files):
-                fp = Path(root) / fn
-                if fn.startswith(".") or not _is_regular_file(fp):
+                if fn.startswith("."):
                     continue
-                rel = fp.relative_to(path).as_posix()
-                if fn.lower().endswith(_TAR_EXTS):
-                    yield from (s._replace(key=f"{rel}/{s.key}") for s in _sources(fp))
-                elif fn.lower().endswith(_STRUCT_EXTS) or _looks_like_pdb_or_cif_bytes(_peek_bytes(fp, 1024)):
+                fp = os.path.join(root, fn)
+                try:
+                    if not stat.S_ISREG(os.stat(fp).st_mode):
+                        continue
+                except OSError:
+                    continue
+                rel, low = sub + fn, fn.lower()
+                if low.endswith(_TAR_EXTS):
+                    yield from (s._replace(key=f"{rel}/{s.key}") for s in _sources(Path(fp)))
+                elif low.endswith(_STRUCT_EXTS) or _looks_like_pdb_or_cif_bytes(_peek_bytes(Path(fp), 1024)):
                     yield _Source(rel, fn, fp)
     elif path.name.lower().endswith(_TAR_EXTS):
         with tarfile.open(path, "r|*") as tf:                  # read front to back, one member in memory
@@ -557,9 +565,16 @@ def _sources(path: Path) -> Iterator[_Source]:
         yield _Source(path.name, path.name, path)
 
 
+def _contents(s: _Source) -> bytes:
+    if isinstance(s.data, bytes):
+        return s.data
+    with open(s.data, "rb") as fh:
+        return fh.read()
+
+
 def _parse_source(job: tuple[_Source, str | None, int]) -> tuple[str, str, list[StructureChain]]:
     s, sel, min_residues = job
-    data = s.data.read_bytes() if isinstance(s.data, Path) else s.data
+    data = _contents(s)
     return s.key, _strip_struct_stem(s.name), parse_structure_bytes(data, s.name, chain_filter=sel, min_residues=min_residues)
 
 
@@ -576,19 +591,114 @@ def iter_structure_chains(source: str | Path, min_residues: int = 5, workers: in
 
     def named(parsed: Iterable[tuple[str, str, list[StructureChain]]]) -> Iterator[StructureChain]:
         for key, stem, chains in parsed:
-            if seen.setdefault(stem, key) != key and "/" in key:
-                prefix = key.rsplit("/", 1)[0].replace("/", "_")
-                chains = [c._replace(name=f"{prefix}_{c.name}") for c in chains]
+            prefix = _prefix(seen, key, stem)
+            if prefix:
+                chains = [c._replace(name=prefix + c.name) for c in chains]
             yield from chains
 
-    jobs = ((s, sel, min_residues) for s in _sources(path))
+    yield from named(_parsed(((s, sel, min_residues) for s in _sources(path)), workers))
+
+
+def _prefix(seen: dict[str, str], key: str, stem: str) -> str:
+    """What goes in front of the names of chains from a file whose name another file already took."""
+    if seen.setdefault(stem, key) != key and "/" in key:
+        return key.rsplit("/", 1)[0].replace("/", "_") + "_"
+    return ""
+
+
+def _parsed(jobs: Iterator[tuple[_Source, str | None, int]], workers: int) -> Iterator[tuple[str, str, list[StructureChain]]]:
     first = list(itertools.islice(jobs, 64))                   # a few files are not worth starting processes for
     if workers <= 1 or len(first) < 64:
-        yield from named(map(_parse_source, itertools.chain(first, jobs)))
+        yield from map(_parse_source, itertools.chain(first, jobs))
         return
     ctx = multiprocessing.get_context("spawn")
     with ctx.Pool(workers) as pool:
         # imap would read the whole archive ahead; a window keeps a bounded number of files in memory
         window = itertools.chain(first, jobs)
         while batch := list(itertools.islice(window, 256 * workers)):
-            yield from named(pool.imap(_parse_source, batch, 16))
+            yield from pool.imap(_parse_source, batch, 16)
+
+
+def _residue_table() -> bytes:
+    """Residue names for the native reader: name, tab, code (255 for those skipped), newline."""
+    rows = [(k, int(min(protein_to_aa_idx(v)[0], 20))) for k, v in THREE_TO_ONE.items()]
+    rows += [(k, 255) for k in sorted(SOLVENT_COMP_IDS | NUCLEIC_COMP_IDS)]
+    return b"".join(k.encode() + b"\t" + bytes([c]) + b"\n" for k, c in rows)
+
+
+def _titled(name: str, title: str) -> str:
+    return name + "\t" + " ".join(title.split()) if title != name else name
+
+
+def _centred(c: StructureChain) -> tuple[str, np.ndarray, np.ndarray, np.ndarray]:
+    # centred in double precision, so single precision loses nothing wherever the structure lies
+    origin = np.round(c.xyz[:, 1].mean(0))
+    return _titled(c.name, c.title), origin, (c.xyz - origin).astype(np.float32), c.aa
+
+
+def _native_batch(read, batch: list[_Source], min_residues: int) -> list:
+    """(stem, [(name, title, origin, xyz, aa)]) of each source, or None where the native reader declines."""
+    blobs, kinds = [], []
+    for s in batch:
+        low = s.name.lower()
+        cif = 2 if low.endswith((".cif", ".mmcif", ".cif.gz", ".mmcif.gz")) else 0
+        if not isinstance(s.data, bytes) and not low.endswith(".gz"):
+            blobs.append(os.fsencode(s.data))
+            kinds.append(cif | 1)
+            continue
+        data = _contents(s)
+        blobs.append(gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data)
+        kinds.append(cif)
+    per, lens, origin, xyz, aa, text = read(blobs, kinds, min_residues)
+    lines = iter(text.split("\n"))
+    off = np.r_[0, np.cumsum(lens)].tolist()
+    out, k = [], 0
+    for s, count in zip(batch, per.tolist()):
+        if count < 0:
+            out.append(None)
+            continue
+        stem, title, got = _strip_struct_stem(s.name), next(lines), []
+        base = stem if isinstance(s.data, str) else _strip_struct_stem(Path(s.name).name)
+        for _ in range(count):
+            cid = next(lines)
+            name = f"{base}_{cid or 'A'}" if count > 1 else base
+            got.append((name, title or name, origin[k].copy(), xyz[off[k]:off[k + 1]], aa[off[k]:off[k + 1]]))
+            k += 1
+        out.append((stem, got))
+    return out
+
+
+def iter_centred_chains(source: str | Path, read, min_residues: int = 5, workers: int = 1) -> Iterator[tuple[str, np.ndarray, np.ndarray, np.ndarray]]:
+    """The chains of iter_structure_chains as (name with title, origin, centred float32 coordinates, aa).
+
+    read(blobs, kinds, min_residues) parses a batch natively. Files it declines go through the parser above. If it
+    declines most files of a batch, the rest is read there too, in parallel."""
+    path, sel = split_chain_selector(source)
+    if read is None or sel is not None or not path.exists():
+        for c in iter_structure_chains(source, min_residues, workers):
+            yield _centred(c)
+        return
+    seen: dict[str, str] = {}
+
+    def plain(parsed):
+        for key, stem, chains in parsed:
+            prefix = _prefix(seen, key, stem)
+            for c in chains:
+                yield _centred(c._replace(name=prefix + c.name) if prefix else c)
+
+    sources = _sources(path)
+    while batch := list(itertools.islice(sources, 512)):
+        parsed = _native_batch(read, batch, min_residues)
+        rest = [(s, None, min_residues) for s, p in zip(batch, parsed) if p is None]
+        if 2 * len(rest) > len(batch) and len(rest) >= 64:
+            yield from plain(_parsed(((s, None, min_residues) for s in itertools.chain(batch, sources)), workers))
+            return
+        late = map(_parse_source, rest)
+        for s, p in zip(batch, parsed):
+            if p is None:
+                yield from plain([next(late)])
+                continue
+            stem, got = p
+            prefix = _prefix(seen, s.key, stem)
+            for name, title, origin, xyz, aa in got:
+                yield _titled(prefix + name, title), origin, xyz, aa

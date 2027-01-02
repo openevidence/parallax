@@ -166,6 +166,12 @@ def test_looser_evalue_only_adds_hits(items, db):
         assert np.array_equal(full.values[full.query == q][:2], top.values[top.query == q])
     plain = db.search(c, 50, 1000.0, superpose=False)
     assert np.array_equal(plain.values[:, :4], full.values[:, :4]) and np.array_equal(plain.ranges, full.ranges) and not plain.values[:, 4:].any()
+    ranged = db.search(c, 50, 1000.0, alignments=False, superpose=False)
+    assert np.array_equal(ranged.values[:, :4], full.values[:, :4]) and np.array_equal(ranged.ranges, full.ranges)
+    assert not len(ranged.pairs)
+    bare = db.search(c, 50, 1000.0, scores_only=True)
+    assert np.array_equal(bare.values[:, :4], full.values[:, :4]) and np.array_equal(bare.ranges[:, :2], full.ranges[:, :2])
+    assert not bare.ranges[:, 2:].any() and not len(bare.pairs)
 
 
 def conformers(shift, seed=0):
@@ -236,7 +242,7 @@ def test_struct3d_compiles_with_macos_math_macros(tmp_path):
             [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", *threads, *macros, str(src), "-o", str(out)],
             check=True,
         )
-        assert ctypes.CDLL(str(out)).s3_abi() == 1
+        assert ctypes.CDLL(str(out)).s3_abi() == s3._ABI
 
 
 def test_banded_alignment_ignores_everything_outside_the_band(tmp_path):
@@ -318,7 +324,7 @@ def test_reading_direction_and_hand_must_agree(items, db, tmp_path):
 
 
 def test_both_domains_of_a_chain_keep_their_relatives(tmp_path):
-    """Relatives of one domain must not end the search for those of the other."""
+    """Relatives of one domain must not end the search for those of the other (at E <= 1.0)."""
     rng = np.random.default_rng(0)
     base = [fold(s, 110) for s in range(60)]
 
@@ -330,10 +336,186 @@ def test_both_domains_of_a_chain_keep_their_relatives(tmp_path):
     a, b = relative(0), relative(1)
     both = (np.concatenate([a[0], b[0] + np.array([70.0, 0, 0])]), np.concatenate([a[1], b[1]]))
     with s3.StructureIndex.build(tmp_path / "two.pxdb", chains(entries)) as ix:
-        h = ix.search(chains([both, a, b]), 5000, 1.0, alignments=False)
+        h = ix.search(chains([both, a, b]), 5000, 1.0, alignments=False, superpose=False)
     found = np.array([[(family[h.target[h.query == q]] == f).sum() for f in (0, 1)] for q in range(3)])
     assert found[1, 0] > 10 and found[2, 1] > 10
     assert found[0, 0] >= found[1, 0] / 4 and found[0, 1] >= found[2, 1] / 4
+
+
+def test_large_families_report_only_measured_pair_alignments(tmp_path):
+    """Every reported hit in a large family carries its true measured pair score — never an unaligned inferred score."""
+    rng = np.random.default_rng(2)
+    base = [fold(s, 100) for s in range(12)]
+
+    def relative(f):
+        return base[f][0] + rng.normal(0, 0.8, (100, 1, 3)), rng.integers(0, 20, 100).astype(np.uint8)
+
+    family = np.repeat(np.arange(12), [80] + [3] * 11)
+    entries = [relative(f) for f in family]
+    db_c = chains(entries)
+    qa, aa = relative(0)
+    qb, ab = relative(1)
+    chim = (np.concatenate([qa[:45], qb[55:] + (qa[44, 1] - qb[55, 1] + np.array([3.8, 0.0, 0.0]))]), np.concatenate([aa[:45], ab[55:]]))
+    q_c = chains([relative(0), chim])
+    with s3.StructureIndex.build(tmp_path / "f.pxdb", db_c) as ix:
+        h = ix.search(q_c, 200, 10.0)
+        h0_mask = h.query == 0
+        assert (family[h.target[h0_mask]] == 0).sum() >= 75 and not family[h.target[h0_mask][:75]].any()
+        assert (h.ranges[h0_mask, 7] > 50).all() and (h.values[h0_mask, 5] > 0.5).all()
+        pairs_arr = np.column_stack([h.query, h.target]).astype(np.int32)
+        ev, _ = s3.pair_evidence(q_c, db_c, pairs_arr)
+        np.testing.assert_allclose(h.values[:, 3], ev[:, -1], atol=1e-4)
+        bare = ix.search(q_c, 200, 10.0, scores_only=True)
+        assert np.array_equal(bare.target, h.target) and np.array_equal(bare.values[:, :4], h.values[:, :4])
+
+
+def test_rot_fast_near_minus_identity_matches_jacobi(tmp_path):
+    """Triple-degenerate Horn matrices around -I must not pick the -3 minimum eigenvector."""
+    import sys
+    compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    header = Path(s3.__file__).parent / "csrc" / "structure_common.hpp"
+    if compiler is None or not header.is_file():
+        pytest.skip("needs a C++ compiler and the library sources")
+    src = tmp_path / "rot_chk.cpp"
+    src.write_text(
+        '#include "structure_common.hpp"\n'
+        'extern "C" int check_rot_minus_i(double* out_err) {\n'
+        '  const double M0[9] = {-1.0000000000004432, -1.6614452968582093e-13, -3.0373937266338624e-13,\n'
+        '                        -3.0091646789100502e-13, -1.0000000000006282, -6.3735689930690307e-13,\n'
+        '                         7.3454353333529369e-13, -6.0833803056011954e-13, -1.0000000000002962};\n'
+        '  float R0[9], R1[9];\n'
+        '  s3::rot_from_cov(M0, R0); s3::rot_fast(M0, R1);\n'
+        '  double tr0 = 0, tr1 = 0;\n'
+        '  for (int i = 0; i < 9; ++i) { tr0 += (double)R0[i] * M0[i]; tr1 += (double)R1[i] * M0[i]; }\n'
+        '  *out_err = tr0 - tr1;\n'
+        '  return (tr0 - tr1 <= 1e-4) ? 0 : 1;\n'
+        '}\n'
+    )
+    threads = [] if sys.platform == "darwin" else ["-pthread"]
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    subprocess.run([compiler, "-O3", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC", *threads, f"-I{header.parent}", str(src), "-o", str(tmp_path / f"rot_chk{ext}")], check=True)
+    lib = ctypes.CDLL(str(tmp_path / f"rot_chk{ext}"))
+    err = ctypes.c_double(999.0)
+    rc = lib.check_rot_minus_i(ctypes.byref(err))
+    assert rc == 0 and abs(err.value) <= 1e-4, f"rot_fast near -I failed with trace loss {err.value}"
+
+
+def test_long_chain_contact_buffer_stays_bounded(tmp_path):
+    """contact_excess streams block pairs in bounded memory rather than reserving O(K^2 / 16) entries."""
+    import sys
+    compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    header = Path(s3.__file__).parent / "csrc" / "structure_align.hpp"
+    if compiler is None or not header.is_file():
+        pytest.skip("needs a C++ compiler and the library sources")
+    src = tmp_path / "contact_mem.cpp"
+    src.write_text(
+        '#include "structure_align.hpp"\n'
+        'extern "C" long long check_contact_cap(int L, double* score_out) {\n'
+        '  std::vector<float> X((size_t)L * 9);\n'
+        '  std::vector<s3::u8> aa(L, 0), brk(L, 0); brk[0] = 1;\n'
+        '  for (int i = 0; i < L; ++i) {\n'
+        '    float cx = 1.5f * i, cy = 5.0f * std::sin(0.6f * i), cz = 5.0f * std::cos(0.6f * i);\n'
+        '    X[9 * i + 0] = cx - 1.2f; X[9 * i + 1] = cy; X[9 * i + 2] = cz;\n'
+        '    X[9 * i + 3] = cx;        X[9 * i + 4] = cy; X[9 * i + 5] = cz;\n'
+        '    X[9 * i + 6] = cx + 1.2f; X[9 * i + 7] = cy; X[9 * i + 8] = cz;\n'
+        '  }\n'
+        '  s3::Chain A; s3::ingest(A, {X.data(), false, 9, 3}, 0, aa.data(), brk.data(), L); s3::derive(A);\n'
+        '  s3::Aln al; al.a.resize(L); al.b.resize(L);\n'
+        '  for (int i = 0; i < L; ++i) al.a[i] = al.b[i] = i;\n'
+        '  s3::Work W;\n'
+        '  *score_out = s3::contact_excess(A, A, al, W, 0.25f);\n'
+        '  return (long long)W.ii_.capacity();\n'
+        '}\n'
+    )
+    threads = [] if sys.platform == "darwin" else ["-pthread"]
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    subprocess.run([compiler, "-O3", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC", *threads, f"-I{header.parent}", str(src), "-o", str(tmp_path / f"cmem{ext}")], check=True)
+    lib = ctypes.CDLL(str(tmp_path / f"cmem{ext}"))
+    lib.check_contact_cap.restype = ctypes.c_longlong
+    sc = ctypes.c_double(0.0)
+    cap = lib.check_contact_cap(ctypes.c_int(12000), ctypes.byref(sc))
+    assert sc.value > 0.0 and cap <= 65536, f"unbounded contact buffer capacity={cap} (expected <= 65536)"
+
+
+def test_multidomain_paralogs_do_not_blind_smaller_domains_and_bad_start_falls_back(tmp_path):
+    """Full-length 3-domain paralogs in the DB must not suppress secondary domain scans, and bad start poses fall back."""
+    import sys
+    rng = np.random.default_rng(17)
+    d0 = fold(10, 65)
+    d1 = fold(11, 95)
+    d2 = fold(12, 220)
+    others = [fold(20 + k, 110) for k in range(15)]
+
+    def rel(dom, noise=0.55):
+        x, a = dom
+        return x @ rotation(int(rng.integers(1, 10000))).T + rng.normal(0, noise, x.shape), rng.integers(0, 20, len(a)).astype(np.uint8)
+
+    def make_paralog():
+        p0, a0 = rel(d0, 0.35)
+        p1, a1 = rel(d1, 0.35)
+        p2, a2 = rel(d2, 0.35)
+        return (
+            np.concatenate([p0, p1 + np.array([65.0, 0.0, 0.0]), p2 + np.array([150.0, 0.0, 0.0])]),
+            np.concatenate([a0, a1, a2]),
+        )
+
+    entries = []
+    tags = []
+    for _ in range(80):
+        entries.append(rel(d2)); tags.append(2)
+    for _ in range(18):
+        entries.append(rel(d0)); tags.append(0)
+    for _ in range(18):
+        entries.append(rel(d1)); tags.append(1)
+    for bg in others:
+        for _ in range(3):
+            entries.append(rel(bg)); tags.append(-1)
+    par_start = len(entries)
+    for _ in range(4):
+        entries.append(make_paralog()); tags.append(99)
+    tags = np.array(tags)
+
+    db_c = chains(entries)
+    with s3.StructureIndex.build(tmp_path / "kin_par.pxdb", db_c) as ix:
+        q_par = db_c.subset([par_start, par_start + 1])
+        h = ix.search(q_par, 500, 10.0, hide=np.array([par_start, par_start + 1], np.int32), scores_only=True)
+        for qi in range(2):
+            hit_tags = tags[h.target[h.query == qi]]
+            assert (hit_tags == 0).sum() >= 10, f"paralog {qi} lost domain 0 (SH3) hits: {(hit_tags == 0).sum()}"
+            assert (hit_tags == 1).sum() >= 10, f"paralog {qi} lost domain 1 (SH2) hits: {(hit_tags == 1).sum()}"
+            assert (hit_tags == 2).sum() >= 40, f"paralog {qi} lost domain 2 (Kinase) hits: {(hit_tags == 2).sum()}"
+
+    compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    header = Path(s3.__file__).parent / "csrc" / "structure_align.hpp"
+    if compiler is not None and header.is_file():
+        src = tmp_path / "bad_start.cpp"
+        src.write_text(
+            '#include "structure_align.hpp"\n'
+            'extern "C" int check_bad_start() {\n'
+            '  const int L = 90;\n'
+            '  std::vector<float> X((size_t)L * 9);\n'
+            '  std::vector<s3::u8> aa(L), brk(L, 0); brk[0] = 1;\n'
+            '  for (int i = 0; i < L; ++i) {\n'
+            '    aa[i] = (s3::u8)((i * 7) % 20);\n'
+            '    float cx = 1.6f * i, cy = 6.0f * std::sin(0.5f * i), cz = 6.0f * std::cos(0.7f * i);\n'
+            '    X[9 * i + 0] = cx - 1.2f; X[9 * i + 1] = cy; X[9 * i + 2] = cz;\n'
+            '    X[9 * i + 3] = cx;        X[9 * i + 4] = cy; X[9 * i + 5] = cz;\n'
+            '    X[9 * i + 6] = cx + 1.2f; X[9 * i + 7] = cy; X[9 * i + 8] = cz;\n'
+            '  }\n'
+            '  s3::Chain A; s3::ingest(A, {X.data(), false, 9, 3}, 0, aa.data(), brk.data(), L); s3::derive(A);\n'
+            '  s3::Whitener w1{}; for (int d = 0; d < s3::ND; ++d) w1.W[d * s3::ND + d] = 1.f;\n'
+            '  std::vector<float> F((size_t)L * s3::NF); s3::raw_desc(A, F.data()); s3::encode(w1, F.data(), A);\n'
+            '  s3::Work W; s3::AParams p; float o0[s3::NCH], o1[s3::NCH];\n'
+            '  s3::Aln a0 = s3::align_pair(A, A, p, W, o0, nullptr, nullptr);\n'
+            '  s3::Pose bad; bad.R[0] = -1; bad.R[4] = -1; bad.R[8] = 1; bad.t = {500.f, -500.f, 300.f};\n'
+            '  s3::Aln a1 = s3::align_pair(A, A, p, W, o1, nullptr, &bad);\n'
+            '  return ((int)a1.a.size() >= 80 && a1.score >= 0.9f * a0.score) ? 0 : 1;\n'
+            '}\n'
+        )
+        threads = [] if sys.platform == "darwin" else ["-pthread"]
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        subprocess.run([compiler, "-O2", "-std=c++17", "-ffp-contract=off", "-shared", "-fPIC", *threads, f"-I{header.parent}", str(src), "-o", str(tmp_path / f"bstart{ext}")], check=True)
+        assert ctypes.CDLL(str(tmp_path / f"bstart{ext}")).check_bad_start() == 0
 
 
 def test_degenerate_chains(items, tmp_path):
@@ -453,6 +635,33 @@ def test_chain_selection_and_first_model(items, tmp_path):
     assert only.names == ["two_B"] and len(only.aa) == len(items[1][1])
 
 
+def test_native_reader_matches_the_reference(items, folder, tmp_path, monkeypatch):
+    x, a = items[0]
+    y, b = items[1]
+    one, cif = pdb_text(x, a), cif_text(x, a)
+    two = one.replace("END\n", "") + pdb_text(y, b, "B")
+    texts = {
+        "same.pdb": one, "sub/same.pdb": one, "sub/deep/same.cif": cif, "two.pdb": two, "sub/two.pdb": two,
+        "titled.pdb": pdb_text(x, a, title="SOME  TITLE"), "crlf.pdb": one.replace("\n", "\r\n"),
+        "quoted.cif": cif.replace("data_test", "data_test\n_struct.title 'A quoted title'").replace(" A ", " 'A' "),
+        "block.cif": cif.replace("data_test", "data_test\n_struct.title\n;A title\nover two lines\n;"),
+        "models.cif": cif + "\n".join(line[:-1] + "2" for line in cif.splitlines() if line.startswith("ATOM")) + "\n",
+        "odd.pdb": "REMARK caf\u00e9\n" + two,                    # left to the reference reader
+    }
+    for name, text in texts.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(text.encode())
+    for source in (folder, tmp_path, tmp_path / "quoted.cif"):
+        fast = s3.read_chains(source, workers=4)
+        with monkeypatch.context() as m:
+            m.setattr(s3, "_native_reader", lambda workers: None)
+            slow = s3.read_chains(source)
+        assert fast.names == slow.names and len(fast.names)
+        for u, v in zip(fast, slow):
+            if isinstance(u, np.ndarray):
+                assert u.dtype == v.dtype and u.shape == v.shape and u.tobytes() == v.tobytes()
+
+
 def test_columns_are_consistent(folder):
     cols = ["qseqid", "sseqid", "pident", "length", "mismatch", "gapopen", "qstart", "qend", "sstart", "send", "evalue", "bitscore", "qaln", "taln", "cigar", "tmscore", "lddt", "rmsd", "u", "t"]
     hits = s3.search_structures(folder, folder, outfmt=cols, quiet=True)
@@ -465,6 +674,19 @@ def test_columns_are_consistent(folder):
         assert abs(h["pident"] - 100 * ident / h["length"]) < 1e-9 and h["pident"] <= 100
         assert h["mismatch"] == sum(x != y for x, y in zip(q, t) if "-" not in (x, y))
         assert 0 <= h["tmscore"] <= 1.0001 and 0 <= h["lddt"] <= 1
+
+
+def test_written_table_matches_the_returned_hits(folder, tmp_path):
+    out, db = tmp_path / "o.tsv", tmp_path / "db.pxdb"
+    s3.makedb(folder, db, quiet=True)
+    hits = s3.search_structures(folder, db, evalue=1000.0, quiet=True)
+    assert any(h["gapopen"] for h in hits)
+    every = sorted(s3._TABLE_COLS)
+    for cols in (every, ["qseqid", "sseqid", "evalue", "bitscore", "score", "stitle"], ["sseqid", "length", "length", "u"]):
+        s3.search_structures(folder, db, out=out, evalue=1000.0, outfmt=cols, quiet=True)
+        assert out.read_text() == "".join("\t".join(s3._FORMAT.get(c, "{}").format(h[c]) for c in cols) + "\n" for h in hits)
+    s3.search_structures(folder, db, out=out, evalue=0.0, quiet=True)
+    assert out.read_text() == ""
 
 
 def test_superposition_moves_the_query_onto_the_target(items, folder, tmp_path):

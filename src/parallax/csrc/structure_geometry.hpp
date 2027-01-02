@@ -1,7 +1,7 @@
 // Structure search: per-chain geometry derived from the CA trace alone, so that CA-only and low-resolution
 // models are treated exactly like high-resolution ones.
 #pragma once
-#include "structure_common.hpp"
+#include "structure_simd.hpp"
 
 namespace s3 {
 
@@ -50,75 +50,35 @@ struct Grid {
 // Compact-support window: 1 at distance 0, vanishing with zero slope at the radius.
 inline float win(float d2, float R2) { float u = 1.0f - d2 / R2; return u > 0 ? u * u : 0.0f; }
 
-// Residues sorted along x, the long axis of the canonical frame: everything near a point lies in one run.
-// Columns: smoothed position, tangent, side-chain direction.
-struct Sweep {
-  std::vector<float> v[9]; std::vector<i32> idx;
+// Residues grouped into spatially compact blocks of 16, in columns, for vector queries.
+constexpr float FAR = 1e15f;
+struct Blocks {
+  int nb = 0, cap = 0, bcap = 0;
+  std::vector<float> col, box; std::vector<i32> idx;
+  static void split(i32* a, int n, const V3* s) {
+    if (n <= 16) return;
+    float lo[3] = {s[a[0]].x, s[a[0]].y, s[a[0]].z}, hi[3] = {lo[0], lo[1], lo[2]};
+    for (int i = 1; i < n; ++i) { const float* p = &s[a[i]].x; for (int d = 0; d < 3; ++d) { lo[d] = std::min(lo[d], p[d]); hi[d] = std::max(hi[d], p[d]); } }
+    int d = 0; for (int e = 1; e < 3; ++e) if (hi[e] - lo[e] > hi[d] - lo[d]) d = e;
+    int mid = ((n + 15) / 16 + 1) / 2 * 16;
+    std::nth_element(a, a + mid, a + n, [&](i32 x, i32 y) { float u = (&s[x].x)[d], v = (&s[y].x)[d]; return u != v ? u < v : x < y; });
+    split(a, mid, s); split(a + mid, n - mid, s);
+  }
   void build(const std::vector<V3>& s, const std::vector<V3>& t, const std::vector<V3>& cb) {
-    const int n = (int)s.size(); idx.resize(n); std::iota(idx.begin(), idx.end(), 0);
-    std::sort(idx.begin(), idx.end(), [&](i32 a, i32 b) { return s[a].x != s[b].x ? s[a].x < s[b].x : a < b; });
-    const std::vector<V3>* src[3] = {&s, &t, &cb};
-    for (int k = 0; k < 9; ++k) v[k].resize(n);
-    for (int k = 0; k < 3; ++k) for (int q = 0; q < n; ++q) { const V3& p = (*src[k])[idx[q]]; v[3 * k][q] = p.x; v[3 * k + 1][q] = p.y; v[3 * k + 2][q] = p.z; }
-    tabulate();
-  }
-  // A run holding every entry within R of x, found through a table of starts (slots of at least 1 A).
-  std::vector<i32> start; float x0 = 0, inv = 1;
-  void tabulate() {
-    const int n = (int)idx.size(); x0 = n ? v[0][0] : 0; const float ext = n ? v[0][n - 1] - x0 : 0; inv = 1 / std::max(1.0f, ext / (float)(4 * n + 64));
-    const int k = (int)(ext * inv) + 2; start.assign((size_t)k + 1, n); for (int q = n - 1; q >= 0; --q) start[(size_t)((v[0][q] - x0) * inv)] = q;
-    for (int q = k - 1; q >= 0; --q) start[q] = std::min(start[q], start[q + 1]);
-  }
-  std::pair<int, int> run(float x, float R) const {
-    const float last = (float)(start.size() - 1); auto slot = [&](float y) { float s = (y - x0) * inv; return (size_t)(s > 0 ? std::min(s, last) : 0); };
-    return {start[slot(x - R)], start[std::min((size_t)last, slot(x + R) + 1)]};
+    const int n = (int)s.size(); nb = (n + 15) / 16; cap = nb * 16; bcap = (nb + 15) / 16 * 16;
+    idx.assign(cap, -1); for (int i = 0; i < n; ++i) idx[i] = i;
+    split(idx.data(), n, s.data());
+    col.assign((size_t)cap * 9, 0.f); box.assign((size_t)bcap * 6, 0.f);
+    for (int d = 0; d < 3; ++d) { std::fill(col.begin() + (size_t)d * cap, col.begin() + (size_t)(d + 1) * cap, FAR); std::fill(box.begin() + (size_t)d * bcap, box.begin() + (size_t)(d + 1) * bcap, FAR); }
+    const V3* src[3] = {s.data(), t.data(), cb.data()};
+    for (int k = 0; k < 3; ++k) for (int i = 0; i < n; ++i) { const V3& p = src[k][idx[i]]; col[(size_t)(3 * k) * cap + i] = p.x; col[(size_t)(3 * k + 1) * cap + i] = p.y; col[(size_t)(3 * k + 2) * cap + i] = p.z; }
+    for (int b = 0; b < nb; ++b) for (int d = 0; d < 3; ++d) {
+      float lo = 3e38f, hi = -3e38f;
+      for (int i = b * 16; i < std::min(n, b * 16 + 16); ++i) { float v = col[(size_t)d * cap + i]; lo = std::min(lo, v); hi = std::max(hi, v); }
+      box[(size_t)d * bcap + b] = 0.5f * (lo + hi); box[(size_t)(d + 3) * bcap + b] = 0.5f * (hi - lo) + 0.01f;
+    }
   }
 };
-
-// Match of one residue (position p, tangent t, side chain c) with entries [a, b) of a sweep:
-// (1 - d2 / R2)^2 * ((1 + cos tangents) / 2)^2 * (1 + cos side chains) / 2 - shift.
-// Writes the entries where it is positive and returns their number. Both versions do the same operations
-// on each entry, so they give the same bits.
-struct Probe { V3 p, t, c; float invR2, shift; };
-inline int match_ref(const Sweep& S, int a, int b, const Probe& P, i32* at, float* val) {
-  constexpr int BT = 64; float w[BT]; int k = 0;
-  const float *X = S.v[0].data(), *Y = S.v[1].data(), *Z = S.v[2].data(), *TX = S.v[3].data(), *TY = S.v[4].data(), *TZ = S.v[5].data(), *CX = S.v[6].data(), *CY = S.v[7].data(), *CZ = S.v[8].data();
-  for (int q = a; q < b; q += BT) {
-    const int e = std::min(BT, b - q);
-    for (int r = 0; r < e; ++r) {
-      const int i = q + r; float dx = P.p.x - X[i], dy = P.p.y - Y[i], dz = P.p.z - Z[i], u = 1.0f - (dx * dx + dy * dy + dz * dz) * P.invR2;
-      float o = 0.5f + 0.5f * (P.t.x * TX[i] + P.t.y * TY[i] + P.t.z * TZ[i]), h = 0.5f + 0.5f * (P.c.x * CX[i] + P.c.y * CY[i] + P.c.z * CZ[i]);
-      w[r] = u > 0 ? u * u * (o * o) * h - P.shift : -1.0f;
-    }
-    for (int r = 0; r < e; ++r) if (w[r] > 0) { at[k] = q + r; val[k++] = w[r]; }
-  }
-  return k;
-}
-#if S3_X86
-__attribute__((target("avx2"))) inline int match_avx2(const Sweep& S, int a, int b, const Probe& P, i32* at, float* val) {
-  const __m256 px = _mm256_set1_ps(P.p.x), py = _mm256_set1_ps(P.p.y), pz = _mm256_set1_ps(P.p.z), one = _mm256_set1_ps(1.0f), half = _mm256_set1_ps(0.5f), inv = _mm256_set1_ps(P.invR2), zero = _mm256_setzero_ps();
-  const float *X = S.v[0].data(), *Y = S.v[1].data(), *Z = S.v[2].data(); int k = 0, q = a; alignas(32) float d[8];
-  auto cosine = [&](const V3& t, int col, int i) __attribute__((target("avx2"))) {
-    __m256 s = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(t.x), _mm256_loadu_ps(S.v[col].data() + i)), _mm256_mul_ps(_mm256_set1_ps(t.y), _mm256_loadu_ps(S.v[col + 1].data() + i)));
-    return _mm256_add_ps(half, _mm256_mul_ps(half, _mm256_add_ps(s, _mm256_mul_ps(_mm256_set1_ps(t.z), _mm256_loadu_ps(S.v[col + 2].data() + i)))));
-  };
-  for (; q + 8 <= b; q += 8) {
-    __m256 x = _mm256_sub_ps(px, _mm256_loadu_ps(X + q)), y = _mm256_sub_ps(py, _mm256_loadu_ps(Y + q)), z = _mm256_sub_ps(pz, _mm256_loadu_ps(Z + q));
-    __m256 u = _mm256_sub_ps(one, _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(x, x), _mm256_mul_ps(y, y)), _mm256_mul_ps(z, z)), inv)), in = _mm256_cmp_ps(u, zero, _CMP_GT_OQ);
-    if (!_mm256_movemask_ps(in)) continue;
-    __m256 o = cosine(P.t, 3, q), h = cosine(P.c, 6, q), w = _mm256_sub_ps(_mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(u, u), _mm256_mul_ps(o, o)), h), _mm256_set1_ps(P.shift));
-    unsigned m = (unsigned)_mm256_movemask_ps(_mm256_and_ps(in, _mm256_cmp_ps(w, zero, _CMP_GT_OQ))); if (!m) continue;
-    _mm256_store_ps(d, w); for (; m; m &= m - 1) { int r = __builtin_ctz(m); at[k] = q + r; val[k++] = d[r]; }
-  }
-  return k + match_ref(S, q, b, P, at + k, val + k);
-}
-#endif
-inline int match_row(const Sweep& S, int a, int b, const Probe& P, i32* at, float* val) {
-#if S3_X86
-  if (isa_level() >= 1) return match_avx2(S, a, b, P, at, val);
-#endif
-  return match_ref(S, a, b, P, at, val);
-}
 
 struct Chain {
   int L = 0;
@@ -139,7 +99,7 @@ struct Chain {
   std::vector<float> bias;
   float faa[21] = {0};
   float bg_mean = 0, bg_sd = 1;      // predicted score against unrelated chains: mean and standard deviation
-  Sweep near;                        // for superposition queries
+  Blocks blk;                        // for superposition queries
 };
 
 // Soft beta-bridge weight: paired strands run 4.8 A apart, parallel or antiparallel.
@@ -244,13 +204,13 @@ inline u64 chain_uid(const Chain& c) {
   return h;
 }
 
-// describe: also what only the descriptors need (conformation and strand pairing).
+// describe: also the core axis and what only the descriptors need. Without it the core axis is already set.
 inline void derive(Chain& c, bool describe = true) {
   int L = c.L;
   c.uid = chain_uid(c);
-  c.s.assign(L, V3()); c.t.assign(L, V3()); c.n.assign(L, V3());
-  c.nw.assign(L, 0); c.hel.assign(L, 0); c.ext.assign(L, 0); c.chi.assign(L, 0); c.bur.assign(L, 0); c.brg.assign(L, 0);
-  c.seg0.assign(L, 0); c.seg1.assign(L, 0); c.nbo.assign((size_t)L + 1, 0); c.nb.clear();
+  c.s.assign(L, V3()); c.t.assign(L, V3());
+  if (describe) { c.n.assign(L, V3()); c.nw.assign(L, 0); c.hel.assign(L, 0); c.ext.assign(L, 0); c.chi.assign(L, 0); c.bur.assign(L, 0); c.brg.assign(L, 0); }
+  c.seg0.assign(L, 0); c.seg1.assign(L, 0); c.nbo.clear(); c.nb.clear();
   std::fill(c.faa, c.faa + 21, 0.f);
   float tot = 0;
   for (int i = 0; i < L; ++i) if (c.aa[i] < 20) { c.faa[c.aa[i]] += 1; tot += 1; }
@@ -281,9 +241,11 @@ inline void derive(Chain& c, bool describe = true) {
     V3 b = c.ca[i] - c.ca[i - 1], e = c.ca[i + 1] - c.ca[i];
     c.cb[i] = unit(unit(b - e) * 0.79229f + unit(cross(b, e)) * 0.61015f);
   }
+  c.blk.build(c.s, c.t, c.cb);
+  if (!describe) { std::vector<i32>().swap(c.seg0); std::vector<i32>().swap(c.seg1); std::vector<i8>().swap(c.cba); return; }
   // Local conformation of each CA quadruple against ideal helix and strand geometry.
   std::vector<float> cnt(L, 0);
-  for (int i = 0; describe && i + 3 < L; ++i) {
+  for (int i = 0; i + 3 < L; ++i) {
     if (c.seg1[i] <= i + 3) continue;
     V3 b0 = c.ca[i + 1] - c.ca[i], b1 = c.ca[i + 2] - c.ca[i + 1], b2 = c.ca[i + 3] - c.ca[i + 2];
     float d3 = norm(c.ca[i + 3] - c.ca[i]), d2a = norm(c.ca[i + 2] - c.ca[i]), d2b = norm(c.ca[i + 3] - c.ca[i + 1]);
@@ -294,6 +256,7 @@ inline void derive(Chain& c, bool describe = true) {
   }
   for (int i = 0; i < L; ++i) if (cnt[i] > 0) { c.hel[i] /= cnt[i]; c.ext[i] /= cnt[i]; c.chi[i] /= cnt[i]; }
 
+  c.nbo.assign((size_t)L + 1, 0);
   Grid g; g.build(c.s.data(), L, R_NB);
   c.nb.reserve((size_t)L * 48);
   for (int i = 0; i < L; ++i) {
@@ -312,7 +275,7 @@ inline void derive(Chain& c, bool describe = true) {
     for (int q = c.nbo[i]; q < c.nbo[i + 1]; ++q) {
       int j = c.nb[q].j; float d = c.nb[q].d, wgt = win(d * d, R_NB * R_NB);
       acc += (c.s[j] - c.s[i]) * (wgt / (d + 1e-3f)); ws += wgt;
-      if (describe) br += bridge_w(c, i, j, d);
+      br += bridge_w(c, i, j, d);
     }
     c.bur[i] = ws; c.brg[i] = br; raw[i] = acc;
   }
@@ -328,8 +291,6 @@ inline void derive(Chain& c, bool describe = true) {
     float an = m / (ws + 1.0f);
     c.nw[i] = an * an / (an * an + 0.04f);
   }
-  c.near.build(c.s, c.t, c.cb);
-  c.nb.shrink_to_fit();
 }
 
 }  // namespace s3

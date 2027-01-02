@@ -6,6 +6,7 @@ Run with the interpreter of the environment to test:  python scripts/smoke_wheel
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
 from pathlib import Path
 import random
@@ -58,8 +59,15 @@ def main() -> None:
             rows = [r.split("\t") for r in cli(mode, "--fast", "-q", query, *target, "-o", "-", "-e", "1e-5", "--quiet").splitlines()]
             found = {r[0] for r in rows if r[0] == r[1] and float(r[2]) == 100.0}
             assert found == {f"s{i}" for i in range(len(proteins))}, (mode, rows)
+        helix = [f"ATOM  {3 * i + k + 1:5d}  {atom:<3s} {'ALA' if i % 3 else 'LEU'} A{i + 1:4d}    {r * math.cos(t):8.3f}{r * math.sin(t):8.3f}{z:8.3f}  1.00  0.00\n"
+                 for i in range(40) for k, (atom, r, t, z) in enumerate((
+                     ("N", 1.55, math.radians(100 * i - 28), 1.5 * i - 0.9), ("CA", 2.29, math.radians(100 * i), 1.5 * i), ("C", 1.67, math.radians(100 * i + 26), 1.5 * i + 1.1)))]
+        Path("helix.pdb").write_text("".join(helix))
+        cli("makedb", "-i", "helix.pdb", "-d", "helix.pxdb", "-q")
+        row = cli("search", "helix.pdb", "helix.pxdb", "-e", "1e9", "--outfmt", "6 qseqid sseqid tmscore", "--quiet").split()
+        assert len(row) == 3 and row[0] == row[1] and float(row[2]) > 0.99, row
         os.chdir(root.parent)
-    print(f"parallax {parallax.__version__}: bundled libraries and all --fast modes pass with numpy only")
+    print(f"parallax {parallax.__version__}: bundled libraries and all --fast modes and structure search pass with numpy only")
 
 
 if __name__ == "__main__":

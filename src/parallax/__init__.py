@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 if sys.platform == "darwin":
     os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
-__version__ = "1.5.3"
+__version__ = "2.1.0"
 
 if TYPE_CHECKING:
     from .engine import ParallaxIndex, ParallaxModels, index, search, calibrate_alp
@@ -28,9 +28,10 @@ _PBX_EXPORTS = {
     "select_fasta_from_pbx",
     "select_pxdb_from_pbx",
 }
+_STRUCTURE_EXPORTS = {"StructureIndex", "search_structures", "read_chains"}
 _SUBMODULES = {
     "cli", "dp", "engine", "esm3di", "evalue", "modes",
-    "fast_cpu", "prefilter", "quantize", "tables", "_defaults", "_download_db", "_native_loader", "_pbx",
+    "fast_cpu", "prefilter", "quantize", "struct3d", "tables", "_defaults", "_download_db", "_native_loader", "_pbx",
 }
 
 __all__ = [
@@ -44,6 +45,9 @@ __all__ = [
     "tblastn",
     "tblastx",
     "calibrate_alp",
+    "StructureIndex",
+    "search_structures",
+    "read_chains",
     "download_db",
     "PbxReader",
     "PbxError",
@@ -68,6 +72,11 @@ def __getattr__(name: str):
     if name in _MODES_EXPORTS:
         from . import modes
         val = getattr(modes, name)
+        globals()[name] = val
+        return val
+    if name in _STRUCTURE_EXPORTS:
+        from . import struct3d
+        val = getattr(struct3d, name)
         globals()[name] = val
         return val
     if name == "download_db":

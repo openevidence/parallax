@@ -1,3 +1,4 @@
 include tests/conftest.py
 include scripts/smoke_wheel.py
 include THIRD_PARTY_NOTICES.md
+include scripts/fit_structure_basis.py

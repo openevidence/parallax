@@ -1,4 +1,4 @@
-"""Command-line interface for PARALLAX (makedb, blastx, blastp, tblastn, tblastx, download-db, build-native)."""
+"""Command-line interface for PARALLAX (makedb, blastx, blastp, tblastn, tblastx, download-db, search, build-native)."""
 
 from __future__ import annotations
 import argparse
@@ -165,6 +165,10 @@ def build_native(
             seq_src = csrc / "parallax_seqcpu.cpp"
             if seq_src.is_file():
                 _compile_cpp(seq_src, "libparallax_seqcpu", ["-fno-fast-math", "-ffp-contract=off"])
+            struct_so = out_dir / f"libparallax_struct3d{ext}"
+            threads = [] if sys.platform == "darwin" else ["-pthread"]
+            subprocess.run([cxx_bin, "-O3", "-std=c++17", "-ffp-contract=off", *arch_flags, *threads, "-fPIC", "-shared", str(csrc / "parallax_struct3d.cpp"), "-o", str(struct_so)], check=True)
+            print(f"Built {struct_so}")
         except subprocess.CalledProcessError as e:
             print(f"CPU C++ build failed ({e}); bundled/Numba fallback remains active.")
     else:
@@ -205,6 +209,27 @@ def build_native(
                 print(f"Built {image}")
     else:
         print(f"Skipping CUDA build: {nvcc} not found.")
+
+
+def _run_structures(args) -> bool:
+    """Structure files go to the structure engine, whichever command they are given to. Returns True when handled."""
+    if args.cmd not in ("makedb", "blastp", "search"):
+        return False
+    from ._structure_io import is_structure_input
+    if args.cmd == "makedb":
+        if not is_structure_input(args.target_fasta):
+            return False
+        from .struct3d import makedb
+        makedb(args.target_fasta, args.db, threads=args.threads, quiet=args.quiet)
+        return True
+    from .struct3d import is_structure_db, search_structures
+    query, db = is_structure_input(args.query), is_structure_db(args.db) or is_structure_input(args.db)
+    if not query and not db and args.cmd == "blastp":
+        return False
+    if not (query and db):
+        raise ValueError("structure search needs structures on both sides: give structure files as the query, and structure files or a database built from them as the target")
+    search_structures(args.query, args.db, out=args.out, evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt, threads=args.threads, quiet=args.quiet)
+    return True
 
 
 def main(argv: list[str] | None = None):
@@ -316,6 +341,17 @@ def main(argv: list[str] | None = None):
     p_dl.add_argument("--list", action="store_true", help="List available prebuilt databases and exit")
     p_dl.add_argument("-q", "--quiet", action="store_true")
 
+    # search (structures)
+    p_s = sub.add_parser("search", help="Protein structure search and alignment (PDB/mmCIF files, folders, archives or a .pxdb built from them)")
+    p_s.add_argument("query", help="Structure file (file.cif:B selects a chain), folder or archive")
+    p_s.add_argument("db", help="Structure database from `parallax makedb`, or structure files")
+    p_s.add_argument("-o", "--out", default="-", help="Output table or A3M path (default: standard output)")
+    p_s.add_argument("-e", "--evalue", type=float, default=10.0)
+    p_s.add_argument("-k", "--max-target-seqs", type=_positive_int, default=500)
+    p_s.add_argument("--outfmt", default=None, help="'6 [columns]' (also tmscore, qtmscore, ttmscore, lddt, rmsd, u, t) or 'a3m'")
+    p_s.add_argument("--threads", type=_positive_int, default=None)
+    p_s.add_argument("-q", "--quiet", action="store_true")
+
     # build-native
     p_bn = sub.add_parser("build-native", help="Compile host-optimized AVX-512/AVX2 C++ and optional CUDA libraries")
     p_bn.add_argument("--cxx", default="auto")
@@ -337,6 +373,12 @@ def main(argv: list[str] | None = None):
     from ._errors import DownloadError, OptionalDependencyError
     from ._outfmt import InputFormatError
     try:
+        try:
+            if _run_structures(args):
+                return
+        except (ValueError, OSError, RuntimeError) as exc:
+            print(f"parallax: error: {exc}", file=sys.stderr)
+            raise SystemExit(2)
         if (not is_light and args.cmd != "build-native" and args.threads != 1
                 and (args.device == "auto" or args.device.startswith("cuda"))):
             from ._checkpoint import overlap_digest

@@ -2,6 +2,16 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [2.1.0] - 2027-01-01
+
+### Protein Structure Search
+- **New `parallax search`:** searches PDB and mmCIF files, folders and archives against a structure database, on the CPU, with NumPy as the only dependency. `makedb` and `blastp` recognize structure files and use the same engine. Output columns include TM-score, lDDT, RMSD and the superposition.
+- **Accuracy:** level with via-align on SCOPe40 and CATH40 when full hit lists are compared, and well ahead of Foldseek. via-align is ahead at default cutoffs, at strict false-positive levels on recent ECOD domains, and among 100,000 structures.
+- **Memory:** the database stays on disk. Searching 100,000 structures with 16 threads peaks under 3 GiB, and building that database at 2.2 GiB.
+- **Scores do not depend on the cutoff:** `-e` and `-k` shorten the list and change nothing else. Results are the same for any batch size, thread count, database order, or placement of the structure in space.
+- **Known limitations:** slower than via-align and Foldseek, most of all on small databases, and slow to build (18 minutes for 100,000 structures). The default `-e 10` leaves out many distant relatives in large databases; `-e 1000` lists them, with more false matches. Weak top hits are sensitive to how the built-in constants were fitted: a refit changes the superfamily of the top hit for about 7% of recent ECOD queries, but for at most 0.25% of hits with E ≤ 0.01.
+- **Sequence search is unchanged from 1.5.3.**
+
 ## [1.5.3] - 2027-01-01
 
 ### Real Hits No Longer Lost in Long Translated Searches

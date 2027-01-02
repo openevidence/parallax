@@ -28,7 +28,7 @@ def _find_nvcc() -> str | None:
     return None
 
 
-_PLAIN_LIBRARIES = ("parallax._native.libparallax_fast", "parallax._native.libparallax_arrays", "parallax._native.libparallax_seqcpu")
+_PLAIN_LIBRARIES = ("parallax._native.libparallax_fast", "parallax._native.libparallax_arrays", "parallax._native.libparallax_seqcpu", "parallax._native.libparallax_struct3d")
 
 
 class ParallaxBuildExt(build_ext):
@@ -175,6 +175,14 @@ def _make_extensions() -> list[Extension]:
             language="c++",
             extra_compile_args=compile_args + ["-fno-fast-math", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror"] + (["-Wno-unknown-pragmas"] if sys.platform == "darwin" else []),
             extra_link_args=link_args,
+        ),
+        Extension(
+            name="parallax._native.libparallax_struct3d",
+            sources=["src/parallax/csrc/parallax_struct3d.cpp"],
+            depends=[str(p) for p in sorted(Path("src/parallax/csrc").glob("structure_*.hpp"))],
+            language="c++",
+            extra_compile_args=["-O3", "-std=c++17", "-fPIC", "-ffp-contract=off", "-Wall", "-Wextra"] + ([] if sys.platform == "darwin" else ["-pthread"]),
+            extra_link_args=[] if sys.platform == "darwin" else ["-pthread", "-Wl,-s"],
         ),
     ]
 

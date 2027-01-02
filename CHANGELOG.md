@@ -2,6 +2,11 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [2.1.1] - 2027-01-01
+
+### Packaging
+- **macOS wheel build:** renamed an internal constant (`DOMAIN` to `DOMAIN_SPAN`) in `src/parallax/csrc/structure_align.hpp` that collided with `#define DOMAIN 1` in Apple `<math.h>` when building `arm64` and `x86_64` macOS wheels. Compiled code and search results are unchanged from 2.1.0.
+
 ## [2.1.0] - 2027-01-01
 
 ### Protein Structure Search

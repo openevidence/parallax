@@ -218,6 +218,27 @@ def test_hidden_entry_has_no_say_through_its_group(tmp_path):
             assert hit.sum() == 1 and h.values[hit, 3][0] == pytest.approx(pair[q], abs=1e-5)
 
 
+def test_struct3d_compiles_with_macos_math_macros(tmp_path):
+    """Apple <math.h> defines DOMAIN, SING, OVERFLOW, UNDERFLOW, TLOSS and PLOSS as integer macros."""
+    import sys
+    compilers = [c for name in ("clang++", "g++") if (c := shutil.which(name))]
+    if not compilers and (c := shutil.which("c++")):
+        compilers = [c]
+    src = Path(s3.__file__).parent / "csrc" / "parallax_struct3d.cpp"
+    if not compilers or not src.is_file():
+        pytest.skip("needs a C++ compiler and the library sources")
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    threads = [] if sys.platform == "darwin" else ["-pthread"]
+    macros = ["-DDOMAIN=1", "-DSING=2", "-DOVERFLOW=3", "-DUNDERFLOW=4", "-DTLOSS=5", "-DPLOSS=6"]
+    for idx, compiler in enumerate(compilers):
+        out = tmp_path / f"libparallax_struct3d_macos_{idx}{ext}"
+        subprocess.run(
+            [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", *threads, *macros, str(src), "-o", str(out)],
+            check=True,
+        )
+        assert ctypes.CDLL(str(out)).s3_abi() == 1
+
+
 def test_banded_alignment_ignores_everything_outside_the_band(tmp_path):
     """Scores left over from earlier rows must not enter the band, whether it stays, steps or jumps."""
     compiler = shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")

@@ -219,7 +219,7 @@ inline Aln refine(const Chain& A, const Chain& B, Pose P, const AParams& p, Work
   return best;
 }
 
-constexpr int DOMAIN = 300;  // longest stretch expected to move as one body
+constexpr int DOMAIN_SPAN = 300;  // longest stretch expected to move as one body
 
 // Best match of a position and tangent among entries [a, b) of a sweep, side chains left out.
 S3_BODY float best_match_body(const Sweep& S, int a, int b, const V3& p, const V3& t, float inv) {
@@ -240,7 +240,7 @@ S3_WIDE(float, best_match, (const Sweep& S, int a, int b, const V3& p, const V3&
 
 // Fast estimate of a pose: best match of evenly spaced residues.
 inline float quick(const Chain& A, const Chain& B, const Pose& P, float s2, float mir) {
-  int step = std::max(2, std::min(A.L, DOMAIN) / 32); float tot = 0, R = 2 * std::sqrt(s2), inv = 1 / (4 * s2);
+  int step = std::max(2, std::min(A.L, DOMAIN_SPAN) / 32); float tot = 0, R = 2 * std::sqrt(s2), inv = 1 / (4 * s2);
   for (int i = step / 2; i < A.L; i += step) {
     V3 a = P(flip(A.s[i], mir)); const auto run = B.near.run(a.x, R);
     tot += best_match(B.near, run.first, run.second, a, P.rot(flip(A.t[i], mir)), inv);
@@ -346,7 +346,7 @@ inline void seed_poses(const Chain& A, const Chain& B, const float M[21][21], co
   auto add = [&](const Pose& P) { cands.push_back({quick(A, B, P, s2, 1.f), P}); };
   if (k >= 6) {
     add(refit(A, B, ia, ib, s2, 1.f, fit(A, B, ia.data(), ib.data(), nullptr, k, 1.f), 4, W.w));
-    int wn = std::max(12, std::min(k / 3, DOMAIN));
+    int wn = std::max(12, std::min(k / 3, DOMAIN_SPAN));
     if (k > wn + 6) for (int s = 0; s + wn <= k; s += std::max(6, wn / 2))
       add(refit(A, B, ia, ib, s2, 1.f, fit(A, B, ia.data() + s, ib.data() + s, nullptr, wn, 1.f), 2, W.w));
   }

@@ -76,14 +76,22 @@ inline void set_reading(const Basis& B, Chain& c) {
 }
 // How much likelier the two chains are to be read the same way than independently, at most 1. It is 1 for a
 // chain and itself, whatever its hand, and when either reading is unknown; 0 when the readings conflict.
-inline double same_reading(const Chain& A, const Chain& C) {
-  double s = 0; for (int k = 0; k < 4; ++k) s += (double)A.reading[k] * C.reading[k];
+inline double same_reading(const float* a, const float* c) {
+  double s = 0; for (int k = 0; k < 4; ++k) s += (double)a[k] * c[k];
   return std::min(1.0, 4 * s);
 }
 
-// Standardized evidence of one aligned pair, weighted by the agreement of the two readings.
-inline double pair_score(const Basis& B, const float* o, const Chain& A, const Chain& C) {
-  const int la = A.L, lb = C.L; double c[NC]; channels(o, la, lb, c);
+// What the score of a pair needs to know about each chain besides its length.
+struct Ground {
+  float bg_mean = 0, bg_sd = 1, reading[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+  Ground() = default;
+  Ground(const Chain& c) : bg_mean(c.bg_mean), bg_sd(c.bg_sd) { std::memcpy(reading, c.reading, sizeof reading); }
+};
+
+// Standardized evidence of one aligned pair, weighted by the agreement of the two readings. la and lb are the
+// lengths over which the evidence was gathered.
+inline double pair_score(const Basis& B, const float* o, int la, int lb, const Ground& A, const Ground& C) {
+  double c[NC]; channels(o, la, lb, c);
   double a = std::max(B.llo, std::min(B.lhi, std::log((double)std::max(1, std::min(la, lb)))));
   double z = std::max(B.llo, std::min(B.lhi, std::log((double)std::max(1, std::max(la, lb)))));
   double u = a - 5, v = z - a, x[NX] = {1, u, u * u, v, u * v}, s = 0;
@@ -92,10 +100,15 @@ inline double pair_score(const Basis& B, const float* o, const Chain& A, const C
     s += SQUASH * std::asinh((c[q] - m) / (B.k[q] * std::exp(0.5 * l)) / SQUASH);
   }
   s = ((s - B.mean0) / B.sd0 - 0.5 * ((double)A.bg_mean + C.bg_mean)) / std::sqrt((double)A.bg_sd * C.bg_sd);
-  return (s - B.mean) / B.sd * same_reading(A, C);
+  return (s - B.mean) / B.sd * same_reading(A.reading, C.reading);
 }
+inline double pair_score(const Basis& B, const float* o, const Chain& A, const Chain& C) { return pair_score(B, o, A.L, C.L, Ground(A), Ground(C)); }
 
 inline double null_tail(const Basis& B, double s) { return 1 / (1 + std::exp(std::min(700.0, B.lambda * (s - B.mu)))); }
+// Number of comparisons in which one match as good as the midpoint is expected by chance.
+inline double mid_count(const Basis& B) { return 1 / null_tail(B, B.mid); }
+// The score above which N comparisons give fewer than `e` chance matches.
+inline double score_at(const Basis& B, double N, double e) { const double q = e / N; return q >= 1 ? -std::numeric_limits<double>::infinity() : B.mu + std::log(1 / q - 1) / B.lambda; }
 inline double bits(const Basis& B, double s) { return B.lambda * (s - B.mu) / std::log(2.0); }
 
 }  // namespace s3

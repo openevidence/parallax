@@ -1,0 +1,902 @@
+{
+ "version": "v2.2.0",
+ "provenance": {
+  "hardware": "Google Cloud c3d-standard-16 (AMD EPYC 9B14, 16 vCPU, 64 GB) for every time and memory figure; each tool used 16 threads unless stated",
+  "versions": {
+   "foldseek": "11-b853a93",
+   "reseek": "3.01",
+   "via_align": "commit 429759f"
+  },
+  "scoring": "One scorer for all tools. Superfamily AUC1: relatives ranked above the first hit of another fold, divided by all relatives; same-fold pairs of other superfamilies are ignored; ties count against the tool; the query itself is not scored. On SCOPe40 and CATH40 PARALLAX did not have the query's own entry in its database; in the ECOD and 100,000-structure runs every tool had it.",
+  "full_list": "PARALLAX full list: -e 1500 on SCOPe40 and CATH40, -e 1e6 on ECOD, -e 6589 on 100,000 structures. via-align default ends its list at --min-score -2; its loosened arm uses --min-score -20. Foldseek -e 10 (exhaustive arms list everything).",
+  "recorded_runs": "On SCOPe40 and CATH40 the tables of the other tools come from earlier runs of the same versions and were scored again here.",
+  "selection": "PARALLAX design choices were made while watching SCOPe40 and ECOD accuracy. CATH40 was scored once with the final code. Constants were fitted without labels on SCOPe40 structures.",
+  "uncertainty": "No confidence intervals were computed; differences of a few thousandths are ties."
+ },
+ "scope40": {
+  "parallax -e 10": {
+   "all": {
+    "sf": 0.7834,
+    "fam": 0.909,
+    "rem": 0.758,
+    "hit1": 0.9706,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.7472,
+    "fam": 0.9109,
+    "rem": 0.6356,
+    "hit1": 0.9556,
+    "nq": 9310
+   }
+  },
+  "parallax -e 1000": {
+   "all": {
+    "sf": 0.8321,
+    "fam": 0.9287,
+    "rem": 0.8127,
+    "hit1": 0.9768,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.8073,
+    "fam": 0.9315,
+    "rem": 0.7239,
+    "hit1": 0.9661,
+    "nq": 9310
+   }
+  },
+  "parallax -e 1500": {
+   "all": {
+    "sf": 0.8322,
+    "fam": 0.9287,
+    "rem": 0.8128,
+    "hit1": 0.9768,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.8074,
+    "fam": 0.9315,
+    "rem": 0.7241,
+    "hit1": 0.9662,
+    "nq": 9310
+   }
+  },
+  "parallax -e 1e+12": {
+   "all": {
+    "sf": 0.8324,
+    "fam": 0.9289,
+    "rem": 0.813,
+    "hit1": 0.9769,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.8076,
+    "fam": 0.9316,
+    "rem": 0.7244,
+    "hit1": 0.9663,
+    "nq": 9310
+   }
+  },
+  "via-align": {
+   "all": {
+    "sf": 0.8241,
+    "fam": 0.9302,
+    "rem": 0.8008,
+    "hit1": 0.9804,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.7982,
+    "fam": 0.9322,
+    "rem": 0.6999,
+    "hit1": 0.9718,
+    "nq": 9310
+   }
+  },
+  "foldseek default": {
+   "all": {
+    "sf": 0.6609,
+    "fam": 0.8278,
+    "rem": 0.6249,
+    "hit1": 0.9637,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.6096,
+    "fam": 0.8316,
+    "rem": 0.4434,
+    "hit1": 0.9446,
+    "nq": 9310
+   }
+  },
+  "foldseek exhaustive": {
+   "all": {
+    "sf": 0.6951,
+    "fam": 0.8652,
+    "rem": 0.6568,
+    "hit1": 0.9738,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.6511,
+    "fam": 0.8701,
+    "rem": 0.4837,
+    "hit1": 0.959,
+    "nq": 9310
+   }
+  },
+  "foldseek lolalign": {
+   "all": {
+    "sf": 0.6869,
+    "fam": 0.8274,
+    "rem": 0.6572,
+    "hit1": 0.954,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.6352,
+    "fam": 0.8293,
+    "rem": 0.4946,
+    "hit1": 0.9338,
+    "nq": 9310
+   }
+  },
+  "reseek sensitive": {
+   "all": {
+    "sf": 0.6301,
+    "fam": 0.8197,
+    "rem": 0.5878,
+    "hit1": 0.9595,
+    "nq": 14362
+   },
+   "curated": {
+    "sf": 0.5772,
+    "fam": 0.8226,
+    "rem": 0.3887,
+    "hit1": 0.9356,
+    "nq": 9310
+   }
+  }
+ },
+ "cath40": {
+  "parallax -e 10": {
+   "all": {
+    "sf": 0.6664,
+    "fam": 0.9824,
+    "rem": 0.6638,
+    "hit1": 0.9551,
+    "nq": 30721
+   },
+   "q2k": {
+    "sf": 0.792,
+    "fam": 0.9862,
+    "rem": 0.7874,
+    "hit1": 0.9457,
+    "nq": 1363
+   }
+  },
+  "parallax -e 1000": {
+   "all": {
+    "sf": 0.7122,
+    "fam": 0.986,
+    "rem": 0.71,
+    "hit1": 0.9631,
+    "nq": 30721
+   },
+   "q2k": {
+    "sf": 0.8241,
+    "fam": 0.9908,
+    "rem": 0.8195,
+    "hit1": 0.9538,
+    "nq": 1363
+   }
+  },
+  "parallax -e 1500": {
+   "all": {
+    "sf": 0.7128,
+    "fam": 0.986,
+    "rem": 0.7106,
+    "hit1": 0.9632,
+    "nq": 30721
+   },
+   "q2k": {
+    "sf": 0.8247,
+    "fam": 0.9908,
+    "rem": 0.8201,
+    "hit1": 0.9538,
+    "nq": 1363
+   }
+  },
+  "parallax -e 1e+12": {
+   "all": {
+    "sf": 0.714,
+    "fam": 0.9862,
+    "rem": 0.7118,
+    "hit1": 0.9637,
+    "nq": 30721
+   },
+   "q2k": {
+    "sf": 0.8251,
+    "fam": 0.9908,
+    "rem": 0.8206,
+    "hit1": 0.9538,
+    "nq": 1363
+   }
+  },
+  "via-align": {
+   "all": {
+    "sf": 0.7206,
+    "fam": 0.9865,
+    "rem": 0.7184,
+    "hit1": 0.9676,
+    "nq": 30721
+   },
+   "q2k": {
+    "sf": 0.8348,
+    "fam": 0.9862,
+    "rem": 0.8303,
+    "hit1": 0.9626,
+    "nq": 1363
+   }
+  },
+  "foldseek default": {
+   "all": {
+    "sf": 0.5732,
+    "fam": 0.9779,
+    "rem": 0.5698,
+    "hit1": 0.9532,
+    "nq": 30721
+   },
+   "q2k": {
+    "sf": 0.7057,
+    "fam": 0.9631,
+    "rem": 0.6987,
+    "hit1": 0.9281,
+    "nq": 1363
+   }
+  },
+  "foldseek iterative": {
+   "all": {
+    "sf": 0.6172,
+    "fam": 0.9749,
+    "rem": 0.6143,
+    "hit1": 0.9526,
+    "nq": 30721
+   },
+   "q2k": {
+    "sf": 0.7364,
+    "fam": 0.9493,
+    "rem": 0.731,
+    "hit1": 0.9288,
+    "nq": 1363
+   }
+  },
+  "reseek sensitive": {
+   "all": {
+    "sf": 0.5521,
+    "fam": 0.9861,
+    "rem": 0.5481,
+    "hit1": 0.9634,
+    "nq": 30721
+   },
+   "q2k": {
+    "sf": 0.7034,
+    "fam": 0.9839,
+    "rem": 0.6958,
+    "hit1": 0.9486,
+    "nq": 1363
+   }
+  }
+ },
+ "ecod_2024": {
+  "parallax -e 10": {
+   "all": {
+    "sf": 0.4378,
+    "fam": 0.8092,
+    "rem": 0.4106,
+    "hit1": 0.7979,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.4915,
+    "fam": 0.8566,
+    "rem": 0.4454,
+    "hit1": 0.8044,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     36.68,
+     38.3
+    ],
+    "0.005": [
+     51.87,
+     54.7
+    ],
+    "0.01": [
+     51.87,
+     54.7
+    ]
+   }
+  },
+  "parallax -e 1e6": {
+   "all": {
+    "sf": 0.4775,
+    "fam": 0.8127,
+    "rem": 0.4547,
+    "hit1": 0.8137,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.5531,
+    "fam": 0.8627,
+    "rem": 0.5174,
+    "hit1": 0.8295,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     36.68,
+     38.3
+    ],
+    "0.005": [
+     71.69,
+     74.25
+    ],
+    "0.01": [
+     76.09,
+     77.86
+    ]
+   }
+  },
+  "via-align default": {
+   "all": {
+    "sf": 0.5056,
+    "fam": 0.8403,
+    "rem": 0.4859,
+    "hit1": 0.8199,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.5735,
+    "fam": 0.8684,
+    "rem": 0.5425,
+    "hit1": 0.8337,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     40.0,
+     42.83
+    ],
+    "0.005": [
+     63.68,
+     66.39
+    ],
+    "0.01": [
+     63.68,
+     66.39
+    ]
+   }
+  },
+  "via-align --min-score -20": {
+   "all": {
+    "sf": 0.5093,
+    "fam": 0.8416,
+    "rem": 0.4899,
+    "hit1": 0.826,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.5808,
+    "fam": 0.8697,
+    "rem": 0.5504,
+    "hit1": 0.8452,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     39.82,
+     42.78
+    ],
+    "0.005": [
+     64.33,
+     66.53
+    ],
+    "0.01": [
+     73.35,
+     74.96
+    ]
+   }
+  },
+  "via-align --exhaustive --min-z off": {
+   "all": {
+    "sf": 0.4217,
+    "fam": 0.805,
+    "rem": 0.3987,
+    "hit1": 0.8103,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.4688,
+    "fam": 0.8208,
+    "rem": 0.4279,
+    "hit1": 0.8107,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     21.51,
+     24.09
+    ],
+    "0.005": [
+     35.04,
+     38.38
+    ],
+    "0.01": [
+     43.63,
+     47.18
+    ]
+   }
+  },
+  "foldseek default": {
+   "all": {
+    "sf": 0.3306,
+    "fam": 0.7853,
+    "rem": 0.3029,
+    "hit1": 0.7692,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.3722,
+    "fam": 0.8111,
+    "rem": 0.3204,
+    "hit1": 0.7605,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     25.35,
+     27.33
+    ],
+    "0.005": [
+     38.39,
+     39.72
+    ],
+    "0.01": [
+     44.66,
+     46.18
+    ]
+   }
+  },
+  "foldseek -s 9.5 wide": {
+   "all": {
+    "sf": 0.3306,
+    "fam": 0.7853,
+    "rem": 0.3029,
+    "hit1": 0.7692,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.3722,
+    "fam": 0.8111,
+    "rem": 0.3204,
+    "hit1": 0.7605,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     25.35,
+     27.33
+    ],
+    "0.005": [
+     38.39,
+     39.72
+    ],
+    "0.01": [
+     44.66,
+     46.18
+    ]
+   }
+  },
+  "foldseek exhaustive -e inf": {
+   "all": {
+    "sf": 0.3396,
+    "fam": 0.806,
+    "rem": 0.3084,
+    "hit1": 0.7788,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.3826,
+    "fam": 0.8318,
+    "rem": 0.3248,
+    "hit1": 0.772,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     25.54,
+     27.45
+    ],
+    "0.005": [
+     39.02,
+     40.23
+    ],
+    "0.01": [
+     43.94,
+     47.07
+    ]
+   }
+  },
+  "reseek sensitive": {
+   "all": {
+    "sf": 0.2878,
+    "fam": 0.765,
+    "rem": 0.2536,
+    "hit1": 0.7288,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.3161,
+    "fam": 0.7804,
+    "rem": 0.2518,
+    "hit1": 0.7238,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     17.0,
+     16.26
+    ],
+    "0.005": [
+     25.74,
+     25.14
+    ],
+    "0.01": [
+     31.01,
+     30.44
+    ]
+   }
+  },
+  "foldseek lolalign (recorded run)": {
+   "all": {
+    "sf": 0.3889,
+    "fam": 0.7692,
+    "rem": 0.3666,
+    "hit1": 0.7603,
+    "nq": 1460
+   },
+   "curated": {
+    "sf": 0.4367,
+    "fam": 0.7876,
+    "rem": 0.3959,
+    "hit1": 0.7594,
+    "nq": 956
+   },
+   "recall": {
+    "0.001": [
+     28.27,
+     31.23
+    ],
+    "0.005": [
+     43.07,
+     45.63
+    ],
+    "0.01": [
+     48.03,
+     50.6
+    ]
+   }
+  }
+ },
+ "ecod_2024_time_and_memory": {
+  "parallax -e 10": [
+   {
+    "step": "makedb",
+    "wall_s": 4.15,
+    "cpu_s": 61.8,
+    "peak_mib": 148.2
+   },
+   {
+    "step": "search",
+    "wall_s": 5.42,
+    "cpu_s": 78.2,
+    "peak_mib": 195.8
+   }
+  ],
+  "parallax -e 1e6": [
+   {
+    "step": "search",
+    "wall_s": 5.49,
+    "cpu_s": 78.2,
+    "peak_mib": 204.0
+   }
+  ],
+  "via-align default": [
+   {
+    "step": "createdb",
+    "wall_s": 4.88,
+    "cpu_s": 74.2,
+    "peak_mib": 214.1
+   },
+   {
+    "step": "allvsall",
+    "wall_s": 1.41,
+    "cpu_s": 19.5,
+    "peak_mib": 746.2
+   }
+  ],
+  "via-align --min-score -20": [
+   {
+    "step": "allvsall",
+    "wall_s": 3.29,
+    "cpu_s": 48.4,
+    "peak_mib": 828.9
+   }
+  ],
+  "via-align --exhaustive --min-z off": [
+   {
+    "step": "search",
+    "wall_s": 65.32,
+    "cpu_s": 974.0,
+    "peak_mib": 944.6
+   }
+  ],
+  "foldseek default": [
+   {
+    "step": "createdb",
+    "wall_s": 0.22,
+    "cpu_s": 1.9,
+    "peak_mib": 496.8
+   },
+   {
+    "step": "search",
+    "wall_s": 9.42,
+    "cpu_s": 131.0,
+    "peak_mib": 1045.9
+   }
+  ],
+  "foldseek -s 9.5 wide": [
+   {
+    "step": "createdb",
+    "wall_s": 0.21,
+    "cpu_s": 1.9,
+    "peak_mib": 496.8
+   },
+   {
+    "step": "search",
+    "wall_s": 9.47,
+    "cpu_s": 131.7,
+    "peak_mib": 1048.4
+   }
+  ],
+  "foldseek exhaustive -e inf": [
+   {
+    "step": "createdb",
+    "wall_s": 0.21,
+    "cpu_s": 1.9,
+    "peak_mib": 496.8
+   },
+   {
+    "step": "search",
+    "wall_s": 18.16,
+    "cpu_s": 273.7,
+    "peak_mib": 496.8
+   }
+  ],
+  "reseek sensitive": [
+   {
+    "step": "convert",
+    "wall_s": 0.11,
+    "cpu_s": 1.6,
+    "peak_mib": 552.1
+   },
+   {
+    "step": "search",
+    "wall_s": 34.96,
+    "cpu_s": 311.2,
+    "peak_mib": 1690.2
+   }
+  ]
+ },
+ "hundred_thousand": {
+  "corpus": "CATH S40 twice and SCOPe40 twice plus 340 entries; later copies rotated and jittered by 0.05 A; 99,994 files with atoms",
+  "queries_speed": "1,708 ECOD domains",
+  "queries_accuracy": "1,000 SCOPe40 domains, all copies of the query left out, best copy of each entry",
+  "accuracy": {
+   "parallax -e 10": {
+    "sf_auc1": 0.6964,
+    "hit1": 0.957
+   },
+   "parallax no cutoff": {
+    "sf_auc1": 0.8395,
+    "hit1": 0.981
+   },
+   "foldseek -s 9.5 wide": {
+    "sf_auc1": 0.6046,
+    "hit1": 0.873
+   },
+   "via-align default": {
+    "sf_auc1": 0.8348,
+    "hit1": 0.985
+   }
+  },
+  "search": {
+   "parallax -e 10 -k 500": {
+    "wall_s": 24.42,
+    "cpu_s": 347.3,
+    "peak_mib": 989.9
+   },
+   "parallax full list, 1,000 queries": {
+    "wall_s": 17.69,
+    "cpu_s": 234.8,
+    "peak_mib": 1065.9
+   },
+   "foldseek -e 10": {
+    "wall_s": 21.99,
+    "cpu_s": 325.6,
+    "peak_mib": 1566.1
+   },
+   "via_align all hits": {
+    "wall_s": 70.11,
+    "cpu_s": 1002.2,
+    "peak_mib": 33328.3
+   },
+   "via_align --max-hits 500": {
+    "wall_s": 33.91,
+    "cpu_s": 468.9,
+    "peak_mib": 30993.3
+   },
+   "via_align prepares queries": {
+    "wall_s": 4.87,
+    "cpu_s": 74.3,
+    "peak_mib": 384.7
+   }
+  },
+  "build": {
+   "parallax": {
+    "wall_s": 207.87,
+    "cpu_s": 3216.9,
+    "peak_mib": 1274.3
+   },
+   "foldseek": {
+    "wall_s": 6.02,
+    "cpu_s": 61.3,
+    "peak_mib": 384.7
+   },
+   "via_align": {
+    "wall_s": 270.59,
+    "cpu_s": 4112.6,
+    "peak_mib": 3498.2
+   }
+  },
+  "via_align_memory_by_threads": {
+   "16": {
+    "wall_s": 34.0,
+    "anonymous_gib": 30.27
+   },
+   "8": {
+    "wall_s": 43.2,
+    "anonymous_gib": 16.18
+   },
+   "4": {
+    "wall_s": 82.0,
+    "anonymous_gib": 9.13
+   }
+  },
+  "anonymous_gib_16_threads": {
+   "foldseek": 1.48,
+   "via_align": 30.27
+  },
+  "runs": "PARALLAX rows were measured on the final search code; Foldseek and via-align rows in an earlier session on the same machine type and files."
+ },
+ "false_matches": {
+  "pure_decoys_tested": 1400,
+  "at_E_0.1": {
+   "scope40": 0,
+   "ecod_2024": 0,
+   "hundred_thousand": 0,
+   "hundred_thousand_ca_only": 1
+  },
+  "at_E_0.01": {
+   "scope40": 0,
+   "ecod_2024": 0,
+   "hundred_thousand": 0,
+   "hundred_thousand_ca_only": 1
+  },
+  "chimeras_200_at_E_0.01": {
+   "scope40": 2,
+   "ecod_2024": 9,
+   "ecod_2024_unexplained_by_intact_parent": 1
+  },
+  "chimera_note": "In 8 of the 9 ECOD cases an intact parent domain hits the same entries at E <= 0.01; 1 of 200 is unexplained.",
+  "real_scope40_queries_with_other_fold_at_E_10": 0.368,
+  "note": "All counts are from the final v2.2.0 search code. Full-backbone 100,000-structure targets give 0 of 1,400 decoys at E <= 10; C-alpha-only targets give 1 at E <= 0.1."
+ },
+ "two_domain_queries": {
+  "both_halves_found_alone": 153,
+  "both_kept_joined_entries_absent": 139,
+  "both_kept_joined_entries_present_own_entry_hidden": 135,
+  "both_kept_joined_entries_present_own_entry_included": 133,
+  "note": "300 chains joined from two ECOD domains, C-alpha only, full list; one run on the final v2.2.0 search code"
+ },
+ "contamination_ecod": {
+  "recall_at_0.5pct_all": {
+   "clean": 71.5,
+   "plus_17_two_domain_chains": 71.5,
+   "plus_300_two_domain_chains": 72.5,
+   "plus_60_copies_of_5_domains": 71.5,
+   "plus_200_copies_of_5_domains": 71.5
+  },
+  "note": "C-alpha-only structures, full list"
+ },
+ "real_multidomain_and_ig_scope40": {
+  "ig_26_whole_pdb_chains": {
+   "relatives_at_E_0.01": 692,
+   "relatives_at_E_1.0": 4412,
+   "examples_at_E_1.0": {
+    "1EPF_B": 194,
+    "1EPF_A": 193,
+    "1QZ1": 189,
+    "1NBQ_A": 187,
+    "1EFX_D": 63,
+    "1NKR": 53
+   }
+  },
+  "src_abl_3domain_kinases_with_paralogs": {
+   "2SRC": {
+    "b.34.2_SH3": 69,
+    "d.93.1_SH2": 33,
+    "d.144.1_kinase": 131
+   },
+   "1FMK": {
+    "b.34.2_SH3": 70,
+    "d.93.1_SH2": 33,
+    "d.144.1_kinase": 131
+   },
+   "1AD5_A": {
+    "b.34.2_SH3": 70,
+    "d.93.1_SH2": 33,
+    "d.144.1_kinase": 131
+   },
+   "1OPL_A": {
+    "b.34.2_SH3": 69,
+    "d.93.1_SH2": 33,
+    "d.144.1_kinase": 131
+   }
+  }
+ },
+ "seed_refit_stability": {
+  "ecod_superfamily_flip_pct_range": [
+   6.67,
+   6.91
+  ],
+  "ecod_superfamily_flip_E_0.01_pct_max": 0.37,
+  "scope40_superfamily_flip_pct_range": [
+   2.11,
+   2.16
+  ],
+  "scope40_superfamily_flip_E_0.01_pct_max": 0.23
+ },
+ "chr21_tblastn_fast": {
+  "target": "GRCh38 human chromosome 21 (46.7 Mb)",
+  "eight_queries_e1e_3": {
+   "v211_wall_s": 18.36,
+   "v220_wall_s": 2.46,
+   "speedup_x": 7.46,
+   "v211_peak_gib": 8.391,
+   "v220_peak_gib": 1.093,
+   "identical_tsv_sha256": true
+  },
+  "one_query_e10": {
+   "v211_wall_s": 17.72,
+   "v220_wall_s": 1.05,
+   "speedup_x": 16.88,
+   "v211_peak_gib": 8.198,
+   "v220_peak_gib": 0.517,
+   "identical_tsv_sha256": true
+  }
+ }
+}

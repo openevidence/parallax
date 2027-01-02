@@ -43,15 +43,13 @@ struct AParams {
 constexpr int NCH = 4;  // 0 superposition, 1 the same for the mirror image, 2 contact excess, 3 sequence
 
 struct Aln { std::vector<i32> a, b; std::vector<float> w; Pose P; float score = 0; };
-struct Cell { i32 i, j, prev; float v, h; };
-
+struct PM { float h; i32 c; };   // best chain score and the cell that holds it
 struct Work {
+  int m_ = 0, pc_ = 0; std::vector<float> ap_; std::vector<PM> dg_, fm_; std::vector<i32> dgr_;
   std::vector<float> S, H, F, ta_, tb_, dg, dg2, w;
   std::vector<u8> T;
-  std::vector<V3> pa, tan, cb;
-  std::vector<i32> ma, mb, fw, lo, at; std::vector<float> val;
-  std::vector<float> fwv;
-  std::vector<Cell> cells; std::vector<i32> rowst;
+  std::vector<i32> lo, rowst, cj, cp; std::vector<float> cv, ch, qp;
+  std::vector<i16> ia_, ib_; std::vector<float> ba_, bb_, qa, qb, swb, zero_, R_, G_, dd_; std::vector<i32> seen_, ik_, ii_;
 };
 
 // Substitution scores double-centred on the compositions of the two chains.
@@ -105,22 +103,22 @@ inline V3 flip(V3 v, float mir) { v.x *= mir; return v; }
 
 // Weighted superposition of A onto B; tangents enter as extra constraints.
 inline Pose fit(const Chain& A, const Chain& B, const i32* ia, const i32* ib, const float* w, int k, float mir) {
-  double ca[3] = {0}, cb[3] = {0}, ws = 0;
+  double ca[3] = {0}, cb[3] = {0}, ws = 0, M[9] = {0};
+  const V3 *As = A.s.data(), *Bs = B.s.data(), *At = A.t.data(), *Bt = B.t.data();
   for (int q = 0; q < k; ++q) {
-    V3 a = flip(A.s[ia[q]], mir), b = B.s[ib[q]]; double ww = w ? w[q] : 1; ws += ww;
-    ca[0] += ww * a.x; ca[1] += ww * a.y; ca[2] += ww * a.z; cb[0] += ww * b.x; cb[1] += ww * b.y; cb[2] += ww * b.z;
+    const V3 &a = As[ia[q]], &b = Bs[ib[q]], &ta = At[ia[q]], &tb = Bt[ib[q]]; const double ww = w ? w[q] : 1; ws += ww;
+    const double x0 = ww * a.x, x1 = ww * a.y, x2 = ww * a.z, y0 = b.x, y1 = b.y, y2 = b.z;
+    ca[0] += x0; ca[1] += x1; ca[2] += x2; cb[0] += ww * y0; cb[1] += ww * y1; cb[2] += ww * y2;
+    const double w4 = 4.0 * ww, u0 = w4 * ta.x, u1 = w4 * ta.y, u2 = w4 * ta.z, v0 = tb.x, v1 = tb.y, v2 = tb.z;
+    M[0] += x0 * y0 + u0 * v0; M[1] += x0 * y1 + u0 * v1; M[2] += x0 * y2 + u0 * v2;
+    M[3] += x1 * y0 + u1 * v0; M[4] += x1 * y1 + u1 * v1; M[5] += x1 * y2 + u1 * v2;
+    M[6] += x2 * y0 + u2 * v0; M[7] += x2 * y1 + u2 * v1; M[8] += x2 * y2 + u2 * v2;
   }
   Pose R; if (ws <= 0) return R;
-  for (int d = 0; d < 3; ++d) { ca[d] /= ws; cb[d] /= ws; }
-  double M[9] = {0};
-  for (int q = 0; q < k; ++q) {
-    V3 a = flip(A.s[ia[q]], mir), b = B.s[ib[q]]; double ww = w ? w[q] : 1;
-    V3 ta = flip(A.t[ia[q]], mir), tb = B.t[ib[q]];
-    double x[3] = {a.x - ca[0], a.y - ca[1], a.z - ca[2]}, y[3] = {b.x - cb[0], b.y - cb[1], b.z - cb[2]};
-    double u[3] = {ta.x, ta.y, ta.z}, v[3] = {tb.x, tb.y, tb.z};
-    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) M[r * 3 + c] += ww * (x[r] * y[c] + 4.0 * u[r] * v[c]);
-  }
-  rot_from_cov(M, R.R);
+  for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) M[r * 3 + c] -= ca[r] * cb[c] / ws;
+  for (int d = 0; d < 3; ++d) { ca[d] /= ws; cb[d] /= ws; M[d] *= mir; }
+  ca[0] *= mir;
+  rot_fast(M, R.R);
   R.t = V3((float)cb[0], (float)cb[1], (float)cb[2]) - R.rot(V3((float)ca[0], (float)ca[1], (float)ca[2]));
   return R;
 }
@@ -134,8 +132,13 @@ inline float omatch(float d2, float s2, float ct) {
 }
 
 inline void apply(const Chain& A, const Pose& P, Work& W, float mir) {
-  W.pa.resize(A.L); W.tan.resize(A.L); W.cb.resize(A.L);
-  for (int i = 0; i < A.L; ++i) { W.pa[i] = P(flip(A.s[i], mir)); W.tan[i] = P.rot(flip(A.t[i], mir)); W.cb[i] = P.rot(flip(A.cb[i], mir)); }
+  const int pc = (A.L + 15) / 16 * 16; W.m_ = A.L; W.pc_ = pc; W.ap_.resize((size_t)pc * 9); float* o = W.ap_.data(); const float* R = P.R;
+  const V3* src[3] = {A.s.data(), A.t.data(), A.cb.data()};
+  for (int k = 0; k < 3; ++k) {
+    const float tx = k ? 0 : P.t.x, ty = k ? 0 : P.t.y, tz = k ? 0 : P.t.z, r0 = R[0] * mir, r3 = R[3] * mir, r6 = R[6] * mir;
+    float *x = o + 3 * k * pc, *y = x + pc, *z = y + pc; const V3* s = src[k];
+    for (int i = 0; i < A.L; ++i) { const V3 v = s[i]; x[i] = r0 * v.x + R[1] * v.y + R[2] * v.z + tx; y[i] = r3 * v.x + R[4] * v.y + R[5] * v.z + ty; z[i] = r6 * v.x + R[7] * v.y + R[8] * v.z + tz; }
+  }
 }
 
 constexpr int CELL_MAX = 128;  // partners of one residue within 2*d0; only collapsed coordinates exceed it
@@ -143,43 +146,49 @@ constexpr int CELL_MAX = 128;  // partners of one residue within 2*d0; only coll
 // Exact sparse chaining over residue pairs that are close under the current pose.
 // Objective: sum of (match - shift) minus a fixed cost for every gap.
 inline float chain_dp(const Chain& B, Work& W, float s2, const AParams& p, Aln& out) {
-  int m = (int)W.pa.size();
-  W.cells.clear(); W.rowst.resize(m + 1); W.rowst[0] = 0;
+  const int m = W.m_, pc = W.pc_;
   const float R2 = 4 * s2, invR2 = 1.f / R2;
-  // Beyond this distance even perfectly aligned directions leave the match below the shift.
-  const float reach = std::sqrt(R2 * (1 - std::sqrt(p.shift3)));
-  if ((int)W.at.size() < B.L) { W.at.resize(B.L); W.val.resize(B.L); }
-  int lo = B.L, hi = 0;
-  for (int i = 0; i < m; ++i) {
-    const size_t c0 = W.cells.size(); const auto run = B.near.run(W.pa[i].x, reach);
-    const int k = std::min(CELL_MAX, match_row(B.near, run.first, run.second, {W.pa[i], W.tan[i], W.cb[i], invR2, p.shift3}, W.at.data(), W.val.data()));
-    for (int q = 0; q < k; ++q) { int j = B.near.idx[W.at[q]]; W.cells.push_back({i, j, -1, W.val[q], 0}); lo = std::min(lo, j); hi = std::max(hi, j); }
-    std::sort(W.cells.begin() + (std::ptrdiff_t)c0, W.cells.end(), [](const Cell& x, const Cell& y) { return x.j < y.j; });
-    W.rowst[i + 1] = (i32)W.cells.size();
+  const float reach = std::sqrt(R2 * (1 - std::sqrt(p.shift3))), rr = reach * reach * 1.001f + 1e-3f;
+  const Blocks& K = B.blk;
+  W.rowst.resize(m + 1); W.rowst[0] = 0;
+  if (W.cj.size() < (size_t)B.L + 4096) { W.cj.resize((size_t)B.L + 8 * (size_t)m + 4096); W.cv.resize(W.cj.size()); }
+  for (int s = 0; s < m;) {
+    s = S3_CALL(cells, K.col.data(), K.cap, K.idx.data(), K.box.data(), K.nb, K.bcap, W.ap_.data(), pc, m, s, invR2, p.shift3, rr, B.L, CELL_MAX, W.cj.data(), W.cv.data(), W.rowst.data(), (int)W.cj.size());
+    if (s < m) { W.cj.resize(2 * W.cj.size() + B.L); W.cv.resize(W.cj.size()); }
   }
+  const int n = W.rowst[m];
   out.a.clear(); out.b.clear();
-  if (W.cells.empty()) return 0;
-  int w = hi - lo + 1;
-  // FV[q]: best chain so far that ends before column lo + q. It never decreases with q, so an update stops early.
-  W.fw.assign(w + 1, -1); W.fwv.assign(w + 1, 0.f);
-  float best = 0; int bc = -1; Cell* C = W.cells.data(); float* FV = W.fwv.data(); i32* FI = W.fw.data();
+  if (!n) return 0;
+  i32* J = W.cj.data(); float* Vv = W.cv.data(); const i32* RS = W.rowst.data();
+  if ((int)W.cp.size() < n) { W.cp.resize(2 * n); W.ch.resize(2 * n); }
+  i32* P = W.cp.data(); float* H = W.ch.data();
+  float best = 0; int bc = -1; const float gap = p.gap3; const int L = B.L;
+  if ((int)W.dg_.size() < L + 2) { W.dg_.assign(L + 2, PM{0, -1}); W.dgr_.assign(L + 2, -2); }
+  PM* D = W.dg_.data() + 1; i32* DR = W.dgr_.data() + 1;
+  // Prefix maxima in two levels: T[q] over the cells of q's bucket of 16 before q, BK[b] over the buckets before b.
+  constexpr int SH = 4; const int nbk = (L >> SH) + 1;
+  W.fm_.assign((size_t)(nbk << SH) + nbk + 1, PM{0, -1}); PM* T = W.fm_.data(); PM* BK = T + (nbk << SH);
   for (int i = 0; i < m; ++i) {
-    int c0 = W.rowst[i], c1 = W.rowst[i + 1];
-    if (c0 == c1) continue;
-    int q0 = i > 0 ? W.rowst[i - 1] : 0, q1 = i > 0 ? c0 : 0;
+    const int c0 = RS[i], c1 = RS[i + 1];
     for (int c = c0; c < c1; ++c) {
-      int j = C[c].j; float h = FV[j - lo] - p.gap3; int pv = FI[j - lo];
-      if (h <= 0) { h = 0; pv = -1; }
-      while (q0 < q1 && C[q0].j < j - 1) ++q0;
-      if (q0 < q1 && C[q0].j == j - 1 && C[q0].h > h) { h = C[q0].h; pv = q0; }
-      C[c].h = h + C[c].v; C[c].prev = pv;
-      if (C[c].h > best) { best = C[c].h; bc = c; }
+      const int j = J[c]; PM b = BK[j >> SH]; if (T[j].h > b.h) b = T[j];
+      float h = b.h - gap; int pv = b.c; if (h <= 0) { h = 0; pv = -1; }
+      if (DR[j - 1] == i - 1 && D[j - 1].h > h) { h = D[j - 1].h; pv = D[j - 1].c; }
+      h += Vv[c]; H[c] = h; P[c] = pv;
+      if (h > best) { best = h; bc = c; }
     }
-    for (int c = c0; c < c1; ++c)
-      for (int q = C[c].j - lo + 1; q <= w && C[c].h > FV[q]; ++q) { FV[q] = C[c].h; FI[q] = c; }
+    for (int c = c0; c < c1; ++c) {
+      const int j = J[c]; const float h = H[c]; D[j] = {h, c}; DR[j] = i;
+      const int q = j + 1, b = q >> SH, e = (b + 1) << SH;
+      if (h <= BK[b].h) continue;
+      int r = q; for (; r < e && h > T[r].h; ++r) T[r] = {h, c};
+      if (r == e) for (int z = b + 1; z < nbk && h > BK[z].h; ++z) BK[z] = {h, c};
+    }
   }
-  for (int c = bc; c >= 0; c = C[c].prev) { out.a.push_back(C[c].i); out.b.push_back(C[c].j); }
-  std::reverse(out.a.begin(), out.a.end()); std::reverse(out.b.begin(), out.b.end());
+  for (int c = 0; c < n; ++c) DR[J[c]] = -2;
+  int len = 0; for (int c = bc; c >= 0; c = P[c]) ++len;
+  out.a.resize(len); out.b.resize(len);
+  for (int c = bc, r = m - 1, z = len - 1; c >= 0; c = P[c], --z) { while (RS[r] > c) --r; out.a[z] = r; out.b[z] = J[c]; }
   return best;
 }
 
@@ -206,10 +215,11 @@ inline Aln refine(const Chain& A, const Chain& B, Pose P, const AParams& p, Work
     cur.score = chain_dp(B, W, sc, p, cur); cur.P = P;
     int k = (int)cur.a.size(); if (k < 4) break;
     cur.w.resize(k);
-    for (int q = 0; q < k; ++q) cur.w[q] = omatch(norm2(W.pa[cur.a[q]] - B.s[cur.b[q]]), sc, dot(W.tan[cur.a[q]], B.t[cur.b[q]]));
+    const float* o = W.ap_.data(); const int pc = W.pc_;
+    for (int q = 0; q < k; ++q) { int i = cur.a[q]; cur.w[q] = omatch(norm2(V3(o[i], o[pc + i], o[2 * pc + i]) - B.s[cur.b[q]]), sc, dot(V3(o[3 * pc + i], o[4 * pc + i], o[5 * pc + i]), B.t[cur.b[q]])); }
     if (it > 0 || wide == 1.f) {
       bool stop = cur.score <= best.score * 1.01f;
-      if (cur.score > best.score) best = cur;
+      if (cur.score > best.score) { std::swap(best, cur); if (stop || it + 1 == niter) break; W.w.resize(k); for (int q = 0; q < k; ++q) W.w[q] = best.w[q] * best.w[q] + 1e-4f; P = fit(A, B, best.a.data(), best.b.data(), W.w.data(), k, mir); continue; }
       if (stop) break;
     }
     if (it + 1 == niter) break;
@@ -221,57 +231,54 @@ inline Aln refine(const Chain& A, const Chain& B, Pose P, const AParams& p, Work
 
 constexpr int DOMAIN_SPAN = 300;  // longest stretch expected to move as one body
 
-// Best match of a position and tangent among entries [a, b) of a sweep, side chains left out.
-S3_BODY float best_match_body(const Sweep& S, int a, int b, const V3& p, const V3& t, float inv) {
-  const float *X = S.v[0].data(), *Y = S.v[1].data(), *Z = S.v[2].data(), *TX = S.v[3].data(), *TY = S.v[4].data(), *TZ = S.v[5].data();
-  float m[8] = {0}, w[8]; 
-  for (int q = a; q < b; q += 8) {
-    const int e = std::min(8, b - q); for (int r = e; r < 8; ++r) w[r] = 0;
-    auto one = [&](int r) {
-      float dx = p.x - X[q + r], dy = p.y - Y[q + r], dz = p.z - Z[q + r], u = 1.0f - (dx * dx + dy * dy + dz * dz) * inv, o = 0.5f + 0.5f * (t.x * TX[q + r] + t.y * TY[q + r] + t.z * TZ[q + r]);
-      w[r] = (u > 0 ? u * u : 0.f) * (o * o);
-    };
-    if (e == 8) for (int r = 0; r < 8; ++r) one(r); else for (int r = 0; r < e; ++r) one(r);
-    for (int r = 0; r < 8; ++r) m[r] = w[r] > m[r] ? w[r] : m[r];
-  }
-  return *std::max_element(m, m + 8);
-}
-S3_WIDE(float, best_match, (const Sweep& S, int a, int b, const V3& p, const V3& t, float inv), (S, a, b, p, t, inv))
-
 // Fast estimate of a pose: best match of evenly spaced residues.
-inline float quick(const Chain& A, const Chain& B, const Pose& P, float s2, float mir) {
-  int step = std::max(2, std::min(A.L, DOMAIN_SPAN) / 32); float tot = 0, R = 2 * std::sqrt(s2), inv = 1 / (4 * s2);
-  for (int i = step / 2; i < A.L; i += step) {
-    V3 a = P(flip(A.s[i], mir)); const auto run = B.near.run(a.x, R);
-    tot += best_match(B.near, run.first, run.second, a, P.rot(flip(A.t[i], mir)), inv);
+inline float quick(const Chain& A, const Chain& B, const Pose& P, float s2, float mir, Work& W) {
+  int step = std::max(2, std::min(A.L, DOMAIN_SPAN) / 32); float R = 2 * std::sqrt(s2), inv = 1 / (4 * s2);
+  int np = A.L > step / 2 ? (A.L - step / 2 + step - 1) / step : 0;
+  W.qp.resize((size_t)np * 6); float* q = W.qp.data();
+  for (int i = step / 2, k = 0; i < A.L; i += step, ++k) {
+    V3 a = P(flip(A.s[i], mir)), t = P.rot(flip(A.t[i], mir));
+    q[k] = a.x; q[np + k] = a.y; q[2 * np + k] = a.z; q[3 * np + k] = t.x; q[4 * np + k] = t.y; q[5 * np + k] = t.z;
   }
-  return tot;
+  const Blocks& K = B.blk;
+  return S3_CALL(quick, K.col.data(), K.cap, K.box.data(), K.nb, K.bcap, q, np, np, inv, R * R * 1.001f + 1e-3f);
 }
-
-// Excess of contact agreement over its mirror image. For each contact (i,k) of A whose partners
-// (j,l) exist in B, compare distance, tangent geometry, the chiral triple product and the signed
-// placement in the core-facing frame. No global superposition enters, so bending is tolerated.
-inline double contact_excess(const Chain& A, const Chain& B, const std::vector<i32>& map, const std::vector<i32>& idx, float tol) {
-  const float R2 = R_NB * R_NB; double e = 0;
-  for (int i : idx) {
-    int j = map[i];
-    V3 ti = A.t[i], tj = B.t[j], ni = A.n[i], nj = B.n[j], ba = cross(ti, ni), bb = cross(tj, nj);
-    float fw = A.nw[i] * B.nw[j];
-    for (int q = A.nbo[i]; q < A.nbo[i + 1]; ++q) {
-      int k = A.nb[q].j, l = map[k]; if (l < 0) continue;
-      float d = A.nb[q].d, sa = (float)std::abs(k - i);
-      float w = (1 - sq(d * d / R2)) * (sa * sa / (sa * sa + 144.f));
-      V3 ua = (A.s[k] - A.s[i]) * (1 / (d + 1e-3f));
-      V3 vb = B.s[l] - B.s[j]; float db = norm(vb); V3 ub = vb * (1 / (db + 1e-3f));
-      float kd = kern(sq(d - db), sq(0.1f * (d + db) + 0.5f));
-      V3 tk = A.t[k], tl = B.t[l];
-      float xa = dot(cross(ti, tk), ua), xb = dot(cross(tj, tl), ub);
-      float la = dot(ua, ba), lb = dot(ub, bb);
-      float base = sq(dot(ti, ua) - dot(tj, ub)) + sq(dot(tk, ua) - dot(tl, ub)) + sq(dot(ti, tk) - dot(tj, tl)) + fw * sq(dot(ua, ni) - dot(ub, nj));
-      e += w * kd * (kern(base + sq(xa - xb) + fw * sq(la - lb), tol) - kern(base + sq(xa + xb) + fw * sq(la + lb), tol));
+// Excess of contact agreement over its mirror image. For each pair of aligned residues that are in contact in
+// either chain, compare distance, tangent geometry, the chiral triple product and the signed placement in the
+// core-facing frame of each end. No global superposition enters, so bending is tolerated.
+inline double contact_excess(const Chain& A, const Chain& B, const Aln& al, Work& W, float tol) {
+  const int K = (int)al.a.size(), cap = (K + 31) / 16 * 16; const float R2 = R_NB * R_NB;
+  W.G_.resize((size_t)cap * 28); float* G = W.G_.data();
+  auto put = [&](int c, int q, const V3& v) { float* g = G + (size_t)c * cap + q; g[0] = v.x; g[cap] = v.y; g[2 * cap] = v.z; };
+  for (int q = 0; q < K; ++q) {
+    int i = al.a[q], j = al.b[q];
+    put(0, q, A.s[i]); put(3, q, A.t[i]); put(6, q, B.s[j]); put(9, q, B.t[j]);
+    put(12, q, A.n[i]); put(15, q, cross(A.t[i], A.n[i])); put(18, q, B.n[j]); put(21, q, cross(B.t[j], B.n[j]));
+    G[24 * (size_t)cap + q] = A.nw[i]; G[25 * (size_t)cap + q] = B.nw[j]; G[26 * (size_t)cap + q] = (float)i; G[27 * (size_t)cap + q] = (float)j;
+  }
+  for (int q = K; q < cap; ++q) for (int c = 0; c < 28; ++c) G[(size_t)c * cap + q] = c >= 26 ? -1e9f : 0.f;
+  // bounding boxes of blocks of 16 in both chains
+  const int nb = (K + 15) / 16; W.dd_.resize((size_t)nb * 12); float* bx = W.dd_.data();
+  for (int b = 0; b < nb; ++b) for (int c = 0; c < 6; ++c) {
+    const float* g = G + (size_t)(c < 3 ? c : c + 3) * cap; float lo = 3e38f, hi = -3e38f;
+    for (int q = b * 16; q < std::min(K, b * 16 + 16); ++q) { lo = std::min(lo, g[q]); hi = std::max(hi, g[q]); }
+    bx[b * 12 + c] = lo; bx[b * 12 + 6 + c] = hi;
+  }
+  constexpr int BUF = 1 << 14; W.ii_.resize(BUF); W.ik_.resize(BUF); int cnt = 0; float acc[16] = {0};
+  for (int q = 0; q + 1 < K; ++q) {
+    const V3 &p = A.s[al.a[q]], &s = B.s[al.b[q]]; const float x[6] = {p.x, p.y, p.z, s.x, s.y, s.z};
+    for (int b = (q + 1) / 16; b < nb; ++b) {
+      const float* B_ = bx + b * 12; float d[2] = {0, 0};
+      for (int c = 0; c < 6; ++c) { float g = std::max(std::max(B_[c] - x[c], x[c] - B_[6 + c]), 0.f); d[c / 3] += g * g; }
+      if (d[0] < R2 * 1.001f || d[1] < R2 * 1.001f) {
+        W.ii_[cnt] = q; W.ik_[cnt++] = b * 16;
+        if (cnt == BUF) { S3_CALL(contact, G, cap, W.ii_.data(), W.ik_.data(), cnt, tol, R2, acc); cnt = 0; }
+      }
     }
   }
-  return e;
+  S3_CALL(contact, G, cap, W.ii_.data(), W.ik_.data(), cnt, tol, R2, acc);
+  double e = 0; for (int r = 0; r < 16; ++r) e += acc[r];
+  return 0.5 * e;
 }
 
 // Cells of the seeding table. Above it the pair is first seeded with coarser tokens, then again with
@@ -313,6 +320,59 @@ inline void seed_table(const Chain& A, const Chain& B, const float M[21][21], co
   }
 }
 
+// Sums of the integer descriptors of each token.
+inline int itokens(const Chain& C, int st, std::vector<i16>& o, std::vector<float>& bias, int cap, bool cols) {
+  int k = (C.L + st - 1) / st; float inv = 1.f / st;
+  bias.assign((size_t)cap, 0.f);
+  o.assign((size_t)cap * ND, 0);
+  for (int t = 0; t < k; ++t) {
+    i32 acc[ND] = {0}; float b = 0;
+    for (int i = t * st; i < std::min(C.L, t * st + st); ++i) { const i8* d = &C.desc[(size_t)i * ND]; for (int z = 0; z < ND; ++z) acc[z] += d[z]; b += C.bias[i] * inv; }
+    bias[t] = b;
+    if (cols) for (int z = 0; z < ND; ++z) o[(size_t)(z >> 1) * 2 * cap + 2 * t + (z & 1)] = (i16)acc[z];
+    else for (int z = 0; z < ND; ++z) o[(size_t)t * ND + z] = (i16)acc[z];
+  }
+  return k;
+}
+
+// Full seeding table for two residues a token, written along anti-diagonals: cell (i, j) at (i + j) * pitch + i.
+inline void seed_table2(const Chain& A, const Chain& B, const float M[21][21], const AParams& p, Work& W, int& m, int& n, i64& pitch) {
+  const int st = 2;
+  m = (A.L + 1) / 2; n = (B.L + 1) / 2; int cap = (n + 15) / 16 * 16;
+  itokens(A, st, W.ia_, W.ba_, m, false); itokens(B, st, W.ib_, W.bb_, cap, true);
+  pitch = m + 16;
+  size_t tot = (size_t)(m + n) * pitch + 64;
+  W.S.assign(tot, -1e30f); W.R_.resize((size_t)m * cap);
+  W.qa.resize((size_t)42 * cap); W.seen_.assign(42, 0); W.qb.resize(cap + 16);
+  auto seqrow = [&](int a, int o) -> const float* {
+    float* r = W.qa.data() + (size_t)(o * 21 + a) * cap;
+    if (!W.seen_[o * 21 + a]) { W.seen_[o * 21 + a] = 1; const float* mr = M[a]; for (int j = 0; j < cap; ++j) r[j] = j * 2 + o < B.L ? p.waa * mr[B.aa[j * 2 + o]] : 0.f; }
+    return r;
+  };
+  if ((int)W.zero_.size() < cap) W.zero_.assign(cap, 0.f);
+  const float sc = 1.f / (DQ * DQ * st * st);
+  for (int i = 0; i < m; ++i) {
+    float* row = W.R_.data() + (size_t)i * cap;
+    const float* q0 = seqrow(A.aa[2 * i], 0); const float* q1 = 2 * i + 1 < A.L ? seqrow(A.aa[2 * i + 1], 1) : W.zero_.data();
+    S3_CALL(seedrow, W.ia_.data() + (size_t)i * ND, W.ib_.data(), 2 * cap, W.bb_.data(), W.ba_[i], sc, (float)st, q0, q1, p.tsc, n, row);
+    float* dst = W.S.data() + (size_t)i * pitch + i;
+    for (int j = 0; j < n; ++j) dst[(size_t)j * pitch] = row[j];
+  }
+}
+
+inline void sw2(int m, int n, i64 pitch, float go, float ge, Work& W, std::vector<i32>& ia, std::vector<i32>& ib, float& best) {
+  int len = m + 64; W.swb.resize((size_t)len * 7); W.T.resize(W.S.size());
+  int i, j; best = S3_CALL(swfull, W.S.data(), W.T.data(), pitch, m, n, W.swb.data(), len, go, ge, &i, &j);
+  ia.clear(); ib.clear(); int st = 1;
+  while (i >= 0 && j >= 0) {
+    u8 fl = W.T[(size_t)(i + j) * pitch + i];
+    if (st == 1) { int s = fl & 3; if (!s) break; if (s == 1) { ia.push_back(i); ib.push_back(j); --i; --j; } else st = s; }
+    else if (st == 2) { if (!(fl & 4)) st = 1; --j; }
+    else { if (!(fl & 8)) st = 1; --i; }
+  }
+  std::reverse(ia.begin(), ia.end()); std::reverse(ib.begin(), ib.end());
+}
+
 struct Cand { float q; Pose P; };   // a superposition and its quick estimate
 
 // Seeding: local alignment of descriptor tokens, then superpositions from all of it, from windows of it, and
@@ -322,8 +382,9 @@ inline void seed_poses(const Chain& A, const Chain& B, const float M[21][21], co
   std::vector<i32> xa, xb, ia, ib;
   bool whole = (i64)(A.L / st + 1) * (B.L / st + 1) <= SEED_CELLS;
   if (whole) {
-    seed_table(A, B, M, p, st, nullptr, 0, W, m, n);
-    sw(W.S.data(), m, n, nullptr, n, p.go, p.ge * st, W, xa, xb, s1);
+    i64 pitch; seed_table2(A, B, M, p, W, m, n, pitch);
+    sw2(m, n, pitch, p.go, p.ge * st, W, xa, xb, s1);
+    int cap = (n + 15) / 16 * 16; for (int i = 0; i < m; ++i) std::memcpy(W.S.data() + (size_t)i * n, W.R_.data() + (size_t)i * cap, n * 4);
   } else {
     int cs = (int)std::ceil(std::sqrt((double)A.L * B.L / (double)SEED_CELLS)) + 1, half = BAND + cs / st;
     seed_table(A, B, M, p, cs, nullptr, 0, W, m, n);
@@ -343,7 +404,7 @@ inline void seed_poses(const Chain& A, const Chain& B, const float M[21][21], co
     for (int o = 0; o < st; ++o) { int i = xa[q] * st + o, j = xb[q] * st + o; if (i < A.L && j < B.L) { ia.push_back(i); ib.push_back(j); } }
 
   const float s2 = p.d0 * p.d0; const int k = (int)ia.size();
-  auto add = [&](const Pose& P) { cands.push_back({quick(A, B, P, s2, 1.f), P}); };
+  auto add = [&](const Pose& P) { cands.push_back({quick(A, B, P, s2, 1.f, W), P}); };
   if (k >= 6) {
     add(refit(A, B, ia, ib, s2, 1.f, fit(A, B, ia.data(), ib.data(), nullptr, k, 1.f), 4, W.w));
     int wn = std::max(12, std::min(k / 3, DOMAIN_SPAN));
@@ -376,19 +437,25 @@ inline void seed_poses(const Chain& A, const Chain& B, const float M[21][21], co
 }
 
 // Align A with B. out receives the NCH evidence values. With a known correspondence (from a near copy of one of
-// the chains) the seeding stage is skipped and that correspondence is refined.
-inline Aln align_pair(const Chain& A, const Chain& B, const AParams& p, Work& W, float* out, const Aln* known = nullptr) {
-  std::fill(out, out + NCH, 0.f);
+// the chains) or a known superposition (through a common relative) the seeding stage is skipped and that start is refined.
+// With out == nullptr only the alignment is wanted.
+inline Aln align_pair(const Chain& A, const Chain& B, const AParams& p, Work& W, float* out, const Aln* known = nullptr, const Pose* start = nullptr) {
+  if (out) std::fill(out, out + NCH, 0.f);
   Aln best;
   if (A.L < 8 || B.L < 8) return best;
   float M[21][21]; comp_matrix(A, B, M);
   const float s2 = p.d0 * p.d0; std::vector<Cand> cands;
-  if (!known) seed_poses(A, B, M, p, W, cands);
-  else if ((int)known->a.size() >= 6) cands.push_back({0.f, refit(A, B, known->a, known->b, s2, 1.f, fit(A, B, known->a.data(), known->b.data(), nullptr, (int)known->a.size(), 1.f), 4, W.w)});
-  std::stable_sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.q > y.q; });
   std::vector<Pose> used; V3 ctr = A.s[A.L / 2];
+  if (start) {
+    used.push_back(*start);
+    best = refine(A, B, *start, p, W, 1.f, p.niter);
+  }
+  const int max_seeds = (int)used.size() + p.nseed;
+  if (!known && (!start || (int)best.a.size() < 16 || best.score < 0.22f * (float)std::min(A.L, B.L))) seed_poses(A, B, M, p, W, cands);
+  else if (known && (int)known->a.size() >= 6) cands.push_back({0.f, refit(A, B, known->a, known->b, s2, 1.f, fit(A, B, known->a.data(), known->b.data(), nullptr, (int)known->a.size(), 1.f), 4, W.w)});
+  std::stable_sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) { return x.q > y.q; });
   for (auto& c : cands) {
-    if ((int)used.size() >= p.nseed) break;
+    if ((int)used.size() >= max_seeds) break;
     bool dup = false;
     for (auto& u : used) {
       float tr = 0; for (int z = 0; z < 9; ++z) tr += u.R[z] * c.P.R[z];
@@ -401,19 +468,19 @@ inline Aln align_pair(const Chain& A, const Chain& B, const AParams& p, Work& W,
   }
   int K = (int)best.a.size();
   if (K < 6) return Aln();
+  if (!out) return best;
   out[0] = best.score;
 
   // Control: the same correspondence superposed with the mirror image of A.
   Pose bm = refit(A, B, best.a, best.b, s2, -1.f, fit(A, B, best.a.data(), best.b.data(), nullptr, K, -1.f), 4, W.w);
   out[1] = refine(A, B, bm, p, W, -1.f, 2, 1.f).score;
 
-  W.ma.assign(A.L, -1); W.mb.assign(B.L, -1);
   double aa = 0, aa2 = 0;
   for (int q = 0; q < K; ++q) {
     int i = best.a[q], j = best.b[q]; float w = best.w[q];
-    aa += w * M[A.aa[i]][B.aa[j]]; aa2 += w * w; W.ma[i] = j; W.mb[j] = i;
+    aa += w * M[A.aa[i]][B.aa[j]]; aa2 += w * w;
   }
-  out[2] = (float)(0.5 * (contact_excess(A, B, W.ma, best.a, p.tol) + contact_excess(B, A, W.mb, best.b, p.tol)));
+  out[2] = (float)contact_excess(A, B, best, W, p.tol);
   out[3] = (float)(aa / std::sqrt(aa2 + 10.0));
   return best;
 }

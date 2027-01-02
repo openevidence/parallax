@@ -213,7 +213,7 @@ static inline bool cpu_supports_avx2_runtime() {
 #endif
 }
 
-extern "C" int32_t parallax_seqcpu_abi_version() { return 15; }
+extern "C" int32_t parallax_seqcpu_abi_version() { return 16; }
 extern "C" void fast_cpu_set_num_threads(int32_t n) {
 #ifdef _OPENMP
     if (n > 0) omp_set_num_threads((int)n);
@@ -2896,10 +2896,39 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
             law.stair[rk] = state;
         }
     }
-    std::vector<double> prior(tot_f_aa, 0.);
-    std::vector<i32> orf_span((first_shape < 0 && n_fr == 3) ? (size_t)tot_f_aa : 0u, 0);
-    const bool track_orf_span = !orf_span.empty();
-    if (n_fr == 3) {
+    constexpr int line_count = sizeof(lines) / sizeof(lines[0]);
+    const int begin = std::clamp(std::abs(first_shape), 0, line_count);
+    const bool require_expected = (first_shape > 0);
+    const int finish = std::clamp(n_shapes, 1, line_count);
+    const int n_lines = finish - std::min(begin, finish);
+    // No scan reads a posting whose key occurs in no target. Targets shorter in all than the key space, and
+    // than the queries, reach few keys: only those postings are built, in parallel over the frames. Such
+    // targets are also too short for the sparse layout of the six trailing lines to pay (see `triples`
+    // below), so the scan visits the same postings in the same order.
+    const bool reachable_only = n_lines > 0 && t_offsets[Nt] < (i64)keys && t_offsets[Nt] < tot_f_aa;
+    const bool track_orf_span = first_shape < 0 && n_fr == 3 && tot_f_aa > 0;
+    const double ls = std::log(survival);
+    auto step_log_orf = [&](double v) -> double {
+        if (!std::isfinite(v))
+            return ls;
+        return ls + (v > 0.0 ? (v + std::log1p(std::exp(-v))) : std::log1p(std::exp(v)));
+    };
+    // The recurrence restarts at every stop, so its value depends on the length of the run alone.
+    std::vector<double> run_value(n_fr == 3 ? (size_t)max_flen + 1 : 1, -INFINITY);
+    bool finite_runs = true;
+    for (size_t k = 1; k < run_value.size(); ++k) {
+        run_value[k] = step_log_orf(run_value[k - 1]);
+        finite_runs = finite_runs && std::isfinite(run_value[k]);
+    }
+    // With few reachable keys the prior is read at few codons and is evaluated there alone, unless the
+    // reserve of weak anchors is to be estimated from all of them.
+    bool prior_on_demand = reachable_only && n_fr == 3 && finite_runs;
+    if (prior_on_demand && panel && !first_shape)
+        for (i64 qi = 0; qi < Nq; qi += 2)
+            if (panel[qi] < 0) prior_on_demand = false;
+    std::vector<double> prior(prior_on_demand ? 0 : tot_f_aa, 0.);
+    std::vector<i32> orf_span((track_orf_span && !prior_on_demand) ? (size_t)tot_f_aa : 0u, 0);
+    if (n_fr == 3 && !prior_on_demand) {
         // Marginalize all stop-free placements containing each codon and
         // the observed evidence for shared ancestry. Normalize per nucleotide.
 #ifdef _OPENMP
@@ -2910,12 +2939,6 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
             if (qi + 1 >= Nq || n != q_offsets[qi + 2] - q_offsets[qi + 1])
                 continue;
             std::vector<double> mx((size_t)n + 2, -INFINITY), tot((size_t)n + 2, 0);
-            const double ls = std::log(survival);
-            auto step_log_orf = [&](double v) -> double {
-                if (!std::isfinite(v))
-                    return ls;
-                return ls + (v > 0.0 ? (v + std::log1p(std::exp(-v))) : std::log1p(std::exp(v)));
-            };
             for (int s = 0; s < 2; ++s)
                 for (int ph = 0; ph < 3; ++ph) {
                     auto d = f_off[(qi + s) * 3 + ph];
@@ -2924,8 +2947,8 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                     int l_run = 0, r_run = 0;
                     for (int k = 0; k < m; ++k) {
                         if (f_aa[d + k] < 20) {
-                            l = step_log_orf(l);
                             ++l_run;
+                            l = run_value[l_run];
                         } else {
                             l = -INFINITY;
                             l_run = 0;
@@ -2936,8 +2959,8 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
                     }
                     for (int k = m - 1; k >= 0; --k) {
                         if (f_aa[d + k] < 20) {
-                            r = step_log_orf(r);
                             ++r_run;
+                            r = run_value[r_run];
                         } else {
                             r = -INFINITY;
                             r_run = 0;
@@ -3056,11 +3079,11 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
         s.max_d.resize(Nq);
         s.bins.resize((size_t)N_BINS);
     }
-    std::vector<u64> qwords(tot_f_aa);
+    std::vector<u64> qwords(reachable_only ? 0 : tot_f_aa);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-    for (i64 r = 0; r < Nf; r++) {
+    for (i64 r = 0; r < (reachable_only ? 0 : Nf); r++) {
         i64 d = f_off[r];
         const u8* p = f_aa.data() + d;
         int n = (int)(f_off[r + 1] - d);
@@ -3090,27 +3113,16 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
     // Build each posting list once. All projections address the same
     // physical targets; reductions take the largest score and, at equality,
     // the lexicographically first (query, target) anchor.
-    constexpr int line_count = sizeof(lines) / sizeof(lines[0]);
-    const int begin = std::clamp(std::abs(first_shape), 0, line_count);
-    const bool require_expected = (first_shape > 0);
-    const int finish = std::clamp(n_shapes, 1, line_count);
     using Span = std::pair<u32, u32>;
-    std::vector<Span> runs((size_t)(finish - std::min(begin, finish)) * keys);
+    std::vector<Span> runs((size_t)n_lines * keys);
     std::vector<u32> tables[line_count];
     std::vector<u64> contexts[line_count];
     u64 omit[line_count]{};
     u32 holes_by_line[line_count]{};
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static, 1)
-#endif
-    for (int sh = begin; sh < finish; ++sh) {
-        const int line = sh - begin;
-        const int a = lines[sh][0], b = lines[sh][1], c = lines[sh][2];
-        auto* ranges = runs.data() + (size_t)line * keys;
-        auto& hot = tables[line];
+    // A segment of length l has m-l+1 query starts, rem[l] target
+    // starts, and l-c subwindows long enough for this projection.
+    auto place = [&](int c) {
         std::vector<double> placement((size_t)max_flen + 1);
-        // A segment of length l has m-l+1 query starts, rem[l] target
-        // starts, and l-c subwindows long enough for this projection.
         double D = 0, H = 0, C = 0, J = 0;
         for (int l = c + 1; l <= max_flen; ++l) {
             H += rem[l];
@@ -3119,28 +3131,61 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
             C += J;
             placement[l] = D > 0 ? std::log(((l - c) * rem[c + 1] / eligible[c + 1]) * (D / C)) + penalty : 0.;
         }
-        const int sb = 4 * (4 + a), sc2 = 4 * (4 + b), sd = 4 * (4 + c);
-        omit[line] = (15ULL << 16) | (15ULL << sb) | (15ULL << sc2) | (15ULL << sd);
-        auto each = [&](auto add) {
-            for (i64 r = 0; r < Nf; ++r) {
-                i64 d = f_off[r];
-                const u8* p = f_aa.data() + d;
-                int n = (int)(f_off[r + 1] - d);
-                const auto& law = laws[r];
-                const double* gain = law.gain;
-                const double available = require_expected ? law.expected : law.attainable;
-                for (int i = 0; i < n - c; ++i) {
-                    const u32 key = key4(p + i, a, b, c);
-                    if (key == keys) continue;
-                    const int eff_l = (track_orf_span && orf_span[(size_t)(d + i)] > c) ? std::min(n, (int)orf_span[(size_t)(d + i)]) : n;
-                    const double extra = gain[p[i]] + gain[p[i + a]] + gain[p[i + b]] + gain[p[i + c]] - placement[eff_l];
-                    const int valid = 12 - tally(mark_unknown(qwords[d + i]));
-                    if (prior[d + i] + extra + valid * available < 0) continue;
-                    add(key, (u32)r, (u32)i, qwords[d + i], -prior[d + i] - extra, valid);
-                }
-            }
+        return placement;
+    };
+    auto omit_of = [&](int sh) -> u64 {
+        return (15ULL << 16) | (15ULL << (4 * (4 + lines[sh][0]))) | (15ULL << (4 * (4 + lines[sh][1]))) |
+               (15ULL << (4 * (4 + lines[sh][2])));
+    };
+    // Postings of frame r on line sh, in order: add(key, i, ctx, target, valid). `only`, when given, marks the
+    // keys wanted. prior_at(i, span) is the prior of codon i and sets the length of its open reading frame.
+    auto postings = [&](i64 r, int sh, const double* placement, const u8* only, auto prior_at, auto add) {
+        const int a = lines[sh][0], b = lines[sh][1], c = lines[sh][2];
+        i64 d = f_off[r];
+        const u8* p = f_aa.data() + d;
+        int n = (int)(f_off[r + 1] - d);
+        const auto& law = laws[r];
+        const double* gain = law.gain;
+        const double available = require_expected ? law.expected : law.attainable;
+        for (int i = 0; i < n - c; ++i) {
+            const u32 key = key4(p + i, a, b, c);
+            if (key == keys || (only && !only[key])) continue;
+            int span = 0;
+            const double pri = prior_at(i, span);
+            const int eff_l = (track_orf_span && span > c) ? std::min(n, span) : n;
+            const double extra = gain[p[i]] + gain[p[i + a]] + gain[p[i + b]] + gain[p[i + c]] - placement[eff_l];
+            u64 ctx = 0;
+            if (only) {
+                for (int o = -4; o < 12; ++o) ctx = ctx_roll(ctx, p, (i64)i + o, n, 14);
+            } else ctx = qwords[d + i];
+            const int valid = 12 - tally(mark_unknown(ctx));
+            if (pri + extra + valid * available < 0) continue;
+            add(key, (u32)i, ctx, -pri - extra, valid);
+        }
+    };
+    auto stored = [&](i64 r) {
+        const i64 d = f_off[r];
+        return [&, d](int i, int& span) -> double {
+            if (track_orf_span) span = orf_span[(size_t)(d + i)];
+            return prior[d + i];
         };
-        each([&](u32 key, u32, u32, u64, double, int) { ++ranges[key].second; });
+    };
+    auto tagged = [&](i64 r, int sh, u64 ctx, double target, int valid) -> u64 {
+        const int sb = 4 * (4 + lines[sh][0]), sc2 = 4 * (4 + lines[sh][1]), sd = 4 * (4 + lines[sh][2]);
+        const Law& law = laws[r];
+        const u32 code = law.stair[law.rank(target)];
+        const u32 missing = 12 - valid;
+        const u32 steps = code >> 4;
+        const u32 h = (code & 15) - (u32)__builtin_popcount(steps & ((1u << missing) - 1));
+        const u32 tail = steps >> missing;
+        const u64 tag =
+            (u64(h) << 16) | (u64(tail & 15) << sb) | (u64((tail >> 4) & 15) << sc2) | (u64(tail >> 8) << sd);
+        return (ctx & ~omit[sh - begin]) | tag;
+    };
+    auto address = [&](u32 r, u32 i) -> u32 { return direct_pos ? ((r << shift) | i) : (u32)(f_off[r] + i); };
+    // Turn counts into ranges and make room for them.
+    auto allot = [&](int line) {
+        auto* ranges = runs.data() + (size_t)line * keys;
         u32 total = 0, hole_cnt = 0;
         for (u32 k = 0; k < keys; ++k) {
             const u32 n = ranges[k].second;
@@ -3149,22 +3194,164 @@ extern "C" i64 fast_cpu_prefilter_evidence(i64 Nq, const i64* q_offsets, const u
             hole_cnt += (n == 0);
         }
         holes_by_line[line] = hole_cnt;
-        hot.resize(total);
+        tables[line].resize(total);
         // The final eight-lane load may read seven unused words.
         contexts[line].resize((size_t)total + 7);
-        each([&](u32 key, u32 r, u32 i, u64 ctx, double target, int valid) {
-            const Law& law = laws[r];
-            const u32 code = law.stair[law.rank(target)];
-            const u32 missing = 12 - valid;
-            const u32 steps = code >> 4;
-            const u32 h = (code & 15) - (u32)__builtin_popcount(steps & ((1u << missing) - 1));
-            const u32 tail = steps >> missing;
-            const u64 tag =
-                (u64(h) << 16) | (u64(tail & 15) << sb) | (u64((tail >> 4) & 15) << sc2) | (u64(tail >> 8) << sd);
-            const u32 position = ranges[key].second++;
-            contexts[line][position] = (ctx & ~omit[line]) | tag;
-            hot[position] = direct_pos ? ((r << shift) | i) : (u32)(f_off[r] + i);
-        });
+    };
+    if (reachable_only) {
+        std::vector<u8> wanted((size_t)n_lines * keys, 0);
+        std::vector<double> placements[line_count];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 1)
+#endif
+        for (int line = 0; line < n_lines; ++line) {
+            const int* ln = lines[begin + line];
+            placements[line] = place(ln[2]);
+            omit[line] = omit_of(begin + line);
+            u8* want = wanted.data() + (size_t)line * keys;
+            for (i64 ti = 0; ti < Nt; ++ti) {
+                const u8* t = t_aa_flat + t_offsets[ti];
+                const int n = (int)(t_offsets[ti + 1] - t_offsets[ti]);
+                for (int j = 0; j < n - ln[2]; ++j) {
+                    const u32 key = key4(t + j, ln[0], ln[1], ln[2]);
+                    if (key != keys) want[key] = 1;
+                }
+            }
+        }
+        // The prior of the pair of strands at qi, evaluated where it is read. Same arithmetic, in the same
+        // order, as the full evaluation above.
+        struct PairPrior {
+            i64 qi = 0, base = 0, off[6]{};
+            int n = 0;
+            bool paired = false;
+            std::vector<i32> left, right;
+            std::vector<double> total;
+            std::vector<u8> summed;
+        };
+        auto open_pair = [&](i64 qi, PairPrior& w) {
+            w.qi = qi;
+            w.n = (int)(q_offsets[qi + 1] - q_offsets[qi]);
+            w.paired = qi + 1 < Nq && w.n == q_offsets[qi + 2] - q_offsets[qi + 1];
+            if (!w.paired) return;
+            w.base = f_off[3 * qi];
+            w.left.resize(2 * (size_t)w.n);
+            w.right.resize(2 * (size_t)w.n);
+            w.total.resize((size_t)w.n + 2);
+            w.summed.assign((size_t)w.n + 2, 0);
+            const u8* aa = f_aa.data() + w.base;
+            for (int f = 0; f < 6; ++f) {
+                const i64 d = w.off[f] = f_off[3 * qi + f] - w.base;
+                const int m = (int)(f_off[3 * qi + f + 1] - f_off[3 * qi + f]);
+                int run = 0;
+                for (int k = 0; k < m; ++k) w.left[d + k] = run = aa[d + k] < 20 ? run + 1 : 0;
+                run = 0;
+                for (int k = m - 1; k >= 0; --k) w.right[d + k] = run = aa[d + k] < 20 ? run + 1 : 0;
+            }
+        };
+        auto evidence = [&](const PairPrior& w, int f, int k) -> double {
+            const i64 e = w.off[f] + k;
+            return (run_value[w.left[e]] + run_value[w.right[e]] - ls) +
+                   (assoc ? assoc[q_offsets[w.qi + f / 3] + f % 3 + 3 * k] : 0.);
+        };
+        auto total = [&](PairPrior& w, int j) -> double {
+            if (w.summed[j]) return w.total[j];
+            double mx = -INFINITY, tot = 0;
+            for (int f = 0; f < 6; ++f) {
+                // The codon of frame f that covers nucleotide j starts in [from, from + 2].
+                const int from = f < 3 ? j - 2 : w.n - 1 - j;
+                const int at = from + ((f % 3 - from) % 3 + 3) % 3;
+                if (at < 0 || at >= w.n || !w.left[w.off[f] + at / 3]) continue;
+                const double a = evidence(w, f, at / 3);
+                if (a > mx) {
+                    tot = tot * std::exp(mx - a) + 1;
+                    mx = a;
+                } else
+                    tot += std::exp(a - mx);
+            }
+            if (tot > 0) mx += std::log(tot);
+            w.summed[j] = 1;
+            return w.total[j] = mx;
+        };
+        // Consecutive blocks of frames, cut between pairs of strands. Laid out in block order, every key keeps
+        // its postings in frame order.
+        struct Posting { u64 ctx; u32 key, at; };
+        const i64 unit = n_fr == 3 ? 6 : 1;
+        const i64 n_blocks = std::min<i64>((Nf + unit - 1) / unit, 4 * (i64)n_threads);
+        std::vector<i64> edge((size_t)n_blocks + 1, 0);
+        for (i64 k = 1; k < n_blocks; ++k)
+            edge[k] = (std::lower_bound(f_off.begin(), f_off.end() - 1, tot_f_aa * k / n_blocks) - f_off.begin()) / unit * unit;
+        edge[n_blocks] = Nf;
+        std::vector<std::vector<Posting>> found((size_t)n_blocks * n_lines);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1)
+#endif
+        for (i64 blk = 0; blk < n_blocks; ++blk) {
+            PairPrior w;
+            for (i64 r = edge[blk]; r < edge[blk + 1]; ++r) {
+                const int f = (int)(r % 6);
+                if (prior_on_demand && !f) open_pair(r / 3, w);
+                auto known = stored(r);
+                auto prior_at = [&](int k, int& span) -> double {
+                    if (!prior_on_demand) return known(k, span);
+                    if (!w.paired) return 0.;
+                    const int at = f % 3 + 3 * k, i = f < 3 ? at : w.n - 1 - at;
+                    const double m0 = total(w, i), m1 = total(w, i + 1), m2 = total(w, i + 2);
+                    double b = std::min({m0, m1, m2});
+                    double v = evidence(w, f, k);
+                    v += std::log((std::exp(b - m0) + std::exp(b - m1) + std::exp(b - m2)) / 3) - b;
+                    span = w.left[w.off[f] + k] + w.right[w.off[f] + k] - 1;
+                    return v;
+                };
+                for (int line = 0; line < n_lines; ++line) {
+                    auto& out = found[(size_t)blk * n_lines + line];
+                    postings(r, begin + line, placements[line].data(), wanted.data() + (size_t)line * keys, prior_at,
+                             [&](u32 key, u32 i, u64 ctx, double target, int valid) {
+                                 out.push_back({tagged(r, begin + line, ctx, target, valid), key, address((u32)r, i)});
+                             });
+                }
+            }
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 1)
+#endif
+        for (int line = 0; line < n_lines; ++line) {
+            auto* ranges = runs.data() + (size_t)line * keys;
+            for (i64 blk = 0; blk < n_blocks; ++blk)
+                for (const auto& e : found[(size_t)blk * n_lines + line]) ++ranges[e.key].second;
+            allot(line);
+            for (i64 blk = 0; blk < n_blocks; ++blk) {
+                auto& v = found[(size_t)blk * n_lines + line];
+                for (const auto& e : v) {
+                    const u32 position = ranges[e.key].second++;
+                    contexts[line][position] = e.ctx;
+                    tables[line][position] = e.at;
+                }
+                std::vector<Posting>().swap(v);
+            }
+        }
+    } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 1)
+#endif
+        for (int sh = begin; sh < finish; ++sh) {
+            const int line = sh - begin;
+            auto* ranges = runs.data() + (size_t)line * keys;
+            auto& hot = tables[line];
+            const std::vector<double> placement = place(lines[sh][2]);
+            omit[line] = omit_of(sh);
+            for (i64 r = 0; r < Nf; ++r)
+                postings(r, sh, placement.data(), nullptr, stored(r),
+                         [&](u32 key, u32, u64, double, int) { ++ranges[key].second; });
+            allot(line);
+            for (i64 r = 0; r < Nf; ++r)
+                postings(r, sh, placement.data(), nullptr, stored(r),
+                         [&](u32 key, u32 i, u64 ctx, double target, int valid) {
+                             const u64 word = tagged(r, sh, ctx, target, valid);
+                             const u32 position = ranges[key].second++;
+                             contexts[line][position] = word;
+                             hot[position] = address((u32)r, i);
+                         });
+        }
     }
 #if defined(PARALLAX_X86_RUNTIME_AVX512)
     SparseProbe direct;
@@ -5343,6 +5530,24 @@ extern "C" void fast_cpu_sw_b62_masked_batch(
                 found.best = tb[9];
             }
             out_scores[k] = found.best;
+        }
+    }
+}
+
+// Translate consecutive windows of nucleotides, each on its own: window w holds out_off[w+1]-out_off[w]+2
+// nucleotides and yields one residue for every codon that starts in it.
+extern "C" void fast_cpu_translate_windows(i64 n, const i64* out_off, const u8* dna, const u8* base, const u8* codon,
+                                           u8* out) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (i64 w = 0; w < n; ++w) {
+        const u8* s = dna + out_off[w] + 2 * w;
+        u8* o = out + out_off[w];
+        const i64 m = out_off[w + 1] - out_off[w];
+        for (i64 i = 0; i < m; ++i) {
+            const u8 a = base[s[i]], b = base[s[i + 1]], c = base[s[i + 2]];
+            o[i] = (a < 4 && b < 4 && c < 4) ? codon[(a << 4) | (b << 2) | c] : (u8)21;
         }
     }
 }

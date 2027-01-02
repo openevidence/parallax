@@ -2,6 +2,12 @@
 
 Archived historical per-version benchmark tables from earlier READMEs are preserved in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
+## [2.2.0] - 2027-01-02
+
+- **Faster, lower-memory protein structure search:** native C++ PDB/mmCIF parsing, vectorized 3D alignment kernels, planned neighborhood pooling, and domain-unit decomposition speed up 100,000-structure indexing 5.1× (18 min to 3.5 min in 1.2 GiB) and search 2.9–3.4× (70 queries/s in 1.0 GiB at default cutoffs; 57 queries/s in 1.0 GiB for full lists), while lifting 100,000-structure superfamily AUC1 from 0.816 to 0.840 and SCOPe40 from 0.827 to 0.832 (untouched CATH40 moves from 0.719 to 0.713). Structure databases (`.pxdb`) built by 2.1.x must be rebuilt once with `parallax makedb`.
+- **Multi-domain & whole-chain preservation:** domain-unit boundary estimation and coverage-aware secondary scans preserve secondary domains even when full-length multi-domain paralogs coexist in the database, raising two-domain query retention on ECOD from 108/151 to 135/153 while bounding long-chain contact memory on 35,000-residue proteins to 0.17 GiB.
+- **Byte-identical 7.5× faster `tblastn --fast` on chromosome-scale contigs:** reachable-seed subject-window translation skips unseeded 6-frame windows, cutting 8-protein human `chr21` (46.7 Mb) search from 18.4 s and 8.4 GiB to 2.5 s and 1.1 GiB with byte-for-byte identical output.
+
 ## [2.1.1] - 2027-01-01
 
 ### Packaging
